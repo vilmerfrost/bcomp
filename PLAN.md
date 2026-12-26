@@ -15,45 +15,58 @@
 
 ---
 
-## Slice 0 — Read-Only Session & Turn-0 Token Auditor (`bcomp audit` — NEXT)
-**Goal:** Build a blazing-fast pure-Blood read-only profiler (`bcomp audit`) that reads local Claude (`~/.claude/projects/**/*.jsonl`) and Codex (`~/.codex/sessions/**/*.jsonl`) transcripts + local hook/rule sizes and outputs an exact, actionable breakdown of where tokens actually burn.
-
-### 0.1 Streaming JSONL Session Scanner (`audit.blood`)
-- Walk session directories (`--claude-dir`, `--codex-dir`, `--days N`, `--limit N`, `--json`) cleanly and read-only.
-- Parse real Claude and Codex JSONL event records in Blood (handling large multi-MB transcripts cleanly without blowing RAM):
-  - **Turn-0 footprint:** `input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens` on first turn per session (p50, p90, p95, max).
-  - **Per-turn growth & total session spend:** total input/cache/output tokens, turns per session, and sessions hitting context compaction or context-limit stops.
-  - **Tool-call bloat breakdown:** aggregate exact character/estimated-token volume by tool name (`Read`, `Bash`, `Grep`, `Glob`, `Edit`, MCP tools, etc.) and identify the top waste sources (e.g., giant file reads, noisy shell outputs, repeated reads of the same file in one session!).
-  - **Repeated-read waste detector:** count how many times the exact same file path is read multiple times inside a single session.
-  - **Static config/hook inventory:** measure sizes of local instruction files (`CLAUDE.md`, `AGENTS.md`, skills count, hook count per lifecycle event) without printing secrets or file contents.
-
-### 0.2 Verification & Live Audit Report
-- `blood check`, `blood test` (unit tests with synthetic Claude + Codex JSONL fixtures covering Turn-0, cache tokens, tool outputs, repeated file reads, malformed lines), and `blood build --release`.
-- Run `./bcomp audit --days 14` live on real local transcripts (keep any personal output out of git; summarize anonymized aggregate numbers cleanly in the run report).
+## Slice 0 — Read-Only Session & Turn-0 Token Auditor (`bcomp audit` — DONE — `c303efd`)
+- [x] Pure-Blood streaming JSONL scanner (`audit.blood`) scanning 4.24 GB / 1,559 sessions in `3.95 s` (`~1.07 GB/s`, `0` malformed lines, `6/6` tests, `0` lint findings).
+- [x] Real 14-day data proved the exact #1/#2/#3 leaks:
+  1. **`Bash` + `exec` shell outputs** (largest raw tool-output sink across both Claude and Codex),
+  2. **`Read` / `code_read` full-file reads + duplicate same-file reads**,
+  3. **Claude Turn-0 static bloat** (~3x larger than Codex, while keeping `96%+` cache hits intact).
 
 ---
 
-## Slice 1 — `<15 ms` One-Shot Task Capsule Compiler (`bcomp pack` + MCP)
-**Goal:** Replace 10–25 turns of raw file exploration with one hard-budgeted (`--budget N`) ~3k–5k token Blood capsule usable immediately across Claude, Codex, Gemini, Muse, and Droid.
+## Slice 1 — `<1 ms` Shell / Test / Diff Output Compressor (`bcomp filter` — NEXT)
+**Goal:** Attack the #1 measured token leak (`Bash` + `exec` outputs) across both Claude and Codex with a `<1 ms` pure-Blood compressor that strips 80–95% of noisy passing/boilerplate lines while preserving **100% of errors, failing tests, non-zero exit codes, and changed code**, plus a saved raw-log escape hatch path and instant `BCOMP_OFF=1` bypass.
+
+### 1.1 Streaming Blood Output Compressors (`filter.blood`)
+- Implement `bcomp filter [--kind auto|test|git|build|json|generic] [--max-lines N] [--save-raw-dir PATH] [--cmd "..."]` (reads stdin or `--file`, outputs compact result to stdout, preserves exact semantics):
+  - **Auto-classifier** (inspects `--cmd` hint + first lines of output):
+    - **`test` (`unittest` / `pytest` / `blood test` / `cargo test` / `vitest` / `jest`):** collapses passing test dots/lines & progress chatter into a 1-line summary (`ok: N passed, M failed`), keeps **100%** of failing test names, assertion diffs, tracebacks, `LIVE-FAIL` lines, and final summary.
+    - **`git` (`git status` / `git diff` / `git log`):** groups untracked/clean noise, preserves every changed file header + hunk headers + added/removed lines with bounded context, truncates giant lockfile/generated/minified hunks cleanly with exact byte/line counts.
+    - **`build` (`blood check` / `tsc` / `rustc` / `cargo` / `clang` / `eslint` / `ruff`):** strips compile progress lines (`Compiling ...`, `Downloading ...`), deduplicates identical cascaded diagnostics, preserves **100%** of unique error/warning file:line:col messages and code snippets.
+    - **`json` / `jsonl`:** collapses giant repeated arrays/records into schema + count + head/tail sample while preserving any error/status fields.
+    - **`generic`:** strips ANSI escape codes, carriage-return progress bars (`\r`), consecutive duplicate lines (`x47`), and keeps head + all error/warn/fail/exception/panic/traceback/denied/EPERM lines + tail.
+- **Zero-dropped-error invariant:** any line matching error/failure/traceback/assertion/denied/signal/non-zero patterns is **never** dropped; whenever output is compressed, save the full untouched raw output under `--save-raw-dir` (default temp dir) and append a 1-line footer: `[bcomp: 14,820 -> 412 tok (-97.2%) | raw: /path/to/raw.log]`.
+- **Wrapper mode (`bcomp run -- <cmd> [args...]`):** executes `<cmd>`, captures stdout/stderr, preserves the **exact exit code**, bypasses compression immediately if `BCOMP_OFF=1`, and emits compressed output + raw log path only when output exceeds a small threshold (e.g. `> 600` chars).
+
+### 1.2 Real-Data Replay & Zero-Loss Verification (`filter_bench.blood`)
+- Implement `bcomp filter-bench [--claude-dir PATH] [--codex-dir PATH] [--days N] [--limit N]` (read-only):
+  - Replays real `Bash` (Claude) and `exec` (Codex) tool outputs from local transcripts through `bcomp filter` in memory and measures:
+    - exact before/after token reduction (`%` saved across all calls and per category: test/git/build/generic),
+    - p50 / p95 / max latency in `µs` per compression,
+    - **error-retention audit:** verifies 100% retention on a curated suite of failing test/compiler/git/runtime outputs (0 dropped failures).
+
+### 1.3 Slice 1 Verification & Exit Gate
+- Unit tests (`filter_tests.blood`) covering every compressor mode, ANSI/progress stripping, lockfile hunk collapse, zero-dropped-error invariant across 20+ real failure formats, `BCOMP_OFF=1` passthrough, and `bcomp run --` exit-code fidelity.
+- `blood check`, `blood lint`, `blood test`, `blood build --release -o ./bcomp`.
+- Run `./bcomp filter-bench --days 14` live on this Mac and record anonymized aggregate savings + latency in `STATUS.md`.
+
+---
+
+## Slice 2 — `<15 ms` One-Shot Task Capsule Compiler (`bcomp pack` + Duplicate-Read Blocker + MCP)
+**Goal:** Attack the #2 measured leak (`Read` / `code_read` full-file reads + thousands of duplicate same-file reads) by replacing 10–25 turns of raw file exploration with one hard-budgeted (`--budget N`) ~3k–5k token Blood capsule usable across Claude, Codex, Gemini, Muse, and Droid.
 
 - Use `pkg/tree_sitter` + `pkg/graph` + `pkg/git` + `pkg/bsqlite` to build a cached repo symbol/import/test graph.
 - Given `--repo PATH --task "..." --budget 4000` (and optional `--files ...`):
   - Rank relevant files, extract function/class signatures (not full bodies), direct callers/callees, covering test files, and last 3 git commits touching those files.
   - Pack strictly within `--budget` tokens with deterministic priority ordering.
-- Expose `bcomp_pack` over `pkg/mcp` (`mcp.stdio`) so any agent can call it with zero edits to target repos or T3 Code.
+- Add per-session file-read cache/hash check so repeated reads of unchanged files return a 1-line "unchanged since line/turn X" pointer instead of re-dumping 6,000 tokens.
+- Expose `bcomp_pack` over `pkg/mcp` (`mcp.stdio`) with zero edits to target repos or T3 Code.
 
 ---
 
-## Slice 2 — Just-In-Time Rule Injector (`bcomp rules`) & `<1 ms` Output Compressor (`bcomp filter`)
-**Goal:** Shrink Turn-0 rule/hook bloat while raising rule adherence, and compress noisy test/diff/build outputs by 80–95%.
+## Slice 3 — Just-In-Time Rule Injector (`bcomp rules`), Slim Turn-0 & Live Rollout
+**Goal:** Attack the #3 measured leak (Claude's ~3x Turn-0 gap vs Codex) while preserving `96%+` prompt cache hit rates and raising rule adherence, then validate end-to-end before enabling behind `BCOMP_OFF=1`.
 
-- **JIT Rule Engine (`bcomp rules`):**
-  - Declarative rule index (`rules.toml` / markdown frontmatter: `id`, `globs`, `commands`, `priority`, `body`).
-  - Sub-1ms matcher invoked from `PreToolUse` / `UserPromptSubmit` injecting ONLY the 2–4 matching rules right before the action (with per-session dedup so the same rule isn't re-injected 10 times).
-- **Output Compressor (`bcomp filter`):**
-  - Specialized `<1 ms` Blood compressors for `unittest`/`pytest`, `git diff`/`git status`, `blood check`/`cargo`/`tsc`, and generic noisy logs — always saving full raw output to a temp path and preserving 100% of error lines.
-
----
-
-## Slice 3 — Historical Replay Benchmark (`bcomp bench`) & Live Rollout
-**Goal:** Prove measurable token reduction, fewer `context_limit` stops, and higher rule adherence across 50 real historical tasks before enabling by default behind `BCOMP_OFF=1`.
+- **JIT Rule Engine (`bcomp rules`):** declarative rule index (`id`, `globs`, `commands`, `priority`, `body`) invoked in `<1 ms` from `PreToolUse` / `UserPromptSubmit` injecting ONLY the 2–4 matching rules right at the tail of context (with per-session dedup).
+- **Turn-0 Slimmer:** audit & split static instruction/skill/hook dumps while keeping the top cached prefix immutable.
+- **Historical Replay Benchmark (`bcomp bench`):** prove total token drop, fewer compactions, and higher rule adherence across real tasks before rollout.

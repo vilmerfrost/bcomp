@@ -1,7 +1,7 @@
 # bcomp Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 0 (`bcomp audit`) Complete** — ready for **Slice 1 (`bcomp pack` + MCP)**
+- **Status:** **Slice 0 (`bcomp audit`) Complete** — ready for **Slice 1 (`bcomp filter`)**
 
 ## Milestones
 
@@ -9,9 +9,9 @@
 |---|---|---|
 | Repo bootstrap & 4-layer architecture | Done | Standalone Blood package + `DESIGN.md` / `PLAN.md` |
 | **Slice 0:** `bcomp audit` read-only Claude/Codex session & Turn-0 token profiler | Done | Streaming Blood JSONL scanner (`audit.blood`, `main.blood`, `audit_tests.blood`); `0` lint findings, `6/6` tests passing, release binary scans multi-GB logs at `~1.1 GB/s` |
-| **Slice 1:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + MCP | Next | `pkg/tree_sitter` + `pkg/graph` + `pkg/git` + `pkg/bsqlite` + `pkg/mcp` |
-| **Slice 2:** Just-In-Time rule injector (`bcomp rules`) + `<1 ms` output compressor (`bcomp filter`) | Planned | Cache-safe tail injection + zero dropped errors |
-| **Slice 3:** Historical replay benchmark (`bcomp bench`) & rollout behind `BCOMP_OFF=1` | Planned | Prove token drop + higher rule adherence across 50 real tasks |
+| **Slice 1:** `bcomp filter` `<1 ms` shell/test/diff output compressor + `bcomp run --` + `filter-bench` | Next | Targets #1 measured leak (`Bash` + `exec` outputs) across Claude & Codex with 0 dropped errors + raw-log escape hatch |
+| **Slice 2:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + duplicate-read blocker + MCP | Planned | Targets #2 measured leak (`Read` / `code_read` + repeated same-file reads) |
+| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + slim Turn-0 + replay benchmark (`bcomp bench`) | Planned | Targets #3 measured leak (Claude Turn-0 gap) while preserving `96%+` prompt cache hits |
 
 ## Slice 0 Summary (`bcomp audit`)
 
