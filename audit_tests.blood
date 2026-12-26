@@ -1,0 +1,365 @@
+namespace bcomp.audit
+
+priv fn repeat_char(ch: str, count: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(count * ch.len())
+    for _ in 0..count {
+        out.push_str(ch)
+    }
+    out.to_str() ?? ""
+}
+
+test "claude_audit_turn0_dedup_tools_repeated_reads_compactions_and_malformed" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_claude_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let proj = tmp.join("proj_a")?
+        std.sys.Fs.make_dir_all(proj)?
+
+        let payload400 = repeat_char("a", 400)
+        let payload800 = repeat_char("b", 800)
+        let payload200 = repeat_char("c", 200)
+
+        // Session 1: duplicate message.id rows, repeated file reads, code_read, compaction, context limit, malformed lines
+        let s1 = std.bytes.Bytes.new()
+        // Row 1 & 2 share msg_001 -> must count as 1 turn (Turn-0 = 10 + 10000 + 2000 = 12010), yet capture tool_use from row 2
+        s1.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_001\",\"stop_reason\":null,\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":10000,\"cache_read_input_tokens\":2000,\"output_tokens\":50},\"content\":[{\"type\":\"thinking\",\"thinking\":\"hmm\"}]}}\n")
+        s1.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_001\",\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":10000,\"cache_read_input_tokens\":2000,\"output_tokens\":50},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/repo/src/a.blood\"}},{\"type\":\"tool_use\",\"id\":\"tu_b1\",\"name\":\"Bash\",\"input\":{\"command\":\"echo ok\"}}]}}\n")
+        // Tool results: Read #1 (400B -> 100 tok, not duplicate) + Bash (800B -> 200 tok)
+        s1.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_r1\",\"content\":\"")
+        s1.push_str(payload400)
+        s1.push_str("\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_b1\",\"content\":\"")
+        s1.push_str(payload800)
+        s1.push_str("\"}]}}\n")
+        // Turn 2: Read #2 of same file + code_read of same file
+        s1.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_002\",\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":12000,\"output_tokens\":80},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_r2\",\"name\":\"Read\",\"input\":{\"file_path\":\"/repo/src/a.blood\"}},{\"type\":\"tool_use\",\"id\":\"tu_cr\",\"name\":\"mcp__worker-toolpack__code_read\",\"input\":{\"root\":\"/repo\",\"slices\":[{\"path\":\"src/a.blood\"}]}}]}}\n")
+        // Tool results: Read #2 (400B -> 100 wasted tok) + code_read array result (200B -> 50 wasted tok)
+        s1.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_r2\",\"content\":\"")
+        s1.push_str(payload400)
+        s1.push_str("\"},{\"type\":\"tool_result\",\"tool_use_id\":\"tu_cr\",\"content\":[{\"type\":\"text\",\"text\":\"")
+        s1.push_str(payload200)
+        s1.push_str("\"}]}]}}\n")
+        // Compaction event
+        s1.push_str("{\"type\":\"system\",\"subtype\":\"compact_boundary\",\"content\":\"Conversation compacted\"}\n")
+        // Context-limit stop duplicated across 2 rows with same msg_003 -> counted once
+        s1.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_003\",\"stop_reason\":\"model_context_window_exceeded\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":15000,\"output_tokens\":20},\"content\":[]}}\n")
+        s1.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"msg_003\",\"stop_reason\":\"model_context_window_exceeded\",\"usage\":{\"input_tokens\":5,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":15000,\"output_tokens\":20},\"content\":[]}}\n")
+        // Malformed lines + blank line
+        s1.push_str("\n")
+        s1.push_str("not valid json at all\n")
+        s1.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"truncated\n")
+
+        std.sys.Fs.write(std.path.join(proj, "session1.jsonl"), std.bytes.Bytes.into_vec(move s1))?
+
+        // Session 2: reads the SAME path /repo/src/a.blood once -> must NOT count as duplicate across sessions!
+        // Turn-0 = 20000
+        let s2 = std.bytes.Bytes.new()
+        s2.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"s2_m1\",\"stop_reason\":\"tool_use\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":19900,\"cache_read_input_tokens\":0,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"s2_r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/repo/src/a.blood\"}}]}}\n")
+        s2.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"s2_r1\",\"content\":\"")
+        s2.push_str(payload400)
+        s2.push_str("\"}]}}\n")
+        std.sys.Fs.write(std.path.join(proj, "session2.jsonl"), std.bytes.Bytes.into_vec(move s2))?
+
+        // Session 3 (Turn-0 = 30000) & Session 4 (Turn-0 = 50000) for percentiles
+        std.sys.write_text(
+            std.path.join(proj, "session3.jsonl"),
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"s3_m1\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":30000,\"output_tokens\":10},\"content\":[]}}\n",
+        )?
+        std.sys.write_text(
+            std.path.join(proj, "session4.jsonl"),
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"s4_m1\",\"stop_reason\":\"end_turn\",\"usage\":{\"input_tokens\":0,\"cache_creation_input_tokens\":50000,\"cache_read_input_tokens\":0,\"output_tokens\":10},\"content\":[]}}\n",
+        )?
+        // Non-JSONL file must be ignored
+        std.sys.write_text(std.path.join(proj, "ignore.txt"), "hello world\n")?
+
+        let report = run_audit(AuditOptions {
+            claude_dir: tmp.path(),
+            codex_dir: tmp.join("missing_codex")?,
+        })
+
+        let c = report.claude
+        assert(c.sessions_scanned == 4)
+        assert(c.malformed_lines == 2)
+        // Turns: s1=3, s2=1, s3=1, s4=1 -> 6
+        assert(c.total_turns == 6)
+        assert(c.compactions == 1)
+        assert(c.sessions_with_compaction == 1)
+        assert(c.context_limit_stops == 1)
+
+        // Turn-0 sorted: [12010, 20000, 30000, 50000]
+        // p50: rank=(4*50+99)/100=2 -> idx 1 -> 20000
+        // p90: rank=(4*90+99)/100=4 -> idx 3 -> 50000
+        // max: 50000, mean: 112010 / 4 = 28002
+        assert(c.turn0.sessions_with_turns == 4)
+        assert(c.turn0.p50 == 20000)
+        assert(c.turn0.p90 == 50000)
+        assert(c.turn0.p95 == 50000)
+        assert(c.turn0.max == 50000)
+        assert(c.turn0.mean == 28002)
+
+        // Token sums:
+        // s1: tot_in = 12010 + 13020 + 15005 = 40035, uncached = 35, cc = 11000, cr = 29000, out = 150
+        // s2: tot_in = 20000, uncached = 100, cc = 19900, cr = 0, out = 40
+        // s3: tot_in = 30000, uncached = 0, cc = 0, cr = 30000, out = 10
+        // s4: tot_in = 50000, uncached = 0, cc = 50000, cr = 0, out = 10
+        assert(c.total_input_context_tokens == 140035)
+        assert(c.uncached_input_tokens == 135)
+        assert(c.cache_create_tokens == 80900)
+        assert(c.cache_read_tokens == 59000)
+        assert(c.output_tokens == 210)
+        assert(c.cache_hit_pct > 42.0 && c.cache_hit_pct < 42.2)
+
+        // Repeated reads: only in s1, /repo/src/a.blood read 3 times -> 2 dup reads, 100+50=150 wasted tok
+        assert(c.repeated_reads.sessions_with_dup_reads == 1)
+        assert(c.repeated_reads.unique_files_re_read == 1)
+        assert(c.repeated_reads.duplicate_reads == 2)
+        assert(c.repeated_reads.wasted_tokens == 150)
+
+        // Top tools: Read (3 calls, 1200B -> 300 tok), Bash (1 call, 800B -> 200 tok), code_read (1 call, 200B -> 50 tok)
+        assert(c.top_tools.len() == 3)
+        assert(c.top_tools[0].tool == "Read")
+        assert(c.top_tools[0].calls == 3)
+        assert(c.top_tools[0].est_tokens == 300)
+        assert(c.top_tools[1].tool == "Bash")
+        assert(c.top_tools[1].est_tokens == 200)
+        assert(c.top_tools[2].tool == "mcp__worker-toolpack__code_read")
+        assert(c.top_tools[2].est_tokens == 50)
+
+        // JSON round-trip check
+        let json_out = format_json_report(report)
+        let decoded = std.json.decode<AuditReport>(json_out)?
+        assert(decoded.claude.total_turns == 6)
+        assert(decoded.claude.turn0.p50 == 20000)
+        assert(decoded.claude.repeated_reads.wasted_tokens == 150)
+    }
+}
+
+test "codex_audit_usage_dedup_legacy_fallback_tools_and_compaction" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_codex_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let day_dir = tmp.join("2026/12/26")?
+        std.sys.Fs.make_dir_all(day_dir)?
+
+        let body600 = repeat_char("x", 600)
+        let exec1000 = repeat_char("y", 1000)
+
+        // Session 1: modern Codex with BOTH token_usage_record AND event_msg:token_count -> must NOT double-count!
+        let s1 = std.bytes.Bytes.new()
+        s1.push_str("{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":20000,\"cached_input_tokens\":10000,\"cache_write_input_tokens\":0,\"output_tokens\":100}}}\n")
+        s1.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":20000,\"cached_input_tokens\":10000,\"output_tokens\":100},\"total_token_usage\":{\"input_tokens\":20000,\"cached_input_tokens\":10000,\"output_tokens\":100}}}}\n")
+        s1.push_str("{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":25000,\"cached_input_tokens\":20000,\"cache_write_input_tokens\":0,\"output_tokens\":200}}}\n")
+        s1.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":25000,\"cached_input_tokens\":20000,\"output_tokens\":200},\"total_token_usage\":{\"input_tokens\":45000,\"cached_input_tokens\":30000,\"output_tokens\":300}}}}\n")
+        // function_call read_file twice on same path
+        s1.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.blood\\\"}\"}}\n")
+        s1.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":\"")
+        s1.push_str(body600)
+        s1.push_str("\"}}\n")
+        s1.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"src/lib.blood\\\"}\"}}\n")
+        s1.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":\"")
+        s1.push_str(body600)
+        s1.push_str("\"}}\n")
+        // custom_tool_call exec with array output
+        s1.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"c3\",\"name\":\"exec\",\"input\":\"echo hi\"}}\n")
+        s1.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"c3\",\"output\":[{\"type\":\"text\",\"text\":\"")
+        s1.push_str(exec1000)
+        s1.push_str("\"}]}}\n")
+        // compaction + context limit abort
+        s1.push_str("{\"type\":\"compacted\",\"payload\":{\"window_number\":2}}\n")
+        s1.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"turn_aborted\",\"reason\":\"context_limit_reached\"}}\n")
+        std.sys.Fs.write(std.path.join(day_dir, "rollout-1.jsonl"), std.bytes.Bytes.into_vec(move s1))?
+
+        // Session 2: legacy Codex with ONLY event_msg:token_count + duplicate consecutive total_token_usage
+        let s2 = std.bytes.Bytes.new()
+        s2.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":5000,\"output_tokens\":50},\"total_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":5000,\"output_tokens\":50}}}}\n")
+        // Duplicate consecutive total_token_usage -> must be ignored!
+        s2.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"last_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":5000,\"output_tokens\":50},\"total_token_usage\":{\"input_tokens\":10000,\"cached_input_tokens\":5000,\"output_tokens\":50}}}}\n")
+        s2.push_str("{\"type\":\"event_msg\",\"payload\":{\"type\":\"context_compacted\"}}\n")
+        s2.push_str("{broken json\n")
+        std.sys.Fs.write(std.path.join(day_dir, "rollout-2.jsonl"), std.bytes.Bytes.into_vec(move s2))?
+
+        let report = run_audit(AuditOptions {
+            claude_dir: tmp.join("missing_claude")?,
+            codex_dir: tmp.path(),
+        })
+
+        let x = report.codex
+        assert(x.sessions_scanned == 2)
+        assert(x.malformed_lines == 1)
+        // Turns: s1=2 (from tur, not 4!), s2=1 (from tc deduped, not 2!) -> 3
+        assert(x.total_turns == 3)
+        // Total input: 20000 + 25000 + 10000 = 55000
+        // Cached: 10000 + 20000 + 5000 = 35000
+        // Uncached: 10000 + 5000 + 5000 = 20000
+        // Output: 100 + 200 + 50 = 350
+        assert(x.total_input_context_tokens == 55000)
+        assert(x.cache_read_tokens == 35000)
+        assert(x.uncached_input_tokens == 20000)
+        assert(x.output_tokens == 350)
+        assert(x.compactions == 2)
+        assert(x.sessions_with_compaction == 2)
+        assert(x.context_limit_stops == 1)
+
+        // Turn-0: [10000, 20000]
+        assert(x.turn0.sessions_with_turns == 2)
+        assert(x.turn0.p50 == 10000)
+        assert(x.turn0.max == 20000)
+        assert(x.turn0.mean == 15000)
+
+        // Repeated reads: read_file on src/lib.blood read twice -> 1 dup read, 600/4 = 150 wasted tokens
+        assert(x.repeated_reads.duplicate_reads == 1)
+        assert(x.repeated_reads.wasted_tokens == 150)
+
+        // Top tools: read_file (1200B -> 300 tok) > exec (1000B -> 250 tok)
+        assert(x.top_tools.len() == 2)
+        assert(x.top_tools[0].tool == "read_file")
+        assert(x.top_tools[0].est_tokens == 300)
+        assert(x.top_tools[1].tool == "exec")
+        assert(x.top_tools[1].est_tokens == 250)
+    }
+}
+
+test "static_config_inventory_counts_sizes_and_never_leaks_secrets" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_cfg_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let claude_cfg = tmp.join("claude_cfg")?
+        let codex_cfg = tmp.join("codex_cfg")?
+        std.sys.Fs.make_dir_all(std.path.join(claude_cfg, "skills/alpha"))?
+        std.sys.Fs.make_dir_all(std.path.join(claude_cfg, "skills/beta"))?
+        std.sys.Fs.make_dir_all(std.path.join(claude_cfg, "agents"))?
+        std.sys.Fs.make_dir_all(codex_cfg)?
+
+        std.sys.write_text(std.path.join(claude_cfg, "CLAUDE.md"), repeat_char("r", 400))?
+        std.sys.write_text(std.path.join(claude_cfg, "skills/alpha/SKILL.md"), repeat_char("s", 200))?
+        std.sys.write_text(std.path.join(claude_cfg, "skills/beta/SKILL.md"), repeat_char("t", 600))?
+        std.sys.write_text(std.path.join(claude_cfg, "agents/reviewer.md"), repeat_char("a", 120))?
+        // Also create symlinked skill directory + symlinked settings.json to verify symlink following
+        let ext_dir = tmp.join("ext_targets")?
+        std.sys.Fs.make_dir_all(std.path.join(ext_dir, "gamma_skill"))?
+        std.sys.write_text(std.path.join(ext_dir, "gamma_skill/SKILL.md"), repeat_char("g", 400))?
+        std.sys.Fs.symlink(std.path.join(ext_dir, "gamma_skill"), std.path.join(claude_cfg, "skills/gamma"))?
+
+        std.sys.write_text(
+            std.path.join(ext_dir, "real_settings.json"),
+            "{\"env\":{\"API_KEY\":\"SUPER_SECRET_TOKEN_DO_NOT_LEAK\"},\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"SECRET_CMD_1\"},{\"type\":\"command\",\"command\":\"SECRET_CMD_2\"}]}],\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"SECRET_CMD_3\"}]}]}}",
+        )?
+        std.sys.Fs.symlink(std.path.join(ext_dir, "real_settings.json"), std.path.join(claude_cfg, "settings.json"))?
+        std.sys.write_text(std.path.join(codex_cfg, "AGENTS.md"), repeat_char("z", 320))?
+        std.sys.write_text(std.path.join(codex_cfg, "config.toml"), repeat_char("k", 160))?
+
+        let report = run_audit(AuditOptions {
+            claude_dir: tmp.join("no_c")?,
+            codex_dir: tmp.join("no_x")?,
+            claude_config_dir: claude_cfg,
+            codex_config_dir: codex_cfg,
+        })
+
+        let sc = report.static_config
+        assert(sc.claude_md_bytes == 400)
+        assert(sc.claude_md_est_tokens == 100)
+        assert(sc.claude_skills_count == 3)
+        assert(sc.claude_skills_bytes == 1200)
+        assert(sc.claude_skills_est_tokens == 300)
+        assert(sc.claude_agents_count == 1)
+        assert(sc.claude_agents_bytes == 120)
+        assert(sc.claude_total_hooks == 3)
+        assert(sc.claude_hooks_by_event.len() == 2)
+        assert(sc.claude_hooks_by_event[0].event == "PreToolUse")
+        assert(sc.claude_hooks_by_event[0].hooks == 2)
+        assert(sc.claude_hooks_by_event[0].matchers == 1)
+        assert(sc.claude_hooks_by_event[1].event == "SessionStart")
+        assert(sc.claude_hooks_by_event[1].hooks == 1)
+        assert(sc.codex_agents_md_bytes == 320)
+        assert(sc.codex_agents_md_est_tokens == 80)
+        assert(sc.codex_config_bytes == 160)
+
+        let text = format_text_report(report)
+        let json = format_json_report(report)
+        assert(!text.contains("SUPER_SECRET_TOKEN_DO_NOT_LEAK"))
+        assert(!text.contains("SECRET_CMD_1"))
+        assert(!json.contains("SUPER_SECRET_TOKEN_DO_NOT_LEAK"))
+        assert(!json.contains("SECRET_CMD_1"))
+        assert(text.contains("PreToolUse"))
+    }
+}
+
+test "limit_and_top15_tools_truncation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_lim_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        // Create 3 Claude sessions, test --limit 2
+        for s in 0..3 {
+            let line = "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":1000,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":10},\"content\":[]}}\n"
+            std.sys.write_text(tmp.join("sess_${s}.jsonl")?, line)?
+        }
+        let limited = run_audit(AuditOptions {
+            claude_dir: tmp.path(),
+            codex_dir: tmp.join("none")?,
+            limit: 2,
+        })
+        assert(limited.claude.sessions_scanned == 2)
+        assert(limited.scan.limit_per_provider == 2)
+
+        // Create 1 session with 18 distinct tools to verify top-15 cap
+        let t18 = std.bytes.Bytes.new()
+        for i in 0..18 {
+            let out_len = (i + 1) * 40
+            let body = repeat_char("q", out_len)
+            t18.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"tm_${i}\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":1},\"content\":[{\"type\":\"tool_use\",\"id\":\"tid_${i}\",\"name\":\"Tool_${i}\",\"input\":{}}]}}\n")
+            t18.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tid_${i}\",\"content\":\"")
+            t18.push_str(body)
+            t18.push_str("\"}]}}\n")
+        }
+        let tmp2 = std.r#test.TempDir.with_prefix("bcomp_top15_")?
+        defer std.r#test.TempDir.close(move tmp2)?
+        std.sys.Fs.write(tmp2.join("many_tools.jsonl")?, std.bytes.Bytes.into_vec(move t18))?
+        let r2 = run_audit(AuditOptions {
+            claude_dir: tmp2.path(),
+            codex_dir: tmp2.join("none")?,
+        })
+        assert(r2.claude.top_tools.len() == 15)
+        assert(r2.claude.top_tools[0].tool == "Tool_17")
+        assert(r2.claude.top_tools[14].tool == "Tool_3")
+    }
+}
+
+test "cli_arg_parsing" {
+    let a1: Vec<str> = Vec.new()
+    assert(bcomp.parse_cli_args(a1) is .Help)
+
+    let a2: Vec<str> = Vec.new()
+    a2.push("--version")
+    assert(bcomp.parse_cli_args(a2) is .Version)
+
+    let a3: Vec<str> = Vec.new()
+    a3.push("audit")
+    a3.push("--claude-dir")
+    a3.push("/tmp/c")
+    a3.push("--codex-dir")
+    a3.push("/tmp/x")
+    a3.push("--days")
+    a3.push("14")
+    a3.push("--limit")
+    a3.push("50")
+    a3.push("--json")
+    match bcomp.parse_cli_args(a3) {
+        .Audit { opts } => {
+            assert(opts.claude_dir == "/tmp/c")
+            assert(opts.codex_dir == "/tmp/x")
+            assert(opts.days == 14)
+            assert(opts.limit == 50)
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+
+    let a4: Vec<str> = Vec.new()
+    a4.push("audit")
+    a4.push("--days")
+    a4.push("notanumber")
+    assert(bcomp.parse_cli_args(a4) is .Error { .. })
+
+    let a5: Vec<str> = Vec.new()
+    a5.push("bogus")
+    assert(bcomp.parse_cli_args(a5) is .Error { .. })
+}

@@ -1,0 +1,1819 @@
+namespace bcomp.audit
+
+// Streaming read-only session & Turn-0 token auditor for Claude and Codex transcripts.
+
+pub struct AuditOptions {
+    pub claude_dir: str = "",
+    pub codex_dir: str = "",
+    pub claude_config_dir: str = "",
+    pub codex_config_dir: str = "",
+    pub days: u64 = 0,
+    pub limit: u64 = 0,
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct Turn0Stats {
+    pub sessions_with_turns: u64 = 0,
+    pub p50: u64 = 0,
+    pub p90: u64 = 0,
+    pub p95: u64 = 0,
+    pub max: u64 = 0,
+    pub mean: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ToolWaste {
+    pub tool: str,
+    pub calls: u64,
+    pub output_bytes: u64,
+    pub est_tokens: u64,
+    pub avg_tokens_per_call: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct RepeatedReadStats {
+    pub sessions_with_dup_reads: u64 = 0,
+    pub unique_files_re_read: u64 = 0,
+    pub duplicate_reads: u64 = 0,
+    pub wasted_tokens: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProviderReport {
+    pub provider: str,
+    pub sessions_scanned: u64 = 0,
+    pub bytes_scanned: u64 = 0,
+    pub malformed_lines: u64 = 0,
+    pub total_turns: u64 = 0,
+    pub total_input_context_tokens: u64 = 0,
+    pub uncached_input_tokens: u64 = 0,
+    pub cache_create_tokens: u64 = 0,
+    pub cache_read_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub cache_hit_pct: f64 = 0.0,
+    pub compactions: u64 = 0,
+    pub sessions_with_compaction: u64 = 0,
+    pub context_limit_stops: u64 = 0,
+    pub turn0: Turn0Stats,
+    pub repeated_reads: RepeatedReadStats,
+    pub top_tools: Vec<ToolWaste>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HookEventCount {
+    pub event: str,
+    pub matchers: u64,
+    pub hooks: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct StaticConfigInventory {
+    pub claude_md_bytes: u64 = 0,
+    pub claude_md_est_tokens: u64 = 0,
+    pub claude_settings_bytes: u64 = 0,
+    pub claude_settings_est_tokens: u64 = 0,
+    pub claude_skills_count: u64 = 0,
+    pub claude_skills_bytes: u64 = 0,
+    pub claude_skills_est_tokens: u64 = 0,
+    pub claude_agents_count: u64 = 0,
+    pub claude_agents_bytes: u64 = 0,
+    pub claude_total_hooks: u64 = 0,
+    pub claude_hooks_by_event: Vec<HookEventCount>,
+    pub codex_agents_md_bytes: u64 = 0,
+    pub codex_agents_md_est_tokens: u64 = 0,
+    pub codex_config_bytes: u64 = 0,
+    pub codex_config_est_tokens: u64 = 0,
+    pub codex_skills_count: u64 = 0,
+    pub codex_skills_bytes: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct ScanStats {
+    pub elapsed_ms: u64 = 0,
+    pub files_scanned: u64 = 0,
+    pub bytes_scanned: u64 = 0,
+    pub malformed_lines: u64 = 0,
+    pub days_filter: u64 = 0,
+    pub limit_per_provider: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AuditReport {
+    pub version: str,
+    pub scan: ScanStats,
+    pub claude: ProviderReport,
+    pub codex: ProviderReport,
+    pub static_config: StaticConfigInventory,
+}
+
+// Internal helpers
+
+priv struct FileCandidate {
+    path: str,
+    size: u64,
+    modified_ns: i64,
+}
+
+@derive(Copy)
+priv struct ToolAccum {
+    calls: u64,
+    output_bytes: u64,
+}
+
+priv struct UsageAccum {
+    turns: u64,
+    turn0_input: u64,
+    has_turn0: bool,
+    total_input: u64,
+    uncached_input: u64,
+    cache_create: u64,
+    cache_read: u64,
+    output: u64,
+    last_tot_in: u64,
+    last_tot_out: u64,
+    last_tot_cached: u64,
+    has_last_tot: bool,
+}
+
+priv fn new_usage_accum() -> UsageAccum {
+    UsageAccum {
+        turns: 0,
+        turn0_input: 0,
+        has_turn0: false,
+        total_input: 0,
+        uncached_input: 0,
+        cache_create: 0,
+        cache_read: 0,
+        output: 0,
+        last_tot_in: 0,
+        last_tot_out: 0,
+        last_tot_cached: 0,
+        has_last_tot: false,
+    }
+}
+
+priv struct ProviderAccum {
+    sessions_scanned: u64,
+    bytes_scanned: u64,
+    malformed_lines: u64,
+    total_turns: u64,
+    total_input_context_tokens: u64,
+    uncached_input_tokens: u64,
+    cache_create_tokens: u64,
+    cache_read_tokens: u64,
+    output_tokens: u64,
+    compactions: u64,
+    sessions_with_compaction: u64,
+    context_limit_stops: u64,
+    turn0_samples: Vec<u64>,
+    sessions_with_dup_reads: u64,
+    unique_files_re_read: u64,
+    duplicate_reads: u64,
+    duplicate_read_wasted_tokens: u64,
+    tools: Map<str, ToolAccum>,
+}
+
+priv fn new_provider_accum() -> ProviderAccum {
+    ProviderAccum {
+        sessions_scanned: 0,
+        bytes_scanned: 0,
+        malformed_lines: 0,
+        total_turns: 0,
+        total_input_context_tokens: 0,
+        uncached_input_tokens: 0,
+        cache_create_tokens: 0,
+        cache_read_tokens: 0,
+        output_tokens: 0,
+        compactions: 0,
+        sessions_with_compaction: 0,
+        context_limit_stops: 0,
+        turn0_samples: Vec.new(),
+        sessions_with_dup_reads: 0,
+        unique_files_re_read: 0,
+        duplicate_reads: 0,
+        duplicate_read_wasted_tokens: 0,
+        tools: Map.new(),
+    }
+}
+
+priv struct SessionState {
+    // Shared per-session state
+    tool_by_id: Map<str, str>,
+    read_paths_by_id: Map<str, Vec<str>>,
+    file_read_counts: Map<str, u64>,
+    dup_read_events: u64,
+    dup_read_wasted_tokens: u64,
+    compactions: u64,
+    context_limit_stops: u64,
+    malformed_lines: u64,
+    // Claude-specific
+    seen_msg_ids: Set<str>,
+    seen_limit_msg_ids: Set<str>,
+    claude_usage: UsageAccum,
+    // Codex-specific: prefer token_usage_record if present, fall back to event_msg:token_count
+    codex_tur: UsageAccum,
+    codex_tc: UsageAccum,
+}
+
+priv fn new_session_state() -> SessionState {
+    SessionState {
+        tool_by_id: Map.new(),
+        read_paths_by_id: Map.new(),
+        file_read_counts: Map.new(),
+        dup_read_events: 0,
+        dup_read_wasted_tokens: 0,
+        compactions: 0,
+        context_limit_stops: 0,
+        malformed_lines: 0,
+        seen_msg_ids: Set.new(),
+        seen_limit_msg_ids: Set.new(),
+        claude_usage: new_usage_accum(),
+        codex_tur: new_usage_accum(),
+        codex_tc: new_usage_accum(),
+    }
+}
+
+priv const STREAM_BUF_CAP: u64 = 262144
+priv const MAX_SINGLE_LINE_BYTES: u64 = 67108864
+priv const DAY_NS: i64 = 86400000000000
+
+pub fn est_tokens(byte_len: u64) -> u64 {
+    if byte_len == 0 {
+        return 0
+    }
+    (byte_len + 3) / 4
+}
+
+priv fn bytes_eq(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_ascii_ci(hay: [u8], needle: str) -> bool {
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if hay.len() < nlen {
+        return false
+    }
+    let last = hay.len() - nlen
+    for i in 0..=last {
+        let ok = for j in 0..nlen {
+            let hb = hay[i + j]
+            let nb = needle.byte(j)
+            let hlo = if hb >= 65u8 && hb <= 90u8 { hb + 32u8 } else { hb }
+            let nlo = if nb >= 65u8 && nb <= 90u8 { nb + 32u8 } else { nb }
+            if hlo != nlo {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trim_ascii_slice(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end {
+        let b = raw[start]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = raw[end - 1]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    raw[start..end]
+}
+
+priv fn is_read_tool_name(name: str) -> bool {
+    name == "Read"
+        || name == "read_file"
+        || name == "code_read"
+        || name == "mcp__worker-toolpack__code_read"
+        || name == "mcp__filesystem__read_file"
+}
+
+priv fn record_tool_call(mut acc: ProviderAccum, name: str) {
+    if acc.tools.get_view(name) is .Some(v) {
+        let updated = ToolAccum { calls: v.calls + 1, output_bytes: v.output_bytes }
+        acc.tools.insert(move name.clone(), move updated)
+    } else {
+        let fresh = ToolAccum { calls: 1, output_bytes: 0 }
+        acc.tools.insert(move name.clone(), move fresh)
+    }
+}
+
+priv fn record_tool_output_bytes(mut acc: ProviderAccum, name: str, out_bytes: u64) {
+    if acc.tools.get_view(name) is .Some(v) {
+        let updated = ToolAccum { calls: v.calls, output_bytes: v.output_bytes + out_bytes }
+        acc.tools.insert(move name.clone(), move updated)
+    } else {
+        let fresh = ToolAccum { calls: 0, output_bytes: out_bytes }
+        acc.tools.insert(move name.clone(), move fresh)
+    }
+}
+
+priv fn measure_content_bytes(c: std.json.Cursor) -> u64 {
+    let k = c.kind() ?? std.json.Kind.Null
+    match k {
+        .Str => {
+            try {
+                c.as_str_raw()?.len()
+            } catch {
+                std.json.Bad { .. } => 0u64
+            }
+        },
+        .Array => {
+            let total: u64 = 0
+            let arr = c
+            while true {
+                let next_el: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+                let .Some(el) = next_el else { break }
+                let ek = el.kind() ?? std.json.Kind.Null
+                match ek {
+                    .Str => {
+                        let n = try { el.as_str_raw()?.len() } catch { std.json.Bad { .. } => 0u64 }
+                        total = total + n
+                    },
+                    .Object => {
+                        let obj = el
+                        let found_text = false
+                        while true {
+                            let nf: Option<std.json.Field> = obj.next_field() ?? Option.None
+                            let .Some(f) = nf else { break }
+                            if bytes_eq(f.key_raw, "text") || bytes_eq(f.key_raw, "content") {
+                                let n = try { f.value.as_str_raw()?.len() } catch { std.json.Bad { .. } => 0u64 }
+                                total = total + n
+                                found_text = true
+                            }
+                        }
+                        if !found_text {
+                            let n = try { el.raw()?.len() } catch { std.json.Bad { .. } => 0u64 }
+                            total = total + n
+                        }
+                    },
+                    _ => {
+                        let n = try { el.raw()?.len() } catch { std.json.Bad { .. } => 0u64 }
+                        total = total + n
+                    },
+                }
+            }
+            total
+        },
+        .Null => 0,
+        _ => {
+            try {
+                c.raw()?.len()
+            } catch {
+                std.json.Bad { .. } => 0u64
+            }
+        },
+    }
+}
+
+priv fn extract_read_paths_from_obj(input_cur: std.json.Cursor) -> Vec<str> {
+    let paths: Vec<str> = Vec.new()
+    let k = input_cur.kind() ?? std.json.Kind.Null
+    if !(k is .Object) {
+        return paths
+    }
+    let root = (input_cur.opt_str("root") ?? Option.None) ?? ""
+    let direct_path = (input_cur.opt_str("file_path") ?? Option.None) ?? ""
+    if direct_path.is_empty() {
+        direct_path = (input_cur.opt_str("path") ?? Option.None) ?? ""
+    }
+    if !direct_path.is_empty() {
+        let full = if !root.is_empty() && !direct_path.starts_with("/") {
+            std.path.join(root, direct_path)
+        } else {
+            move direct_path
+        }
+        paths.push(move full)
+        return paths
+    }
+    let slices_cur: Option<std.json.Cursor> = input_cur.opt_field("slices") ?? Option.None
+    if slices_cur is .Some(sc) {
+        let arr = sc
+        let sk = arr.kind() ?? std.json.Kind.Null
+        if sk is .Array {
+            while true {
+                let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+                let .Some(el) = ne else { break }
+                let sp: Option<str> = el.opt_str("path") ?? Option.None
+                if sp is .Some(p) {
+                    if !p.is_empty() {
+                        let full = if !root.is_empty() && !p.starts_with("/") {
+                            std.path.join(root, p)
+                        } else {
+                            move p
+                        }
+                        paths.push(move full)
+                    }
+                }
+            }
+        }
+    }
+    paths
+}
+
+priv fn record_read_result_paths(mut st: SessionState, paths: Vec<str>, out_bytes: u64) {
+    let n = paths.len()
+    if n == 0 {
+        return
+    }
+    let per_path_tokens = est_tokens(out_bytes) / n
+    let rem_tokens = est_tokens(out_bytes) - (per_path_tokens * n)
+    for i in 0..n {
+        let p = paths[i].clone()
+        let prev: u64 = st.file_read_counts.lookup(p) ?? 0u64
+        let next_count = prev + 1
+        st.file_read_counts.insert(move p, move next_count)
+        if prev >= 1 {
+            st.dup_read_events = st.dup_read_events + 1
+            let extra = if i == 0 { per_path_tokens + rem_tokens } else { per_path_tokens }
+            st.dup_read_wasted_tokens = st.dup_read_wasted_tokens + extra
+        }
+    }
+}
+
+priv fn parse_claude_assistant(mut st: SessionState, mut acc: ProviderAccum, msg_cur: std.json.Cursor) {
+    let mk = msg_cur.kind() ?? std.json.Kind.Null
+    if !(mk is .Object) {
+        return
+    }
+    let msg_id = (msg_cur.opt_str("id") ?? Option.None) ?? ""
+
+    // Always scan content blocks for tool_use (Claude emits one row per block for the same message.id)
+    let content_cur: Option<std.json.Cursor> = msg_cur.opt_field("content") ?? Option.None
+    if content_cur is .Some(cc) {
+        let ck = cc.kind() ?? std.json.Kind.Null
+        if ck is .Array {
+            let arr = cc
+            while true {
+                let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+                let .Some(el) = ne else { break }
+                let ek = el.kind() ?? std.json.Kind.Null
+                if !(ek is .Object) {
+                    continue
+                }
+                let is_tu = try {
+                    if el.opt_str_raw("type")? is .Some(tr) {
+                        bytes_eq(tr, "tool_use")
+                    } else {
+                        false
+                    }
+                } catch {
+                    std.json.Bad { .. } => false
+                }
+                if !is_tu {
+                    continue
+                }
+                let tool_name = (el.opt_str("name") ?? Option.None) ?? ""
+                if !tool_name.is_empty() {
+                    let tool_id = (el.opt_str("id") ?? Option.None) ?? ""
+                    record_tool_call(mut acc, tool_name)
+                    if !tool_id.is_empty() {
+                        st.tool_by_id.insert(move tool_id.clone(), move tool_name.clone())
+                        if is_read_tool_name(tool_name) {
+                            let input_cur: Option<std.json.Cursor> = el.opt_field("input") ?? Option.None
+                            if input_cur is .Some(ic) {
+                                let paths = extract_read_paths_from_obj(ic)
+                                if !paths.is_empty() {
+                                    st.read_paths_by_id.insert(move tool_id, move paths)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Check stop_reason for context limit (deduplicated per message.id)
+    let is_limit = try {
+        if msg_cur.opt_str_raw("stop_reason")? is .Some(sr) {
+            bytes_eq(sr, "model_context_window_exceeded")
+                || bytes_eq(sr, "context_limit")
+                || bytes_eq(sr, "max_tokens")
+                || bytes_contains_ascii_ci(sr, "context_window")
+                || bytes_contains_ascii_ci(sr, "context_limit")
+        } else {
+            false
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if is_limit {
+        if msg_id.is_empty() {
+            st.context_limit_stops = st.context_limit_stops + 1
+        } else if !st.seen_limit_msg_ids.contains(msg_id) {
+            st.seen_limit_msg_ids.insert(move msg_id.clone())
+            st.context_limit_stops = st.context_limit_stops + 1
+        }
+    }
+
+    // Deduplicate usage & turns by message.id
+    let count_usage = if msg_id.is_empty() {
+        true
+    } else if st.seen_msg_ids.contains(msg_id) {
+        false
+    } else {
+        st.seen_msg_ids.insert(move msg_id)
+        true
+    }
+
+    if count_usage {
+        let usage_cur: Option<std.json.Cursor> = msg_cur.opt_field("usage") ?? Option.None
+        if usage_cur is .Some(uc) {
+            let uk = uc.kind() ?? std.json.Kind.Null
+            if uk is .Object {
+                let in_tok: u64 = 0
+                let cc_tok: u64 = 0
+                let cr_tok: u64 = 0
+                let out_tok: u64 = 0
+                let uobj = uc
+                while true {
+                    let unf: Option<std.json.Field> = uobj.next_field() ?? Option.None
+                    let .Some(uf) = unf else { break }
+                    if bytes_eq(uf.key_raw, "input_tokens") {
+                        in_tok = uf.value.as_u64() ?? 0u64
+                    } else if bytes_eq(uf.key_raw, "cache_creation_input_tokens") {
+                        cc_tok = uf.value.as_u64() ?? 0u64
+                    } else if bytes_eq(uf.key_raw, "cache_read_input_tokens") {
+                        cr_tok = uf.value.as_u64() ?? 0u64
+                    } else if bytes_eq(uf.key_raw, "output_tokens") {
+                        out_tok = uf.value.as_u64() ?? 0u64
+                    }
+                }
+                let tot_in = in_tok + cc_tok + cr_tok
+                if tot_in > 0 || out_tok > 0 {
+                    st.claude_usage.turns = st.claude_usage.turns + 1
+                    st.claude_usage.total_input = st.claude_usage.total_input + tot_in
+                    st.claude_usage.uncached_input = st.claude_usage.uncached_input + in_tok
+                    st.claude_usage.cache_create = st.claude_usage.cache_create + cc_tok
+                    st.claude_usage.cache_read = st.claude_usage.cache_read + cr_tok
+                    st.claude_usage.output = st.claude_usage.output + out_tok
+                    if !st.claude_usage.has_turn0 && tot_in > 0 {
+                        st.claude_usage.has_turn0 = true
+                        st.claude_usage.turn0_input = tot_in
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn parse_claude_user(mut st: SessionState, mut acc: ProviderAccum, msg_cur: std.json.Cursor) {
+    let mk = msg_cur.kind() ?? std.json.Kind.Null
+    if !(mk is .Object) {
+        return
+    }
+    let content_cur: Option<std.json.Cursor> = msg_cur.opt_field("content") ?? Option.None
+    let .Some(cc) = content_cur else { return }
+    let ck = cc.kind() ?? std.json.Kind.Null
+    if !(ck is .Array) {
+        return
+    }
+    let arr = cc
+    while true {
+        let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+        let .Some(el) = ne else { break }
+        let ek = el.kind() ?? std.json.Kind.Null
+        if !(ek is .Object) {
+            continue
+        }
+        let is_tr = try {
+            if el.opt_str_raw("type")? is .Some(tr) {
+                bytes_eq(tr, "tool_result")
+            } else {
+                false
+            }
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if !is_tr {
+            continue
+        }
+        let tu_id = (el.opt_str("tool_use_id") ?? Option.None) ?? ""
+        let res_content_cur: Option<std.json.Cursor> = el.opt_field("content") ?? Option.None
+        let out_bytes: u64 = if res_content_cur is .Some(rc) {
+            measure_content_bytes(rc)
+        } else {
+            0u64
+        }
+        let tool_name = if !tu_id.is_empty() {
+            st.tool_by_id.lookup(tu_id) ?? "unknown"
+        } else {
+            "unknown"
+        }
+        record_tool_output_bytes(mut acc, tool_name, out_bytes)
+        if !tu_id.is_empty() {
+            if st.read_paths_by_id.lookup(tu_id) is .Some(ps) {
+                record_read_result_paths(mut st, ps, out_bytes)
+            }
+        }
+    }
+}
+
+priv fn process_claude_line(mut st: SessionState, mut acc: ProviderAccum, raw_line: [u8]) {
+    let line = trim_ascii_slice(raw_line)
+    if line.is_empty() {
+        return
+    }
+    if line[0] != 123u8 || line[line.len() - 1] != 125u8 {
+        st.malformed_lines = st.malformed_lines + 1
+        return
+    }
+    let root = std.json.Cursor.new(line)
+    let type_opt = try {
+        root.opt_str_raw("type")?
+    } catch {
+        std.json.Bad { .. } => {
+            st.malformed_lines = st.malformed_lines + 1
+            return
+        }
+    }
+    let .Some(t_raw) = type_opt else { return }
+
+    if bytes_eq(t_raw, "assistant") {
+        let msg_opt = try {
+            root.opt_field("message")?
+        } catch {
+            std.json.Bad { .. } => {
+                st.malformed_lines = st.malformed_lines + 1
+                return
+            }
+        }
+        if msg_opt is .Some(mc) {
+            parse_claude_assistant(mut st, mut acc, mc)
+        }
+    } else if bytes_eq(t_raw, "user") {
+        let msg_opt = try {
+            root.opt_field("message")?
+        } catch {
+            std.json.Bad { .. } => {
+                st.malformed_lines = st.malformed_lines + 1
+                return
+            }
+        }
+        if msg_opt is .Some(mc) {
+            parse_claude_user(mut st, mut acc, mc)
+        }
+    } else if bytes_eq(t_raw, "system") {
+        let is_cmp = try {
+            if root.opt_str_raw("subtype")? is .Some(sraw) {
+                bytes_eq(sraw, "compact_boundary") || bytes_contains_ascii_ci(sraw, "compact")
+            } else {
+                false
+            }
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_cmp {
+            st.compactions = st.compactions + 1
+        }
+    }
+}
+
+priv fn add_codex_usage(mut u: UsageAccum, uc: std.json.Cursor) {
+    let uk = uc.kind() ?? std.json.Kind.Null
+    if !(uk is .Object) {
+        return
+    }
+    let in_tok: u64 = 0
+    let cached_tok: u64 = 0
+    let cw_tok: u64 = 0
+    let out_tok: u64 = 0
+    let obj = uc
+    while true {
+        let nf: Option<std.json.Field> = obj.next_field() ?? Option.None
+        let .Some(f) = nf else { break }
+        if bytes_eq(f.key_raw, "input_tokens") {
+            in_tok = f.value.as_u64() ?? 0u64
+        } else if bytes_eq(f.key_raw, "cached_input_tokens") {
+            cached_tok = f.value.as_u64() ?? 0u64
+        } else if bytes_eq(f.key_raw, "cache_write_input_tokens") {
+            cw_tok = f.value.as_u64() ?? 0u64
+        } else if bytes_eq(f.key_raw, "output_tokens") {
+            out_tok = f.value.as_u64() ?? 0u64
+        }
+    }
+    if in_tok == 0 && out_tok == 0 {
+        return
+    }
+    // In Codex / OpenAI API, input_tokens already includes cached_input_tokens.
+    let uncached = if in_tok >= cached_tok { in_tok - cached_tok } else { 0u64 }
+    let tot_in = if in_tok >= cached_tok { in_tok } else { in_tok + cached_tok }
+    u.turns = u.turns + 1
+    u.total_input = u.total_input + tot_in
+    u.uncached_input = u.uncached_input + uncached
+    u.cache_create = u.cache_create + cw_tok
+    u.cache_read = u.cache_read + cached_tok
+    u.output = u.output + out_tok
+    if !u.has_turn0 && tot_in > 0 {
+        u.has_turn0 = true
+        u.turn0_input = tot_in
+    }
+}
+
+priv fn parse_codex_event_msg(mut st: SessionState, p_cur: std.json.Cursor) {
+    let pt_opt: Option<[u8]> = p_cur.opt_str_raw("type") ?? Option.None
+    let .Some(pt_raw) = pt_opt else { return }
+
+    if bytes_eq(pt_raw, "token_count") {
+        let info_cur: Option<std.json.Cursor> = p_cur.opt_field("info") ?? Option.None
+        if info_cur is .Some(ic) {
+            let ik = ic.kind() ?? std.json.Kind.Null
+            if ik is .Object {
+                let tot_u: Option<std.json.Cursor> = ic.opt_field("total_token_usage") ?? Option.None
+                let last_u: Option<std.json.Cursor> = ic.opt_field("last_token_usage") ?? Option.None
+                // Deduplicate consecutive identical total_token_usage emissions
+                let is_dup = false
+                if tot_u is .Some(tc) {
+                    let tin = tc.u64_or("input_tokens", 0) ?? 0u64
+                    let tout = tc.u64_or("output_tokens", 0) ?? 0u64
+                    let tcached = tc.u64_or("cached_input_tokens", 0) ?? 0u64
+                    if st.codex_tc.has_last_tot
+                        && st.codex_tc.last_tot_in == tin
+                        && st.codex_tc.last_tot_out == tout
+                        && st.codex_tc.last_tot_cached == tcached
+                    {
+                        is_dup = true
+                    } else {
+                        st.codex_tc.has_last_tot = true
+                        st.codex_tc.last_tot_in = tin
+                        st.codex_tc.last_tot_out = tout
+                        st.codex_tc.last_tot_cached = tcached
+                    }
+                }
+                if !is_dup {
+                    if last_u is .Some(lu) {
+                        add_codex_usage(mut st.codex_tc, lu)
+                    }
+                }
+            }
+        }
+    } else if bytes_eq(pt_raw, "context_compacted") || bytes_contains_ascii_ci(pt_raw, "compact") {
+        st.compactions = st.compactions + 1
+    } else if bytes_eq(pt_raw, "turn_aborted") {
+        let is_lim = try {
+            if p_cur.opt_str_raw("reason")? is .Some(rr) {
+                bytes_contains_ascii_ci(rr, "context") || bytes_contains_ascii_ci(rr, "limit")
+            } else {
+                false
+            }
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_lim {
+            st.context_limit_stops = st.context_limit_stops + 1
+        }
+    } else if bytes_eq(pt_raw, "error") {
+        let is_lim = try {
+            if p_cur.opt_str_raw("message")? is .Some(mr) {
+                bytes_contains_ascii_ci(mr, "context_length")
+                    || bytes_contains_ascii_ci(mr, "context_window")
+                    || bytes_contains_ascii_ci(mr, "context_limit")
+            } else {
+                false
+            }
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        if is_lim {
+            st.context_limit_stops = st.context_limit_stops + 1
+        }
+    }
+}
+
+priv fn parse_codex_response_item(mut st: SessionState, mut acc: ProviderAccum, p_cur: std.json.Cursor) {
+    let pt_opt: Option<[u8]> = p_cur.opt_str_raw("type") ?? Option.None
+    let .Some(pt_raw) = pt_opt else { return }
+
+    if bytes_eq(pt_raw, "function_call") || bytes_eq(pt_raw, "custom_tool_call") {
+        let tool_name = (p_cur.opt_str("name") ?? Option.None) ?? ""
+        if !tool_name.is_empty() {
+            let call_id = (p_cur.opt_str("call_id") ?? Option.None) ?? ""
+            record_tool_call(mut acc, tool_name)
+            if !call_id.is_empty() {
+                st.tool_by_id.insert(move call_id.clone(), move tool_name.clone())
+                if is_read_tool_name(tool_name) {
+                    let args_cur: Option<std.json.Cursor> = p_cur.opt_field("arguments") ?? Option.None
+                    let arg_src: Option<std.json.Cursor> = if args_cur is .Some(ac) {
+                        Option.Some(ac)
+                    } else {
+                        p_cur.opt_field("input") ?? Option.None
+                    }
+                    if arg_src is .Some(ac) {
+                        let ak = ac.kind() ?? std.json.Kind.Null
+                        let paths: Vec<str> = match ak {
+                            .Object => extract_read_paths_from_obj(ac),
+                            .Str => {
+                                let decoded = ac.as_str() ?? ""
+                                if !decoded.is_empty() {
+                                    let inner = std.json.Cursor.new(std.bytes.of_str(decoded))
+                                    extract_read_paths_from_obj(inner)
+                                } else {
+                                    Vec.new()
+                                }
+                            },
+                            _ => Vec.new(),
+                        }
+                        if !paths.is_empty() {
+                            st.read_paths_by_id.insert(move call_id, move paths)
+                        }
+                    }
+                }
+            }
+        }
+    } else if bytes_eq(pt_raw, "function_call_output") || bytes_eq(pt_raw, "custom_tool_call_output") {
+        let call_id = (p_cur.opt_str("call_id") ?? Option.None) ?? ""
+        let output_cur: Option<std.json.Cursor> = p_cur.opt_field("output") ?? Option.None
+        let out_bytes: u64 = if output_cur is .Some(oc) {
+            measure_content_bytes(oc)
+        } else {
+            0u64
+        }
+        let name = if !call_id.is_empty() {
+            st.tool_by_id.lookup(call_id) ?? "unknown"
+        } else {
+            "unknown"
+        }
+        record_tool_output_bytes(mut acc, name, out_bytes)
+        if !call_id.is_empty() {
+            if st.read_paths_by_id.lookup(call_id) is .Some(ps) {
+                record_read_result_paths(mut st, ps, out_bytes)
+            }
+        }
+    }
+}
+
+priv fn process_codex_line(mut st: SessionState, mut acc: ProviderAccum, raw_line: [u8]) {
+    let line = trim_ascii_slice(raw_line)
+    if line.is_empty() {
+        return
+    }
+    if line[0] != 123u8 || line[line.len() - 1] != 125u8 {
+        st.malformed_lines = st.malformed_lines + 1
+        return
+    }
+    let root = std.json.Cursor.new(line)
+    let type_opt = try {
+        root.opt_str_raw("type")?
+    } catch {
+        std.json.Bad { .. } => {
+            st.malformed_lines = st.malformed_lines + 1
+            return
+        }
+    }
+    let .Some(t_raw) = type_opt else { return }
+
+    if bytes_eq(t_raw, "token_usage_record") {
+        let payload_cur = try {
+            root.opt_field("payload")?
+        } catch {
+            std.json.Bad { .. } => {
+                st.malformed_lines = st.malformed_lines + 1
+                return
+            }
+        }
+        if payload_cur is .Some(pc) {
+            let uc: Option<std.json.Cursor> = pc.opt_field("usage") ?? Option.None
+            if uc is .Some(u) {
+                add_codex_usage(mut st.codex_tur, u)
+            }
+        }
+    } else if bytes_eq(t_raw, "event_msg") {
+        let payload_cur = try {
+            root.opt_field("payload")?
+        } catch {
+            std.json.Bad { .. } => {
+                st.malformed_lines = st.malformed_lines + 1
+                return
+            }
+        }
+        if payload_cur is .Some(pc) {
+            let pk = pc.kind() ?? std.json.Kind.Null
+            if pk is .Object {
+                parse_codex_event_msg(mut st, pc)
+            }
+        }
+    } else if bytes_eq(t_raw, "response_item") {
+        let payload_cur = try {
+            root.opt_field("payload")?
+        } catch {
+            std.json.Bad { .. } => {
+                st.malformed_lines = st.malformed_lines + 1
+                return
+            }
+        }
+        if payload_cur is .Some(pc) {
+            let pk = pc.kind() ?? std.json.Kind.Null
+            if pk is .Object {
+                parse_codex_response_item(mut st, mut acc, pc)
+            }
+        }
+    } else if bytes_eq(t_raw, "compacted") {
+        st.compactions = st.compactions + 1
+    }
+}
+
+priv fn merge_usage_into_provider(u: UsageAccum, mut acc: ProviderAccum) {
+    acc.total_turns = acc.total_turns + u.turns
+    acc.total_input_context_tokens = acc.total_input_context_tokens + u.total_input
+    acc.uncached_input_tokens = acc.uncached_input_tokens + u.uncached_input
+    acc.cache_create_tokens = acc.cache_create_tokens + u.cache_create
+    acc.cache_read_tokens = acc.cache_read_tokens + u.cache_read
+    acc.output_tokens = acc.output_tokens + u.output
+    if u.has_turn0 {
+        acc.turn0_samples.push(u.turn0_input)
+    }
+}
+
+priv fn finalize_session(st: SessionState, mut acc: ProviderAccum, is_claude: bool) {
+    acc.sessions_scanned = acc.sessions_scanned + 1
+    acc.malformed_lines = acc.malformed_lines + st.malformed_lines
+    acc.compactions = acc.compactions + st.compactions
+    if st.compactions > 0 {
+        acc.sessions_with_compaction = acc.sessions_with_compaction + 1
+    }
+    acc.context_limit_stops = acc.context_limit_stops + st.context_limit_stops
+
+    if is_claude {
+        merge_usage_into_provider(st.claude_usage, mut acc)
+    } else if st.codex_tur.turns > 0 {
+        merge_usage_into_provider(st.codex_tur, mut acc)
+    } else {
+        merge_usage_into_provider(st.codex_tc, mut acc)
+    }
+
+    if st.dup_read_events > 0 {
+        acc.sessions_with_dup_reads = acc.sessions_with_dup_reads + 1
+        acc.duplicate_reads = acc.duplicate_reads + st.dup_read_events
+        acc.duplicate_read_wasted_tokens = acc.duplicate_read_wasted_tokens + st.dup_read_wasted_tokens
+        let unique_reread: u64 = 0
+        let keys = st.file_read_counts.keys_view()
+        for k in keys {
+            if st.file_read_counts.get_view(k) is .Some(cnt) {
+                if cnt > 1 {
+                    unique_reread = unique_reread + 1
+                }
+            }
+        }
+        acc.unique_files_re_read = acc.unique_files_re_read + unique_reread
+    }
+}
+
+priv fn find_newline(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let n = data.len()
+    while i < n {
+        if data[i] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn stream_jsonl_file(
+    path: str,
+    is_claude: bool,
+    mut buf: std.bytes.Bytes,
+    mut acc: ProviderAccum,
+) needs { std.sys.Fs } {
+    let fd_res = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let st = new_session_state()
+    buf.clear()
+    let scan_from: u64 = 0
+    let skipping_oversized = false
+    let file_bytes: u64 = 0
+
+    while true {
+        let got = try {
+            std.sys.Fs.read_some(fd_res, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0 {
+            break
+        }
+        file_bytes = file_bytes + got
+
+        let consumed: u64 = 0
+        let search_at = scan_from
+        while true {
+            let nl = find_newline(buf.view_of(), search_at)
+            let .Some(nl_pos) = nl else { break }
+            if skipping_oversized {
+                skipping_oversized = false
+            } else {
+                let line_slice = buf.view_of()[consumed..nl_pos]
+                if is_claude {
+                    process_claude_line(mut st, mut acc, line_slice)
+                } else {
+                    process_codex_line(mut st, mut acc, line_slice)
+                }
+            }
+            consumed = nl_pos + 1
+            search_at = consumed
+        }
+        if consumed > 0 {
+            buf.consume(consumed)
+            scan_from = buf.len()
+        } else if buf.len() > MAX_SINGLE_LINE_BYTES {
+            // Safety valve for pathological single-line blobs without newlines
+            buf.clear()
+            scan_from = 0
+            skipping_oversized = true
+            st.malformed_lines = st.malformed_lines + 1
+        } else {
+            scan_from = buf.len()
+        }
+    }
+
+    if !skipping_oversized && buf.len() > 0 {
+        let tail = buf.view_of()
+        if is_claude {
+            process_claude_line(mut st, mut acc, tail)
+        } else {
+            process_codex_line(mut st, mut acc, tail)
+        }
+    }
+
+    std.sys.Fs.close_quiet(move fd_res)
+    acc.bytes_scanned = acc.bytes_scanned + file_bytes
+    finalize_session(st, mut acc, is_claude)
+}
+
+priv fn collect_jsonl_files(
+    dir: str,
+    cutoff_ns: Option<i64>,
+    mut out: Vec<FileCandidate>,
+) needs { std.sys.Fs } {
+    let stack: Vec<str> = Vec.new()
+    let root_ok = std.sys.Fs.exists(dir) ?? false
+    if !root_ok {
+        return
+    }
+    stack.push(move dir.clone())
+
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        let entries = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for e in entries {
+            let full = std.path.join(cur, e.name)
+            match e.kind {
+                .Dir => {
+                    stack.push(move full)
+                },
+                .File => {
+                    if e.name.ends_with(".jsonl") {
+                        let st_opt: Option<std.sys.Stat> = try {
+                            .Some(std.sys.Fs.stat(full)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        if st_opt is .Some(st) {
+                            let keep = if cutoff_ns is .Some(cut) {
+                                st.modified.ns >= cut
+                            } else {
+                                true
+                            }
+                            if keep {
+                                out.push(FileCandidate {
+                                    path: move full,
+                                    size: st.len,
+                                    modified_ns: st.modified.ns,
+                                })
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn percentile_sorted(sorted: Vec<u64>, pct: u64) -> u64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0
+    }
+    if pct == 0 {
+        return sorted[0]
+    }
+    if pct >= 100 {
+        return sorted[n - 1]
+    }
+    let rank = (n * pct + 99) / 100
+    let idx = if rank == 0 { 0u64 } else { rank - 1 }
+    let clamped = if idx >= n { n - 1 } else { idx }
+    sorted[clamped]
+}
+
+priv fn build_turn0_stats(mut samples: Vec<u64>) -> Turn0Stats {
+    let n = samples.len()
+    if n == 0 {
+        return Turn0Stats {}
+    }
+    samples.sort()
+    let sum: u64 = 0
+    for v in samples {
+        sum = sum + v
+    }
+    Turn0Stats {
+        sessions_with_turns: n,
+        p50: percentile_sorted(samples, 50),
+        p90: percentile_sorted(samples, 90),
+        p95: percentile_sorted(samples, 95),
+        max: samples[n - 1],
+        mean: sum / n,
+    }
+}
+
+priv fn build_top_tools(tools: Map<str, ToolAccum>, max_items: u64) -> Vec<ToolWaste> {
+    let all: Vec<ToolWaste> = Vec.new()
+    let keys = tools.keys_view()
+    for k in keys {
+        if tools.get_view(k) is .Some(v) {
+            let toks = est_tokens(v.output_bytes)
+            let avg = if v.calls > 0 { toks / v.calls } else { 0u64 }
+            all.push(ToolWaste {
+                tool: k.clone(),
+                calls: v.calls,
+                output_bytes: v.output_bytes,
+                est_tokens: toks,
+                avg_tokens_per_call: avg,
+            })
+        }
+    }
+    all.sort_by { (a: ToolWaste, b: ToolWaste) -> std.Ordering =>
+        if a.est_tokens > b.est_tokens {
+            std.Ordering.Less
+        } else if a.est_tokens < b.est_tokens {
+            std.Ordering.Greater
+        } else if a.calls > b.calls {
+            std.Ordering.Less
+        } else if a.calls < b.calls {
+            std.Ordering.Greater
+        } else {
+            a.tool.cmp(b.tool)
+        }
+    }
+    if all.len() <= max_items {
+        return all
+    }
+    let top: Vec<ToolWaste> = Vec.with_capacity(max_items)
+    for i in 0..max_items {
+        top.push(all[i].clone())
+    }
+    top
+}
+
+priv fn finalize_provider(move provider: str, move acc: ProviderAccum) -> ProviderReport {
+    let hit_pct: f64 = if acc.total_input_context_tokens > 0 {
+        (acc.cache_read_tokens.to_f64() * 100.0) / acc.total_input_context_tokens.to_f64()
+    } else {
+        0.0
+    }
+    let t0 = build_turn0_stats(mut acc.turn0_samples)
+    let top = build_top_tools(acc.tools, 15)
+    ProviderReport {
+        provider: move provider,
+        sessions_scanned: acc.sessions_scanned,
+        bytes_scanned: acc.bytes_scanned,
+        malformed_lines: acc.malformed_lines,
+        total_turns: acc.total_turns,
+        total_input_context_tokens: acc.total_input_context_tokens,
+        uncached_input_tokens: acc.uncached_input_tokens,
+        cache_create_tokens: acc.cache_create_tokens,
+        cache_read_tokens: acc.cache_read_tokens,
+        output_tokens: acc.output_tokens,
+        cache_hit_pct: hit_pct,
+        compactions: acc.compactions,
+        sessions_with_compaction: acc.sessions_with_compaction,
+        context_limit_stops: acc.context_limit_stops,
+        turn0: move t0,
+        repeated_reads: RepeatedReadStats {
+            sessions_with_dup_reads: acc.sessions_with_dup_reads,
+            unique_files_re_read: acc.unique_files_re_read,
+            duplicate_reads: acc.duplicate_reads,
+            wasted_tokens: acc.duplicate_read_wasted_tokens,
+        },
+        top_tools: move top,
+    }
+}
+
+priv fn stat_follow_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn file_size_or_zero(path: str) -> u64 needs { std.sys.Fs } {
+    if stat_follow_opt(path) is .Some(st) {
+        if st.kind is .File { st.len } else { 0u64 }
+    } else {
+        0u64
+    }
+}
+
+priv fn count_skills_dir(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64)
+    }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        let effective_kind = if e.kind is .Symlink {
+            if stat_follow_opt(full) is .Some(st) { st.kind } else { std.sys.FileKind.Other }
+        } else {
+            e.kind
+        }
+        match effective_kind {
+            .Dir => {
+                count = count + 1
+                let skill_md = std.path.join(full, "SKILL.md")
+                let sz = file_size_or_zero(skill_md)
+                if sz > 0 {
+                    bytes = bytes + sz
+                } else {
+                    let sub_entries = std.sys.Fs.list(full) ?? Vec.new()
+                    for se in sub_entries {
+                        if se.name.ends_with(".md") {
+                            bytes = bytes + file_size_or_zero(std.path.join(full, se.name))
+                        }
+                    }
+                }
+            },
+            .File => {
+                if e.name.ends_with(".md") {
+                    count = count + 1
+                    bytes = bytes + file_size_or_zero(full)
+                }
+            },
+            _ => {},
+        }
+    }
+    (count, bytes)
+}
+
+priv fn count_md_dir(dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return (0u64, 0u64)
+    }
+    let count: u64 = 0
+    let bytes: u64 = 0
+    for e in entries {
+        if e.name.ends_with(".md") {
+            let sz = file_size_or_zero(std.path.join(dir, e.name))
+            if sz > 0 {
+                count = count + 1
+                bytes = bytes + sz
+            }
+        }
+    }
+    (count, bytes)
+}
+
+priv fn read_config_file_follow(path: str, max_bytes: u64) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        .Some(std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn parse_hooks_inventory(settings_path: str) -> (u64, Vec<HookEventCount>) needs { std.sys.Fs } {
+    let events: Vec<HookEventCount> = Vec.new()
+    let total_hooks: u64 = 0
+    let .Some(raw) = read_config_file_follow(settings_path, 16777216) else {
+        return (0u64, events)
+    }
+    let root = std.json.Cursor.new(raw.view_of())
+    let hooks_cur: Option<std.json.Cursor> = root.opt_field("hooks") ?? Option.None
+    let .Some(hc) = hooks_cur else { return (0u64, events) }
+    let hk = hc.kind() ?? std.json.Kind.Null
+    if !(hk is .Object) {
+        return (0u64, events)
+    }
+    let hobj = hc
+    while true {
+        let nf: Option<std.json.Field> = hobj.next_field() ?? Option.None
+        let .Some(f) = nf else { break }
+        let ev_name = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        let ek = f.value.kind() ?? std.json.Kind.Null
+        if !(ek is .Array) {
+            continue
+        }
+        let matchers: u64 = 0
+        let hooks: u64 = 0
+        let arr = f.value
+        while true {
+            let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+            let .Some(el) = ne else { break }
+            matchers = matchers + 1
+            let nested: Option<std.json.Cursor> = el.opt_field("hooks") ?? Option.None
+            if nested is .Some(nc) {
+                let nk = nc.kind() ?? std.json.Kind.Null
+                if nk is .Array {
+                    let narr = nc
+                    let sub_cnt: u64 = 0
+                    while true {
+                        let sne: Option<std.json.Cursor> = narr.next_elem() ?? Option.None
+                        let .Some(_) = sne else { break }
+                        sub_cnt = sub_cnt + 1
+                    }
+                    hooks = hooks + sub_cnt
+                } else {
+                    hooks = hooks + 1
+                }
+            } else {
+                hooks = hooks + 1
+            }
+        }
+        total_hooks = total_hooks + hooks
+        events.push(HookEventCount {
+            event: move ev_name,
+            matchers: matchers,
+            hooks: hooks,
+        })
+    }
+    events.sort_by { (a: HookEventCount, b: HookEventCount) -> std.Ordering =>
+        if a.hooks > b.hooks {
+            std.Ordering.Less
+        } else if a.hooks < b.hooks {
+            std.Ordering.Greater
+        } else {
+            a.event.cmp(b.event)
+        }
+    }
+    (total_hooks, events)
+}
+
+priv fn scan_static_config(claude_cfg: str, codex_cfg: str) -> StaticConfigInventory needs { std.sys.Fs } {
+    let claude_md_bytes: u64 = 0
+    let claude_settings_bytes: u64 = 0
+    let claude_skills_count: u64 = 0
+    let claude_skills_bytes: u64 = 0
+    let claude_agents_count: u64 = 0
+    let claude_agents_bytes: u64 = 0
+    let claude_total_hooks: u64 = 0
+    let claude_hooks_by_event: Vec<HookEventCount> = Vec.new()
+
+    if !claude_cfg.is_empty() {
+        claude_md_bytes = file_size_or_zero(std.path.join(claude_cfg, "CLAUDE.md"))
+        let settings_path = std.path.join(claude_cfg, "settings.json")
+        claude_settings_bytes = file_size_or_zero(settings_path)
+        if claude_settings_bytes > 0 {
+            let (th, evs) = parse_hooks_inventory(settings_path)
+            claude_total_hooks = th
+            claude_hooks_by_event = move evs
+        }
+        let (sc, sb) = count_skills_dir(std.path.join(claude_cfg, "skills"))
+        claude_skills_count = sc
+        claude_skills_bytes = sb
+        let (ac, ab) = count_md_dir(std.path.join(claude_cfg, "agents"))
+        claude_agents_count = ac
+        claude_agents_bytes = ab
+    }
+
+    let codex_agents_md_bytes: u64 = 0
+    let codex_config_bytes: u64 = 0
+    let codex_skills_count: u64 = 0
+    let codex_skills_bytes: u64 = 0
+
+    if !codex_cfg.is_empty() {
+        codex_agents_md_bytes = file_size_or_zero(std.path.join(codex_cfg, "AGENTS.md"))
+        codex_config_bytes = file_size_or_zero(std.path.join(codex_cfg, "config.toml"))
+        let (csc, csb) = count_skills_dir(std.path.join(codex_cfg, "skills"))
+        codex_skills_count = csc
+        codex_skills_bytes = csb
+    }
+
+    StaticConfigInventory {
+        claude_md_bytes: claude_md_bytes,
+        claude_md_est_tokens: est_tokens(claude_md_bytes),
+        claude_settings_bytes: claude_settings_bytes,
+        claude_settings_est_tokens: est_tokens(claude_settings_bytes),
+        claude_skills_count: claude_skills_count,
+        claude_skills_bytes: claude_skills_bytes,
+        claude_skills_est_tokens: est_tokens(claude_skills_bytes),
+        claude_agents_count: claude_agents_count,
+        claude_agents_bytes: claude_agents_bytes,
+        claude_total_hooks: claude_total_hooks,
+        claude_hooks_by_event: move claude_hooks_by_event,
+        codex_agents_md_bytes: codex_agents_md_bytes,
+        codex_agents_md_est_tokens: est_tokens(codex_agents_md_bytes),
+        codex_config_bytes: codex_config_bytes,
+        codex_config_est_tokens: est_tokens(codex_config_bytes),
+        codex_skills_count: codex_skills_count,
+        codex_skills_bytes: codex_skills_bytes,
+    }
+}
+
+priv fn scan_provider(
+    move provider: str,
+    dir: str,
+    is_claude: bool,
+    cutoff_ns: Option<i64>,
+    limit: u64,
+    mut buf: std.bytes.Bytes,
+) -> ProviderReport needs { std.sys.Fs } {
+    let acc = new_provider_accum()
+    if dir.is_empty() {
+        return finalize_provider(move provider, move acc)
+    }
+    let files: Vec<FileCandidate> = Vec.new()
+    collect_jsonl_files(dir, cutoff_ns, mut files)
+
+    // Newest sessions first so --limit picks the most recent ones deterministically
+    files.sort_by { (a: FileCandidate, b: FileCandidate) -> std.Ordering =>
+        if a.modified_ns > b.modified_ns {
+            std.Ordering.Less
+        } else if a.modified_ns < b.modified_ns {
+            std.Ordering.Greater
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
+
+    let count = if limit > 0 && files.len() > limit { limit } else { files.len() }
+    for i in 0..count {
+        stream_jsonl_file(files[i].path, is_claude, mut buf, mut acc)
+    }
+
+    finalize_provider(move provider, move acc)
+}
+
+pub fn resolve_default_options(opts: AuditOptions) -> AuditOptions needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let claude_dir = if !opts.claude_dir.is_empty() {
+        opts.claude_dir.clone()
+    } else if !home.is_empty() {
+        std.path.join(std.path.join(home, ".claude"), "projects")
+    } else {
+        ""
+    }
+    let codex_dir = if !opts.codex_dir.is_empty() {
+        opts.codex_dir.clone()
+    } else if !home.is_empty() {
+        std.path.join(std.path.join(home, ".codex"), "sessions")
+    } else {
+        ""
+    }
+    let claude_cfg = if !opts.claude_config_dir.is_empty() {
+        opts.claude_config_dir.clone()
+    } else if opts.claude_dir.is_empty() && !home.is_empty() {
+        std.path.join(home, ".claude")
+    } else if !opts.claude_dir.is_empty() {
+        // Keep custom --claude-dir runs isolated from real $HOME; check passed dir for config files
+        opts.claude_dir.clone()
+    } else {
+        ""
+    }
+    let codex_cfg = if !opts.codex_config_dir.is_empty() {
+        opts.codex_config_dir.clone()
+    } else if opts.codex_dir.is_empty() && !home.is_empty() {
+        std.path.join(home, ".codex")
+    } else if !opts.codex_dir.is_empty() {
+        opts.codex_dir.clone()
+    } else {
+        ""
+    }
+    AuditOptions {
+        claude_dir: move claude_dir,
+        codex_dir: move codex_dir,
+        claude_config_dir: move claude_cfg,
+        codex_config_dir: move codex_cfg,
+        days: opts.days,
+        limit: opts.limit,
+        as_json: opts.as_json,
+    }
+}
+
+pub fn run_audit(opts: AuditOptions) -> AuditReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let start_ns = std.sys.Clock.now()
+    let resolved = resolve_default_options(opts)
+    let cutoff_ns: Option<i64> = if resolved.days > 0 {
+        let wall_ns = std.sys.Clock.wall().ns
+        let span = resolved.days.to_i64() * DAY_NS
+        .Some(wall_ns - span)
+    } else {
+        .None
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
+    let claude = scan_provider("claude", resolved.claude_dir, true, cutoff_ns, resolved.limit, mut buf)
+    let codex = scan_provider("codex", resolved.codex_dir, false, cutoff_ns, resolved.limit, mut buf)
+    let static_cfg = scan_static_config(resolved.claude_config_dir, resolved.codex_config_dir)
+
+    let end_ns = std.sys.Clock.now()
+    let elapsed_ns = if end_ns >= start_ns { end_ns - start_ns } else { 0u64 }
+    let elapsed_ms = elapsed_ns / 1000000u64
+
+    let scan = ScanStats {
+        elapsed_ms: elapsed_ms,
+        files_scanned: claude.sessions_scanned + codex.sessions_scanned,
+        bytes_scanned: claude.bytes_scanned + codex.bytes_scanned,
+        malformed_lines: claude.malformed_lines + codex.malformed_lines,
+        days_filter: resolved.days,
+        limit_per_provider: resolved.limit,
+    }
+
+    AuditReport {
+        version: "0.1.0",
+        scan: move scan,
+        claude: move claude,
+        codex: move codex,
+        static_config: move static_cfg,
+    }
+}
+
+// Human-readable report formatting (counts & aggregate stats only — zero secrets or raw paths)
+
+priv fn fmt_u64_commas(n: u64) -> str {
+    let raw = std.text.show(n)
+    let len = raw.len()
+    if len <= 3 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(len + (len / 3))
+    let rem = len % 3
+    for i in 0..len {
+        if i > 0 && (i % 3 == rem) {
+            out.push_byte(44u8) // ','
+        }
+        out.push_byte(raw.byte(i))
+    }
+    out.to_str() ?? raw
+}
+
+priv fn fmt_tenths(whole_x10: u64) -> str {
+    let hi = whole_x10 / 10
+    let lo = whole_x10 % 10
+    "${hi}.${lo}"
+}
+
+priv fn fmt_pct(pct: f64) -> str {
+    let scaled = (pct * 10.0 + 0.5).to_u64()
+    "${fmt_tenths(scaled)}%"
+}
+
+priv fn fmt_mb(bytes: u64) -> str {
+    // 1 MB = 1_048_576 bytes -> tenths of MB
+    let tenths = (bytes * 10 + 524288) / 1048576
+    "${fmt_tenths(tenths)} MB"
+}
+
+priv fn fmt_kb(bytes: u64) -> str {
+    let tenths = (bytes * 10 + 512) / 1024
+    "${fmt_tenths(tenths)} KB"
+}
+
+priv fn push_provider_section(mut out: std.bytes.Bytes, p: ProviderReport) {
+    out.push_str("\n=== ")
+    out.push_str(if p.provider == "claude" { "Claude" } else { "Codex" })
+    out.push_str(" ===\n")
+
+    if p.sessions_scanned == 0 {
+        out.push_str("  No sessions scanned.\n")
+        return
+    }
+
+    let avg_turns = if p.sessions_scanned > 0 { p.total_turns / p.sessions_scanned } else { 0u64 }
+    out.push_str("  Sessions: ")
+    out.push_str(fmt_u64_commas(p.sessions_scanned))
+    out.push_str("  |  Bytes: ")
+    out.push_str(fmt_mb(p.bytes_scanned))
+    out.push_str("  |  Turns: ")
+    out.push_str(fmt_u64_commas(p.total_turns))
+    out.push_str(" (avg ")
+    out.push_str(fmt_u64_commas(avg_turns))
+    out.push_str("/session)\n")
+
+    out.push_str("  Turn-0 Footprint (tokens): ")
+    if p.turn0.sessions_with_turns == 0 {
+        out.push_str("none\n")
+    } else {
+        out.push_str("p50=")
+        out.push_str(fmt_u64_commas(p.turn0.p50))
+        out.push_str("  p90=")
+        out.push_str(fmt_u64_commas(p.turn0.p90))
+        out.push_str("  p95=")
+        out.push_str(fmt_u64_commas(p.turn0.p95))
+        out.push_str("  max=")
+        out.push_str(fmt_u64_commas(p.turn0.max))
+        out.push_str("  mean=")
+        out.push_str(fmt_u64_commas(p.turn0.mean))
+        out.push_str("  (n=")
+        out.push_str(fmt_u64_commas(p.turn0.sessions_with_turns))
+        out.push_str(")\n")
+    }
+
+    out.push_str("  Token Spend: total_in=")
+    out.push_str(fmt_u64_commas(p.total_input_context_tokens))
+    out.push_str("  uncached=")
+    out.push_str(fmt_u64_commas(p.uncached_input_tokens))
+    out.push_str("  cache_create=")
+    out.push_str(fmt_u64_commas(p.cache_create_tokens))
+    out.push_str("  cache_read=")
+    out.push_str(fmt_u64_commas(p.cache_read_tokens))
+    out.push_str("  output=")
+    out.push_str(fmt_u64_commas(p.output_tokens))
+    out.push_str("\n")
+
+    out.push_str("  Health: cache_hit=")
+    out.push_str(fmt_pct(p.cache_hit_pct))
+    out.push_str("  compactions=")
+    out.push_str(fmt_u64_commas(p.compactions))
+    out.push_str(" (")
+    out.push_str(fmt_u64_commas(p.sessions_with_compaction))
+    out.push_str(" sessions)  context_limit_stops=")
+    out.push_str(fmt_u64_commas(p.context_limit_stops))
+    if p.malformed_lines > 0 {
+        out.push_str("  malformed_lines=")
+        out.push_str(fmt_u64_commas(p.malformed_lines))
+    }
+    out.push_str("\n")
+
+    out.push_str("  Repeated File Reads: dup_reads=")
+    out.push_str(fmt_u64_commas(p.repeated_reads.duplicate_reads))
+    out.push_str("  unique_files_reread=")
+    out.push_str(fmt_u64_commas(p.repeated_reads.unique_files_re_read))
+    out.push_str("  sessions=")
+    out.push_str(fmt_u64_commas(p.repeated_reads.sessions_with_dup_reads))
+    out.push_str("  est_wasted_tokens=")
+    out.push_str(fmt_u64_commas(p.repeated_reads.wasted_tokens))
+    out.push_str("\n")
+
+    if !p.top_tools.is_empty() {
+        out.push_str("  Top Tools by Est. Output Tokens:\n")
+        for tw in p.top_tools {
+            out.push_str("    - ")
+            out.push_str(tw.tool)
+            out.push_str(": ")
+            out.push_str(fmt_u64_commas(tw.est_tokens))
+            out.push_str(" tok (")
+            out.push_str(fmt_u64_commas(tw.calls))
+            out.push_str(" calls, avg ")
+            out.push_str(fmt_u64_commas(tw.avg_tokens_per_call))
+            out.push_str(" tok/call, ")
+            out.push_str(fmt_kb(tw.output_bytes))
+            out.push_str(")\n")
+        }
+    }
+}
+
+pub fn format_text_report(r: AuditReport) -> str {
+    let out = std.bytes.Bytes.with_capacity(4096)
+    out.push_str("bcomp audit v")
+    out.push_str(r.version)
+    out.push_str("\n")
+    out.push_str("Scan: ")
+    out.push_str(fmt_u64_commas(r.scan.files_scanned))
+    out.push_str(" files, ")
+    out.push_str(fmt_mb(r.scan.bytes_scanned))
+    out.push_str(" in ")
+    out.push_str(fmt_u64_commas(r.scan.elapsed_ms))
+    out.push_str(" ms")
+    if r.scan.days_filter > 0 {
+        out.push_str(" (last ")
+        out.push_str(std.text.show(r.scan.days_filter))
+        out.push_str(" days)")
+    }
+    if r.scan.limit_per_provider > 0 {
+        out.push_str(" (limit ")
+        out.push_str(std.text.show(r.scan.limit_per_provider))
+        out.push_str("/provider)")
+    }
+    if r.scan.malformed_lines > 0 {
+        out.push_str(" [")
+        out.push_str(fmt_u64_commas(r.scan.malformed_lines))
+        out.push_str(" malformed lines skipped]")
+    }
+    out.push_str("\n")
+
+    push_provider_section(mut out, r.claude)
+    push_provider_section(mut out, r.codex)
+
+    out.push_str("\n=== Static Config & Hook Inventory (counts/sizes only) ===\n")
+    let sc = r.static_config
+    out.push_str("  Claude CLAUDE.md: ")
+    out.push_str(fmt_u64_commas(sc.claude_md_bytes))
+    out.push_str(" bytes (~")
+    out.push_str(fmt_u64_commas(sc.claude_md_est_tokens))
+    out.push_str(" tok)\n")
+
+    out.push_str("  Claude settings.json: ")
+    out.push_str(fmt_u64_commas(sc.claude_settings_bytes))
+    out.push_str(" bytes (~")
+    out.push_str(fmt_u64_commas(sc.claude_settings_est_tokens))
+    out.push_str(" tok)  |  hooks=")
+    out.push_str(fmt_u64_commas(sc.claude_total_hooks))
+    out.push_str("\n")
+
+    if !sc.claude_hooks_by_event.is_empty() {
+        out.push_str("  Claude Hooks by Lifecycle Event:\n")
+        for he in sc.claude_hooks_by_event {
+            out.push_str("    - ")
+            out.push_str(he.event)
+            out.push_str(": ")
+            out.push_str(fmt_u64_commas(he.hooks))
+            out.push_str(" hooks (")
+            out.push_str(fmt_u64_commas(he.matchers))
+            out.push_str(" matchers)\n")
+        }
+    }
+
+    out.push_str("  Claude skills/: ")
+    out.push_str(fmt_u64_commas(sc.claude_skills_count))
+    out.push_str(" skills, ")
+    out.push_str(fmt_u64_commas(sc.claude_skills_bytes))
+    out.push_str(" bytes (~")
+    out.push_str(fmt_u64_commas(sc.claude_skills_est_tokens))
+    out.push_str(" tok)\n")
+
+    if sc.claude_agents_count > 0 {
+        out.push_str("  Claude agents/: ")
+        out.push_str(fmt_u64_commas(sc.claude_agents_count))
+        out.push_str(" files, ")
+        out.push_str(fmt_u64_commas(sc.claude_agents_bytes))
+        out.push_str(" bytes\n")
+    }
+
+    out.push_str("  Codex AGENTS.md: ")
+    out.push_str(fmt_u64_commas(sc.codex_agents_md_bytes))
+    out.push_str(" bytes (~")
+    out.push_str(fmt_u64_commas(sc.codex_agents_md_est_tokens))
+    out.push_str(" tok)\n")
+
+    out.push_str("  Codex config.toml: ")
+    out.push_str(fmt_u64_commas(sc.codex_config_bytes))
+    out.push_str(" bytes (~")
+    out.push_str(fmt_u64_commas(sc.codex_config_est_tokens))
+    out.push_str(" tok)\n")
+
+    if sc.codex_skills_count > 0 {
+        out.push_str("  Codex skills/: ")
+        out.push_str(fmt_u64_commas(sc.codex_skills_count))
+        out.push_str(" skills, ")
+        out.push_str(fmt_u64_commas(sc.codex_skills_bytes))
+        out.push_str(" bytes\n")
+    }
+
+    out.to_str() ?? "bcomp audit: failed to encode report\n"
+}
+
+pub fn format_json_report(r: AuditReport) -> str {
+    let compact = std.json.encode(r)
+    std.json.format_pretty(compact) ?? compact
+}

@@ -4,13 +4,150 @@ pub fn version() -> str {
     "0.1.0"
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    try {
-        std.sys.Stdio.write_out("bcomp 0.1.0 — Blood dynamic context-window compiler\n")?
-    } catch {
-        _ => return 1
+pub enum CliAction {
+    Help,
+    Version,
+    Audit { opts: bcomp.audit.AuditOptions },
+    Error { message: str },
+}
+
+pub fn usage_text() -> str {
+    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only scan transcripts modified within the last N days\n  --limit N           Max most-recent sessions to scan per provider\n  --json              Emit machine-readable JSON report\n"
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliAction {
+    if args.is_empty() {
+        return .Help
     }
-    0
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return .Version
+    }
+    if cmd != "audit" {
+        return .Error { message: "unknown command: ${cmd} (run 'bcomp --help')" }
+    }
+
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let days: u64 = 0
+    let limit: u64 = 0
+    let as_json = false
+
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--json" {
+            as_json = true
+            i = i + 1
+        } else if arg == "--claude-dir" {
+            if i + 1 >= n {
+                return .Error { message: "missing value for --claude-dir" }
+            }
+            claude_dir = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--codex-dir" {
+            if i + 1 >= n {
+                return .Error { message: "missing value for --codex-dir" }
+            }
+            codex_dir = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--days" {
+            if i + 1 >= n {
+                return .Error { message: "missing value for --days" }
+            }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --days value: ${raw}" }
+            }
+            days = parsed
+            i = i + 2
+        } else if arg == "--limit" {
+            if i + 1 >= n {
+                return .Error { message: "missing value for --limit" }
+            }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --limit value: ${raw}" }
+            }
+            limit = parsed
+            i = i + 2
+        } else {
+            return .Error { message: "unknown option for audit: ${arg}" }
+        }
+    }
+
+    .Audit {
+        opts: bcomp.audit.AuditOptions {
+            claude_dir: move claude_dir,
+            codex_dir: move codex_dir,
+            days: days,
+            limit: limit,
+            as_json: as_json,
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        match parse_cli_args(args) {
+            .Help => {
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(usage_text()))?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp: write failed: $e")
+                        return 1
+                    }
+                }
+                0
+            },
+            .Version => {
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str("bcomp ${version()}\n"))?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp: write failed: $e")
+                        return 1
+                    }
+                }
+                0
+            },
+            .Error { message } => {
+                std.sys.Stdio.eprintln("bcomp: ${message}")
+                1
+            },
+            .Audit { opts } => {
+                let want_json = opts.as_json
+                let report = bcomp.audit.run_audit(opts)
+                let output = if want_json {
+                    let s = bcomp.audit.format_json_report(report)
+                    "${s}\n"
+                } else {
+                    bcomp.audit.format_text_report(report)
+                }
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(output))?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp: write failed: $e")
+                        return 1
+                    }
+                }
+                0
+            },
+        }
+    }
 }
 
 test "version_nonempty" {
