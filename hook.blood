@@ -1,0 +1,558 @@
+namespace bcomp.hook
+
+// Native <1 ms Claude Code hook subcommand (`bcomp hook`).
+// Reads Claude Code hook JSON from stdin and emits valid Claude hook JSON to stdout:
+//   - UserPromptSubmit / PreToolUse: runs `bcomp rules match` + `bcomp read-check` (for Read),
+//     emitting `hookSpecificOutput.additionalContext` ONLY when matched.
+//   - PostToolUse: compresses noisy Bash tool responses at `--boundary tool-result`
+//     (saving redacted 0600 raw escape logs).
+// 100% Fail-Open Guarantee: BCOMP_OFF=1, malformed/empty stdin, missing rules,
+// read-only cache/raw dir, or any unexpected error ALWAYS exits 0 with safe no-op stdout.
+
+pub const DEFAULT_HOOK_BUDGET: u64 = 800
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum HookEvent {
+    PreToolUse,
+    PostToolUse,
+    UserPromptSubmit,
+    Unknown,
+}
+
+pub fn parse_hook_event(s: str) -> HookEvent {
+    let t = s.trim()
+    if t == "PreToolUse" || t == "pre_tool_use" || t == "pretooluse" {
+        .PreToolUse
+    } else if t == "PostToolUse" || t == "post_tool_use" || t == "posttooluse" {
+        .PostToolUse
+    } else if t == "UserPromptSubmit" || t == "user_prompt_submit" || t == "userpromptsubmit" {
+        .UserPromptSubmit
+    } else {
+        .Unknown
+    }
+}
+
+pub fn hook_event_name(e: HookEvent) -> str {
+    match e {
+        .PreToolUse => "PreToolUse",
+        .PostToolUse => "PostToolUse",
+        .UserPromptSubmit => "UserPromptSubmit",
+        .Unknown => "",
+    }
+}
+
+pub struct HookOptions {
+    pub event: HookEvent = HookEvent.Unknown,
+    pub rules_path: str = "",
+    pub cache_dir: str = "",
+    pub raw_dir: str = "",
+    pub budget: u64 = DEFAULT_HOOK_BUDGET,
+}
+
+pub struct HookRunResult {
+    pub exit_code: u8 = 0,
+    pub stdout: str = "",
+    pub elapsed_us: f64 = 0.0,
+    pub matched: bool = false,
+    pub failed_open: bool = false,
+}
+
+priv struct ParsedHookPayload {
+    ok: bool,
+    session_id: str,
+    hook_event_name: str,
+    tool_name: str,
+    prompt: str,
+    file_path: str,
+    command: str,
+    offset: u64,
+    limit: u64,
+    force: bool,
+    response_text: str,
+}
+
+// ============================================================================
+// Fast Zero-Copy JSON Payload Helpers (100% fail-open on bad JSON)
+// ============================================================================
+
+priv fn bytes_eq(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_slice(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end {
+        let b = raw[start]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = raw[end - 1]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    raw[start..end]
+}
+
+priv fn extract_tool_response_text(c: std.json.Cursor) -> str {
+    let k = c.kind() ?? std.json.Kind.Null
+    match k {
+        .Str => c.as_str() ?? "",
+        .Object => {
+            let stdout_s: str = ""
+            let stderr_s: str = ""
+            let output_s: str = ""
+            let content_s: str = ""
+            let text_s: str = ""
+            let obj = c
+            while true {
+                let nf: Option<std.json.Field> = try {
+                    obj.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return ""
+                }
+                let .Some(f) = nf else { break }
+                if bytes_eq(f.key_raw, "stdout") {
+                    stdout_s = f.value.as_str() ?? ""
+                } else if bytes_eq(f.key_raw, "stderr") {
+                    stderr_s = f.value.as_str() ?? ""
+                } else if bytes_eq(f.key_raw, "output") {
+                    output_s = f.value.as_str() ?? ""
+                } else if bytes_eq(f.key_raw, "content") {
+                    content_s = extract_tool_response_text(f.value)
+                } else if bytes_eq(f.key_raw, "text") {
+                    text_s = f.value.as_str() ?? ""
+                }
+            }
+            if !stdout_s.is_empty() || !stderr_s.is_empty() {
+                if !stdout_s.is_empty() && !stderr_s.is_empty() {
+                    return "${stdout_s}\n${stderr_s}"
+                }
+                if !stdout_s.is_empty() { return stdout_s }
+                return stderr_s
+            }
+            if !output_s.is_empty() { return output_s }
+            if !content_s.is_empty() { return content_s }
+            text_s
+        },
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            let arr = c
+            while true {
+                let ne: Option<std.json.Cursor> = try {
+                    arr.next_elem()?
+                } catch {
+                    std.json.Bad { .. } => return ""
+                }
+                let .Some(el) = ne else { break }
+                let piece = extract_tool_response_text(el)
+                if !piece.is_empty() {
+                    if !out.is_empty() { out.push_byte(10u8) }
+                    out.push_str(piece)
+                }
+            }
+            out.to_str() ?? ""
+        },
+        _ => "",
+    }
+}
+
+priv fn parse_hook_payload(raw: [u8]) -> ParsedHookPayload {
+    let empty = ParsedHookPayload {
+        ok: false,
+        session_id: "",
+        hook_event_name: "",
+        tool_name: "",
+        prompt: "",
+        file_path: "",
+        command: "",
+        offset: 0,
+        limit: 0,
+        force: false,
+        response_text: "",
+    }
+    let trimmed = trim_ascii_slice(raw)
+    if trimmed.len() < 2 || trimmed[0] != 123u8 || trimmed[trimmed.len() - 1] != 125u8 {
+        return empty
+    }
+
+    let root = std.json.Cursor.new(trimmed)
+    let rk = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => return empty
+    }
+    if !(rk is .Object) {
+        return empty
+    }
+
+    let res = ParsedHookPayload {
+        ok: true,
+        session_id: "",
+        hook_event_name: "",
+        tool_name: "",
+        prompt: "",
+        file_path: "",
+        command: "",
+        offset: 0,
+        limit: 0,
+        force: false,
+        response_text: "",
+    }
+
+    let obj = root
+    while true {
+        let nf = try {
+            obj.next_field()?
+        } catch {
+            std.json.Bad { .. } => return empty
+        }
+        let .Some(f) = nf else { break }
+
+        if bytes_eq(f.key_raw, "session_id") {
+            res.session_id = f.value.as_str() ?? ""
+        } else if bytes_eq(f.key_raw, "hook_event_name") {
+            res.hook_event_name = f.value.as_str() ?? ""
+        } else if bytes_eq(f.key_raw, "tool_name") {
+            res.tool_name = f.value.as_str() ?? ""
+        } else if bytes_eq(f.key_raw, "prompt") || bytes_eq(f.key_raw, "user_prompt") {
+            if res.prompt.is_empty() {
+                res.prompt = f.value.as_str() ?? ""
+            }
+        } else if bytes_eq(f.key_raw, "tool_input") {
+            let ik = f.value.kind() ?? std.json.Kind.Null
+            if ik is .Object {
+                let iobj = f.value
+                while true {
+                    let inf = try {
+                        iobj.next_field()?
+                    } catch {
+                        std.json.Bad { .. } => return empty
+                    }
+                    let .Some(inf_f) = inf else { break }
+                    if bytes_eq(inf_f.key_raw, "file_path") || bytes_eq(inf_f.key_raw, "path") {
+                        if res.file_path.is_empty() {
+                            res.file_path = inf_f.value.as_str() ?? ""
+                        }
+                    } else if bytes_eq(inf_f.key_raw, "command") || bytes_eq(inf_f.key_raw, "cmd") {
+                        if res.command.is_empty() {
+                            res.command = inf_f.value.as_str() ?? ""
+                        }
+                    } else if bytes_eq(inf_f.key_raw, "offset") {
+                        res.offset = inf_f.value.as_u64() ?? 0u64
+                    } else if bytes_eq(inf_f.key_raw, "limit") {
+                        res.limit = inf_f.value.as_u64() ?? 0u64
+                    } else if bytes_eq(inf_f.key_raw, "force") {
+                        res.force = inf_f.value.as_bool() ?? false
+                    }
+                }
+            }
+        } else if bytes_eq(f.key_raw, "tool_response") || bytes_eq(f.key_raw, "tool_output") {
+            if res.response_text.is_empty() {
+                res.response_text = extract_tool_response_text(f.value)
+            }
+        }
+    }
+
+    res
+}
+
+priv fn is_read_tool_name(name: str) -> bool {
+    name == "Read" || name == "read_file" || name == "code_read"
+}
+
+priv fn is_bash_tool_name(name: str) -> bool {
+    name == "Bash" || name == "bash"
+}
+
+priv fn strip_token_punct(tok: str) -> str {
+    let n = tok.len()
+    let a: u64 = 0
+    while a < n {
+        let b = tok.byte(a)
+        if b == 34u8 || b == 39u8 || b == 96u8 || b == 40u8 || b == 91u8 || b == 123u8 {
+            a = a + 1
+        } else {
+            break
+        }
+    }
+    let e = n
+    while e > a {
+        let b = tok.byte(e - 1)
+        if b == 34u8 || b == 39u8 || b == 96u8 || b == 41u8 || b == 93u8 || b == 125u8 || b == 44u8 || b == 59u8 || b == 58u8 || b == 46u8 || b == 63u8 || b == 33u8 {
+            e = e - 1
+        } else {
+            break
+        }
+    }
+    if a >= e {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(e - a)
+    for i in a..e {
+        out.push_byte(tok.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn looks_like_file_token(tok: str) -> bool {
+    if tok.len() < 3 || tok.contains("://") {
+        return false
+    }
+    if tok.contains("/") {
+        return true
+    }
+    // Check for `name.ext` with 1..8 ASCII letters/digits after last '.'
+    let dot_pos: Option<u64> = .None
+    for i in 0..tok.len() {
+        if tok.byte(i) == 46u8 {
+            dot_pos = .Some(i)
+        }
+    }
+    let .Some(dp) = dot_pos else { return false }
+    if dp == 0 || dp + 1 >= tok.len() {
+        return false
+    }
+    let ext_len = tok.len() - dp - 1
+    if ext_len < 1 || ext_len > 8 {
+        return false
+    }
+    for i in (dp + 1)..tok.len() {
+        let b = tok.byte(i)
+        let is_alnum = (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+        if !is_alnum {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_prompt_file_candidates(prompt: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let n = prompt.len()
+    let i: u64 = 0
+    while i < n && out.len() < 16 {
+        while i < n {
+            let b = prompt.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                i = i + 1
+            } else {
+                break
+            }
+        }
+        let start = i
+        while i < n {
+            let b = prompt.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+                break
+            }
+            i = i + 1
+        }
+        if i > start {
+            let raw_tok = prompt[start..i].clone()
+            let clean = strip_token_punct(raw_tok)
+            if looks_like_file_token(clean) && !seen.contains(clean) {
+                seen.insert(clean.clone())
+                out.push(move clean)
+            }
+        }
+    }
+    out
+}
+
+priv fn encode_hook_additional_context(event_name: str, additional_context: str) -> str {
+    let ev_json = std.json.encode(event_name)
+    let ctx_json = std.json.encode(additional_context)
+    "{\"hookSpecificOutput\":{\"hookEventName\":${ev_json},\"additionalContext\":${ctx_json}}}\n"
+}
+
+// ============================================================================
+// Core Hook Execution (100% Fail-Open, <1 ms)
+// ============================================================================
+
+priv fn finish_hook(t0: u64, move stdout: str, matched: bool, failed_open: bool) -> HookRunResult needs { std.sys.Clock } {
+    let t1 = std.sys.Clock.now()
+    let elapsed_us = if t1 >= t0 { (t1 - t0).to_f64() / 1000.0 } else { 0.0 }
+    HookRunResult {
+        exit_code: 0u8,
+        stdout: move stdout,
+        elapsed_us: elapsed_us,
+        matched: matched,
+        failed_open: failed_open,
+    }
+}
+
+pub fn run_hook_bytes(
+    stdin_bytes: [u8],
+    opts: HookOptions,
+) -> HookRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let t0 = std.sys.Clock.now()
+
+    // Instant kill switch: BCOMP_OFF=1 -> exit 0 with empty stdout
+    if bcomp.filter.is_bcomp_off() {
+        return finish_hook(t0, "", false, false)
+    }
+
+    let payload = parse_hook_payload(stdin_bytes)
+    if !payload.ok {
+        return finish_hook(t0, "", false, true)
+    }
+
+    let eff_event = match opts.event {
+        .Unknown => parse_hook_event(payload.hook_event_name),
+        other => other,
+    }
+    let eff_budget = if opts.budget == 0 { DEFAULT_HOOK_BUDGET } else { opts.budget }
+
+    match eff_event {
+        .Unknown => finish_hook(t0, "", false, true),
+        .UserPromptSubmit => {
+            if opts.rules_path.is_empty() || payload.prompt.trim().is_empty() {
+                return finish_hook(t0, "", false, false)
+            }
+            let files = extract_prompt_file_candidates(payload.prompt)
+            let r = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+                rules_path: opts.rules_path.clone(),
+                files: move files,
+                cmd: payload.prompt.clone(),
+                session: payload.session_id.clone(),
+                cache_dir: opts.cache_dir.clone(),
+                budget: eff_budget,
+                as_json: false,
+            })
+            if !r.ok {
+                return finish_hook(t0, "", false, true)
+            }
+            if r.disabled || r.injected_count == 0 || r.rendered.is_empty() {
+                return finish_hook(t0, "", false, false)
+            }
+            let out = encode_hook_additional_context("UserPromptSubmit", r.rendered)
+            finish_hook(t0, move out, true, false)
+        },
+        .PreToolUse => {
+            let parts: Vec<str> = Vec.new()
+            let had_soft_err = false
+
+            // 1. JIT rule match against file_path / command
+            if !opts.rules_path.is_empty() && (!payload.file_path.is_empty() || !payload.command.is_empty()) {
+                let files: Vec<str> = Vec.new()
+                if !payload.file_path.is_empty() {
+                    files.push(payload.file_path.clone())
+                }
+                let r = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+                    rules_path: opts.rules_path.clone(),
+                    files: move files,
+                    cmd: payload.command.clone(),
+                    session: payload.session_id.clone(),
+                    cache_dir: opts.cache_dir.clone(),
+                    budget: eff_budget,
+                    as_json: false,
+                })
+                if !r.ok {
+                    had_soft_err = true
+                } else if !r.disabled && r.injected_count > 0 && !r.rendered.is_empty() {
+                    parts.push(r.rendered.clone())
+                }
+            }
+
+            // 2. Duplicate-read check for `Read` tool calls
+            if is_read_tool_name(payload.tool_name) && !payload.file_path.is_empty() && !payload.force {
+                let rng: str = if payload.offset > 0 && payload.limit > 0 {
+                    "${payload.offset}:${payload.offset + payload.limit - 1}"
+                } else {
+                    ""
+                }
+                let sess = if !payload.session_id.is_empty() {
+                    payload.session_id.clone()
+                } else {
+                    "claude-hook"
+                }
+                let rc = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+                    session: move sess,
+                    file: payload.file_path.clone(),
+                    range: move rng,
+                    cache_dir: opts.cache_dir.clone(),
+                    force: false,
+                    as_json: false,
+                })
+                if !rc.ok {
+                    had_soft_err = true
+                } else if rc.status == "HIT" && !rc.message.is_empty() {
+                    parts.push(rc.message.clone())
+                }
+            }
+
+            if parts.is_empty() {
+                return finish_hook(t0, "", false, had_soft_err)
+            }
+            let combined = std.text.join(parts, "\n")
+            let out = encode_hook_additional_context("PreToolUse", combined)
+            finish_hook(t0, move out, true, false)
+        },
+        .PostToolUse => {
+            if !is_bash_tool_name(payload.tool_name) || payload.response_text.is_empty() {
+                return finish_hook(t0, "", false, false)
+            }
+            let raw_bytes = std.bytes.of_str(payload.response_text)
+            let res = bcomp.filter.filter_bytes(
+                raw_bytes.view_of(),
+                bcomp.filter.FilterOptions {
+                    kind: bcomp.filter.FilterKind.Auto,
+                    max_lines: bcomp.filter.DEFAULT_MAX_LINES,
+                    save_raw_dir: opts.raw_dir.clone(),
+                    cmd_hint: payload.command.clone(),
+                    save_raw: true,
+                    boundary: bcomp.filter.FilterBoundary.ToolResult,
+                    stdout_is_tty: true,
+                    verbatim: false,
+                },
+            )
+            if !res.compressed {
+                return finish_hook(t0, "", false, false)
+            }
+            let compressed_text = std.text.from_utf8_lossy(res.output.view_of())
+            let out = encode_hook_additional_context("PostToolUse", compressed_text)
+            finish_hook(t0, move out, true, false)
+        },
+    }
+}
+
+pub fn run_hook_stdio(
+    opts: HookOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    // Immediate kill-switch check before even reading stdin!
+    if bcomp.filter.is_bcomp_off() {
+        return 0u8
+    }
+    let stdin_buf = try {
+        std.sys.Stdio.read_all_bytes(16777216u64)?
+    } catch {
+        std.sys.IoError { .. } => return 0u8
+    }
+    let res = run_hook_bytes(stdin_buf.view_of(), opts)
+    if !res.stdout.is_empty() {
+        let _ = try {
+            std.sys.Stdio.write_out(std.bytes.of_str(res.stdout))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    0u8
+}

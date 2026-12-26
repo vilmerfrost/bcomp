@@ -28,20 +28,139 @@ test "torture_4_read_cache_stub_and_force_passes" {
     }
 }
 
-test "torture_suite_all_4_pass_and_cli_parses_flags" {
+test "torture_5_log_bomb_10mb_passes" {
     provide { std.sys.Host } {
-        let report = bcomp.torture.run_all_torture_checks()
-        assert(report.all_passed)
-        assert(report.total == 4)
-        assert(report.passed == 4)
-        assert(report.failed == 0)
+        // Unoptimized `blood test` (--dev) uses relaxed timing budget; release binary & `blood test --release` enforce <50 ms strictly.
+        let r = bcomp.torture.run_torture_5_log_bomb_10mb_with_budget_ms(1000)
+        assert(r.passed)
+    }
+}
+
+test "torture_6_binary_and_invalid_utf8_passes" {
+    let r = bcomp.torture.run_torture_6_binary_and_invalid_utf8()
+    assert(r.passed)
+}
+
+test "torture_7_hook_fail_open_adversarial_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_7_hook_fail_open_adversarial()
+        assert(r.passed)
+    }
+}
+
+test "torture_8_secret_redaction_and_raw_gc_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_8_secret_redaction_and_raw_gc()
+        assert(r.passed)
+    }
+}
+
+test "codex_exec_envelope_unwrapping_and_redaction_preserves_normal_errors" {
+    // Codex JS-REPL JSON envelope unwraps and classifies as Json
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("Script completed\nWall time 0.3 seconds\nOutput:\n{\"status\":\"ok\",\"items\":[")
+    for i in 0..55 {
+        if i > 0 { jb.push_str(",") }
+        jb.push_str("{\"id\":")
+        jb.push_u64(i)
+        jb.push_str(",\"val\":\"payload_item_")
+        jb.push_u64(i)
+        jb.push_str("\"}")
+    }
+    jb.push_str("]}\n")
+    let res = bcomp.filter.filter_in_memory(
+        jb.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "await fetchItems()",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    assert(res.compressed)
+    assert(res.kind is .Json)
+    let out = std.text.from_utf8_lossy(res.output.view_of())
+    assert(out.contains("Script completed"))
+    assert(!out.contains("Wall time 0.3 seconds"))
+
+    // Secret redaction must NOT mangle normal prose like "password authentication failed"
+    let prose = "FATAL: password authentication failed for user \"app\"\nAPI_KEY=real_secret_key_999\n"
+    let red = std.text.from_utf8_lossy(bcomp.filter.redact_secrets(std.bytes.of_str(prose).view_of()).view_of())
+    assert(red.contains("FATAL: password authentication failed for user \"app\""))
+    assert(!red.contains("real_secret_key_999"))
+    assert(red.contains("API_KEY=[REDACTED]"))
+}
+
+test "torture_suite_all_8_pass_and_cli_parses_flags" {
+    provide { std.sys.Host } {
+        let r1 = bcomp.torture.run_round1_torture_checks()
+        assert(r1.all_passed && r1.total == 4 && r1.passed == 4)
+
+        assert(bcomp.torture.run_torture_5_log_bomb_10mb_with_budget_ms(1000).passed)
+        assert(bcomp.torture.run_torture_6_binary_and_invalid_utf8().passed)
+        assert(bcomp.torture.run_torture_7_hook_fail_open_adversarial().passed)
+        assert(bcomp.torture.run_torture_8_secret_redaction_and_raw_gc().passed)
     }
 
     let tc_args: Vec<str> = Vec.new()
     tc_args.push("torture-check")
+    tc_args.push("--round2")
     tc_args.push("--json")
     match bcomp.parse_cli_args(tc_args) {
-        .TortureCheck { as_json } => assert(as_json),
+        .TortureCheck { mode, as_json } => {
+            assert(mode is .Round2)
+            assert(as_json)
+        },
+        _ => assert(false),
+    }
+
+    let tc_all: Vec<str> = Vec.new()
+    tc_all.push("torture-check")
+    tc_all.push("--all")
+    match bcomp.parse_cli_args(tc_all) {
+        .TortureCheck { mode, as_json } => {
+            assert(mode is .All)
+            assert(!as_json)
+        },
+        _ => assert(false),
+    }
+
+    let hk_args: Vec<str> = Vec.new()
+    hk_args.push("hook")
+    hk_args.push("--event")
+    hk_args.push("PreToolUse")
+    hk_args.push("--rules")
+    hk_args.push("/tmp/rules.toml")
+    hk_args.push("--cache-dir")
+    hk_args.push("/tmp/cache")
+    hk_args.push("--raw-dir")
+    hk_args.push("/tmp/raw")
+    hk_args.push("--budget")
+    hk_args.push("600")
+    match bcomp.parse_cli_args(hk_args) {
+        .Hook { opts } => {
+            assert(opts.event is .PreToolUse)
+            assert(opts.rules_path == "/tmp/rules.toml")
+            assert(opts.cache_dir == "/tmp/cache")
+            assert(opts.raw_dir == "/tmp/raw")
+            assert(opts.budget == 600)
+        },
+        _ => assert(false),
+    }
+
+    let gc_args: Vec<str> = Vec.new()
+    gc_args.push("gc")
+    gc_args.push("--raw-dir")
+    gc_args.push("/tmp/bcomp-raw")
+    gc_args.push("--max-age-hours")
+    gc_args.push("48")
+    gc_args.push("--json")
+    match bcomp.parse_cli_args(gc_args) {
+        .Gc { opts } => {
+            assert(opts.raw_dir == "/tmp/bcomp-raw")
+            assert(opts.max_age_hours == 48)
+            assert(opts.as_json)
+        },
         _ => assert(false),
     }
 

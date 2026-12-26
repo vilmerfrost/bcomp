@@ -1,10 +1,23 @@
 namespace bcomp.torture
 
-// Adversarial 4-test torture suite (`bcomp torture-check`) verifying:
-// 1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
-// 2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
-// 3. Prompt-cache append-only prefix preservation invariant
-// 4. Duplicate same-file read stub ("unchanged since turn N (sha256 match)"), force=true, and 1-byte flip
+// Adversarial 8-test torture suite (`bcomp torture-check --round1|--round2|--all`) verifying:
+// Round 1:
+//   1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
+//   2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
+//   3. Prompt-cache append-only prefix preservation invariant
+//   4. Duplicate same-file read stub ("unchanged since turn N (sha256 match)"), force=true, and 1-byte flip
+// Round 2:
+//   5. 10 MB synthetic log bomb with buried middle error (<50 ms, >95% compression, 100% error retention, zero OOM)
+//   6. Raw binary & invalid UTF-8 bytes mixed with error text (zero crash, valid clean UTF-8 output, errors intact)
+//   7. Hook fail-open adversarial suite (malformed JSON, empty stdin, missing rules, read-only cache dir, BCOMP_OFF=1 -> 100% exit 0 in <2 ms)
+//   8. Secret redaction in 0600 raw logs + Codex exec envelope unwrapping + raw-log 24h GC
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum TortureSuiteMode {
+    Round1,
+    Round2,
+    All,
+}
 
 @derive(std.Json, std.Eq, std.Show)
 pub struct TortureCaseResult {
@@ -649,13 +662,660 @@ pub fn run_torture_4_read_cache_stub_and_force() -> TortureCaseResult needs { st
     }
 }
 
-pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    let cases: Vec<TortureCaseResult> = Vec.new()
-    cases.push(run_torture_1_pipeline_boundary())
-    cases.push(run_torture_2_silent_traps_and_0600())
-    cases.push(run_torture_3_prompt_cache_invariant())
-    cases.push(run_torture_4_read_cache_stub_and_force())
+// ============================================================================
+// Round-2 Torture 5: 10 MB Synthetic Log Bomb (<50 ms, >95% compression, 100% buried error)
+// ============================================================================
 
+priv fn fmt_ms_tenths(us_total: u64) -> str {
+    let ms_x10 = (us_total + 50u64) / 100u64
+    let whole = ms_x10 / 10u64
+    let frac = ms_x10 % 10u64
+    "${whole}.${frac}"
+}
+
+pub fn run_torture_5_log_bomb_10mb_with_budget_ms(budget_ms: u64) -> TortureCaseResult needs { std.sys.Clock } {
+    // Build a synthetic >10 MB (10,485,760+ bytes) noisy log with a buried error right at the midpoint.
+    let target_half: u64 = 5300000
+    let buf = std.bytes.Bytes.with_capacity(11000000)
+
+    let i: u64 = 0
+    while buf.len() < target_half {
+        buf.push_str("2026-12-26T20:00:00Z INFO worker_tick shard=04 seq=")
+        buf.push_u64(i)
+        buf.push_str(" latency_ms=1.2 status=200 ok\n")
+        i = i + 1
+    }
+
+    // Buried critical failure + traceback right in the middle (~5.3 MB offset)
+    buf.push_str("FATAL: database wal corruption detected in shard_09 (checksum mismatch)\n")
+    buf.push_str("Traceback (most recent call last):\n")
+    buf.push_str("  File \"src/storage/wal.py\", line 412, in verify_frame\n")
+    buf.push_str("    raise RuntimeError(\"WAL_CORRUPT_FRAME_9918\")\n")
+    buf.push_str("RuntimeError: WAL_CORRUPT_FRAME_9918\n")
+
+    let target_full = target_half * 2 + 100000
+    while buf.len() < target_full {
+        buf.push_str("2026-12-26T20:00:01Z INFO worker_tick shard=04 seq=")
+        buf.push_u64(i)
+        buf.push_str(" latency_ms=1.3 status=200 ok\n")
+        i = i + 1
+    }
+
+    let raw_bytes = buf.len()
+    let t0 = std.sys.Clock.now()
+    let res = bcomp.filter.filter_in_memory(
+        buf.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "./bin/worker --verbose",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    let t1 = std.sys.Clock.now()
+    let elapsed_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    let elapsed_us = elapsed_ns / 1000u64
+    let ms_str = fmt_ms_tenths(elapsed_us)
+
+    let out_text = out_text_of(res)
+    let saved_x10: u64 = if res.raw_bytes > 0 && res.raw_bytes >= res.out_bytes {
+        ((res.raw_bytes - res.out_bytes) * 1000u64) / res.raw_bytes
+    } else {
+        0u64
+    }
+    let pct_str = bcomp.filter.fmt_pct_tenths(saved_x10)
+
+    if raw_bytes < 10485760 {
+        return TortureCaseResult {
+            id: 5,
+            name: "log_bomb_10mb",
+            passed: false,
+            detail: "Synthetic log bomb was only ${raw_bytes} bytes (<10 MB)",
+        }
+    }
+    if !res.compressed || saved_x10 <= 950 {
+        return TortureCaseResult {
+            id: 5,
+            name: "log_bomb_10mb",
+            passed: false,
+            detail: "Compression was only -${pct_str}% (required >95%)",
+        }
+    }
+    if !out_text.contains("FATAL: database wal corruption detected in shard_09")
+        || !out_text.contains("File \"src/storage/wal.py\", line 412, in verify_frame")
+        || !out_text.contains("RuntimeError: WAL_CORRUPT_FRAME_9918")
+    {
+        return TortureCaseResult {
+            id: 5,
+            name: "log_bomb_10mb",
+            passed: false,
+            detail: "Buried middle error or traceback was dropped from 10 MB log bomb",
+        }
+    }
+    let budget_ns = budget_ms * 1000000u64
+    if elapsed_ns >= budget_ns {
+        return TortureCaseResult {
+            id: 5,
+            name: "log_bomb_10mb",
+            passed: false,
+            detail: "10 MB log bomb took ${ms_str} ms (budget <${budget_ms}.0 ms; -${pct_str}% compressed)",
+        }
+    }
+
+    TortureCaseResult {
+        id: 5,
+        name: "log_bomb_10mb",
+        passed: true,
+        detail: "${raw_bytes}B -> ${res.out_bytes}B (-${pct_str}%) in ${ms_str} ms (<${budget_ms} ms), buried middle error + traceback 100% preserved",
+    }
+}
+
+pub fn run_torture_5_log_bomb_10mb() -> TortureCaseResult needs { std.sys.Clock } {
+    run_torture_5_log_bomb_10mb_with_budget_ms(50)
+}
+
+// ============================================================================
+// Round-2 Torture 6: Binary & Invalid UTF-8 Bytes Mixed With Error Text
+// ============================================================================
+
+pub fn run_torture_6_binary_and_invalid_utf8() -> TortureCaseResult {
+    let raw = std.bytes.Bytes.with_capacity(4096)
+    for i in 0..45 {
+        raw.push_str("frame ")
+        raw.push_u64(i)
+        raw.push_str(" payload: ")
+        // Raw binary + NUL + invalid UTF-8 sequences (0xFF, 0xFE, overlong 0xC0 0xAF, lone continuation 0x80, surrogate 0xED 0xA0 0x80)
+        raw.push_byte(0u8)
+        raw.push_byte(1u8)
+        raw.push_byte(7u8)
+        raw.push_byte(255u8)
+        raw.push_byte(254u8)
+        raw.push_byte(192u8)
+        raw.push_byte(175u8)
+        raw.push_byte(128u8)
+        raw.push_byte(237u8)
+        raw.push_byte(160u8)
+        raw.push_byte(128u8)
+        raw.push_byte(27u8) // truncated ESC
+        raw.push_byte(10u8)
+    }
+    raw.push_byte(255u8)
+    raw.push_byte(0u8)
+    raw.push_str("FATAL: corrupt archive frame at offset 0x400\n")
+    raw.push_str("ERROR: checksum mismatch expected=0xdeadbeef got=0x00000000\n")
+    for i in 0..45 {
+        raw.push_str("cleanup chunk ")
+        raw.push_u64(i)
+        raw.push_byte(244u8)
+        raw.push_byte(144u8)
+        raw.push_byte(128u8)
+        raw.push_byte(128u8)
+        raw.push_byte(127u8)
+        raw.push_byte(10u8)
+    }
+
+    let res = bcomp.filter.filter_in_memory(
+        raw.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "./bin/unpack data.bin",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+
+    // Output MUST be strictly valid UTF-8 with zero NUL or broken control bytes
+    let valid_utf8: Option<str> = try {
+        Option.Some(std.text.from_utf8_slice(res.output.view_of())?)
+    } catch {
+        std.Malformed { .. } => Option.None
+    }
+    let .Some(out_str) = valid_utf8 else {
+        return TortureCaseResult {
+            id: 6,
+            name: "binary_and_invalid_utf8",
+            passed: false,
+            detail: "Filtered output contained invalid UTF-8 bytes",
+        }
+    }
+
+    for k in 0..res.output.len() {
+        let b = res.output[k]
+        if (b < 32u8 && b != 9u8 && b != 10u8) || b == 127u8 {
+            return TortureCaseResult {
+                id: 6,
+                name: "binary_and_invalid_utf8",
+                passed: false,
+                detail: "Filtered output leaked raw control byte ${b}",
+            }
+        }
+    }
+
+    if !out_str.contains("FATAL: corrupt archive frame at offset 0x400")
+        || !out_str.contains("ERROR: checksum mismatch expected=0xdeadbeef got=0x00000000")
+    {
+        return TortureCaseResult {
+            id: 6,
+            name: "binary_and_invalid_utf8",
+            passed: false,
+            detail: "Error text mixed with binary bytes was dropped",
+        }
+    }
+
+    // Also ensure redact_secrets never crashes on arbitrary raw binary bytes
+    let redacted = bcomp.filter.redact_secrets(raw.view_of())
+    if redacted.is_empty() {
+        return TortureCaseResult {
+            id: 6,
+            name: "binary_and_invalid_utf8",
+            passed: false,
+            detail: "redact_secrets returned empty output on binary payload",
+        }
+    }
+
+    TortureCaseResult {
+        id: 6,
+        name: "binary_and_invalid_utf8",
+        passed: true,
+        detail: "Zero crash on NUL/0xFF/surrogate/truncated-ESC binary payload (${res.raw_bytes}B -> ${res.out_bytes}B); 100% valid UTF-8, 0 control leaks, all errors intact",
+    }
+}
+
+// ============================================================================
+// Round-2 Torture 7: Hook Fail-Open Adversarial Suite (<2 ms, 100% exit 0)
+// ============================================================================
+
+priv layer TortureBcompOffEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "BCOMP_OFF" { .Some("1") } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BCOMP_OFF" {
+            let b = std.bytes.Bytes.new()
+            b.push_str("1")
+            .Some(b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "torture-host" }
+}
+
+priv fn run_chmod(mode: str, path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/chmod")
+    std.sys.arg(mut cmd, mode)
+    std.sys.arg(mut cmd, path)
+    let _ = try {
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_torture_7_hook_fail_open_adversarial() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work_dir = make_work_dir("t7-hook")
+    let ro_cache = std.path.join(work_dir, "ro_cache")
+    let rw_cache = std.path.join(work_dir, "rw_cache")
+    let raw_dir = std.path.join(work_dir, "raw")
+    let rules_file = std.path.join(work_dir, "rules.toml")
+    let sample_src = std.path.join(work_dir, "app.py")
+
+    let _ = try { std.sys.Fs.make_dir_all(ro_cache)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(rw_cache)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.make_dir_all(raw_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try {
+        std.sys.write_text(
+            rules_file,
+            "[[rules]]\nid = \"py-rule\"\npriority = 90\nglobs = [\"**/*.py\"]\ncommands = [\"pytest\"]\nbody = \"Always run pytest -q after Python edits.\"\n",
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = try {
+        std.sys.write_text(sample_src, "def add(a: int, b: int) -> int:\n    return a + b\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    // Lock ro_cache as read-only (0500) and guarantee restoration before cleanup
+    run_chmod("500", ro_cache)
+    defer {
+        run_chmod("700", ro_cache)
+        cleanup_dir(work_dir)
+    }
+
+    let max_us: f64 = 0.0
+
+    // 7a. Malformed JSON stdin
+    let bad_json = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str("{broken json::: [").view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.PreToolUse,
+            rules_path: rules_file.clone(),
+            cache_dir: rw_cache.clone(),
+        },
+    )
+    if bad_json.exit_code != 0 || !bad_json.stdout.is_empty() || bad_json.elapsed_us >= 2000.0 {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "Malformed JSON hook failed open check (exit=${bad_json.exit_code}, us=${bad_json.elapsed_us})",
+        }
+    }
+    if bad_json.elapsed_us > max_us { max_us = bad_json.elapsed_us }
+
+    // 7b. Empty stdin
+    let empty_in = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str("").view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.UserPromptSubmit,
+            rules_path: rules_file.clone(),
+            cache_dir: rw_cache.clone(),
+        },
+    )
+    if empty_in.exit_code != 0 || !empty_in.stdout.is_empty() || empty_in.elapsed_us >= 2000.0 {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "Empty stdin hook failed open check (exit=${empty_in.exit_code}, us=${empty_in.elapsed_us})",
+        }
+    }
+    if empty_in.elapsed_us > max_us { max_us = empty_in.elapsed_us }
+
+    // 7c. Missing rules path
+    let valid_pre = "{\"session_id\":\"s-miss\",\"tool_name\":\"Edit\",\"tool_input\":{\"file_path\":${std.json.encode(sample_src)}}}"
+    let missing_rules = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str(valid_pre).view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.PreToolUse,
+            rules_path: std.path.join(work_dir, "does_not_exist_rules.toml"),
+            cache_dir: rw_cache.clone(),
+        },
+    )
+    if missing_rules.exit_code != 0 || !missing_rules.stdout.is_empty() || missing_rules.elapsed_us >= 2000.0 {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "Missing rules hook failed open check (exit=${missing_rules.exit_code}, us=${missing_rules.elapsed_us})",
+        }
+    }
+    if missing_rules.elapsed_us > max_us { max_us = missing_rules.elapsed_us }
+
+    // 7d. Read-only cache directory (both rules match AND Read check must exit 0 safely!)
+    let valid_read = "{\"session_id\":\"s-ro\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":${std.json.encode(sample_src)}}}"
+    let ro_res = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str(valid_read).view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.PreToolUse,
+            rules_path: rules_file.clone(),
+            cache_dir: ro_cache.clone(),
+        },
+    )
+    if ro_res.exit_code != 0 || ro_res.elapsed_us >= 2000.0 {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "Read-only cache dir hook failed open check (exit=${ro_res.exit_code}, us=${ro_res.elapsed_us})",
+        }
+    }
+    if ro_res.elapsed_us > max_us { max_us = ro_res.elapsed_us }
+
+    // 7e. BCOMP_OFF=1 kill switch (even on a matching payload -> exit 0, empty stdout!)
+    let off_res = provide { TortureBcompOffEnv } {
+        bcomp.hook.run_hook_bytes(
+            std.bytes.of_str(valid_pre).view_of(),
+            bcomp.hook.HookOptions {
+                event: bcomp.hook.HookEvent.PreToolUse,
+                rules_path: rules_file.clone(),
+                cache_dir: rw_cache.clone(),
+            },
+        )
+    }
+    if off_res.exit_code != 0 || !off_res.stdout.is_empty() || off_res.elapsed_us >= 2000.0 {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "BCOMP_OFF=1 hook did not exit 0 with empty stdout",
+        }
+    }
+    if off_res.elapsed_us > max_us { max_us = off_res.elapsed_us }
+
+    // 7f. Positive sanity checks: UserPromptSubmit + PreToolUse Read HIT + PostToolUse Bash compression emit valid Claude hook JSON
+    let ups_payload = "{\"session_id\":\"s-pos\",\"prompt\":\"Please edit app.py and run pytest\"}"
+    let ups_res = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str(ups_payload).view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.UserPromptSubmit,
+            rules_path: rules_file.clone(),
+            cache_dir: rw_cache.clone(),
+        },
+    )
+    if ups_res.exit_code != 0 || !ups_res.matched || !ups_res.stdout.contains("\"hookSpecificOutput\"") || !ups_res.stdout.contains("py-rule") {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "UserPromptSubmit valid match did not emit hookSpecificOutput JSON",
+        }
+    }
+
+    // Duplicate Read HIT via PreToolUse
+    let read_p = "{\"session_id\":\"s-rd\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":${std.json.encode(sample_src)}}}"
+    let _ = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str(read_p).view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.PreToolUse,
+            cache_dir: rw_cache.clone(),
+        },
+    )
+    let rd_hit = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str(read_p).view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.PreToolUse,
+            cache_dir: rw_cache.clone(),
+        },
+    )
+    if rd_hit.exit_code != 0 || !rd_hit.matched || !rd_hit.stdout.contains("HIT: unchanged since turn 1") {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "PreToolUse duplicate Read did not emit HIT additionalContext",
+        }
+    }
+
+    // PostToolUse Bash noisy output compression
+    let noisy_bash = std.bytes.Bytes.new()
+    for i in 0..45 {
+        noisy_bash.push_str("test mod.case_")
+        noisy_bash.push_u64(i)
+        noisy_bash.push_str(" ... ok\n")
+    }
+    noisy_bash.push_str("test result: ok. 45 passed; 0 failed\n")
+    let noisy_bash_str = noisy_bash.to_str() ?? ""
+    let post_p = "{\"session_id\":\"s-post\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo test\"},\"tool_response\":{\"stdout\":${std.json.encode(noisy_bash_str)},\"stderr\":\"\"}}"
+    let post_res = bcomp.hook.run_hook_bytes(
+        std.bytes.of_str(post_p).view_of(),
+        bcomp.hook.HookOptions {
+            event: bcomp.hook.HookEvent.PostToolUse,
+            raw_dir: raw_dir.clone(),
+        },
+    )
+    if post_res.exit_code != 0 || !post_res.matched || !post_res.stdout.contains("\"hookEventName\":\"PostToolUse\"") || !post_res.stdout.contains("[bcomp:") {
+        return TortureCaseResult {
+            id: 7,
+            name: "hook_fail_open_adversarial",
+            passed: false,
+            detail: "PostToolUse noisy Bash output did not emit compressed hookSpecificOutput JSON",
+        }
+    }
+
+    let max_us_i = max_us.to_u64()
+    TortureCaseResult {
+        id: 7,
+        name: "hook_fail_open_adversarial",
+        passed: true,
+        detail: "5/5 adversarial fail-open cases (bad JSON, empty stdin, missing rules, read-only cache, BCOMP_OFF=1) exited 0 in max ${max_us_i} us (<2000 us); positive Pre/Post/UserPromptSubmit JSON verified",
+    }
+}
+
+// ============================================================================
+// Round-2 Torture 8: Secret Redaction (0600) + Codex Exec Unwrap + Raw-Log GC
+// ============================================================================
+
+priv fn touch_backdate(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/touch")
+    std.sys.arg(mut cmd, "-t")
+    std.sys.arg(mut cmd, "202001010000")
+    std.sys.arg(mut cmd, path)
+    let _ = try {
+        let _ = std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn run_torture_8_secret_redaction_and_raw_gc() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work_dir = make_work_dir("t8-redact-gc")
+    defer cleanup_dir(work_dir)
+    let raw_dir = std.path.join(work_dir, "raw")
+    let _ = try { std.sys.Fs.make_dir_all(raw_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    // 8a. Secret redaction before writing 0600 raw log
+    let gh_tok = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    let gho_tok = "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
+    let ant_tok = "sk-ant-api03-SyntheticSecretKeyValue998877665544"
+    let bearer_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.synthetic_payload.signature99"
+    let pw_val = "SuperSecretPass987!"
+    let sec_val = "top_secret_val_4422"
+    let api_val = "live_api_key_xyz7890"
+    let priv_body = "MIIEpAIBAAKCAQEASyntheticPrivateKeyMaterialLine1"
+
+    let sec_log = std.bytes.Bytes.new()
+    for i in 0..110 {
+        sec_log.push_str("step ")
+        sec_log.push_u64(i)
+        sec_log.push_str(" ok syncing deploy manifest\n")
+    }
+    sec_log.push_str("GITHUB_PAT=${gh_tok}\n")
+    sec_log.push_str("OAUTH=${gho_tok}\n")
+    sec_log.push_str("ANTHROPIC=${ant_tok}\n")
+    sec_log.push_str("Authorization: Bearer ${bearer_tok}\n")
+    sec_log.push_str("password=${pw_val}\n")
+    sec_log.push_str("secret=${sec_val}\n")
+    sec_log.push_str("API_KEY=${api_val}\n")
+    sec_log.push_str("-----BEGIN RSA PRIVATE KEY-----\n${priv_body}\n-----END RSA PRIVATE KEY-----\n")
+    sec_log.push_str("ERROR: deploy failed with exit code 1\n")
+
+    let sec_res = bcomp.filter.filter_bytes(
+        sec_log.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "deploy.sh",
+            save_raw_dir: raw_dir.clone(),
+            save_raw: true,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    if !sec_res.compressed || sec_res.raw_path.is_empty() {
+        return TortureCaseResult {
+            id: 8,
+            name: "secret_redaction_and_raw_gc",
+            passed: false,
+            detail: "Secret-bearing log failed to compress or save raw log",
+        }
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(sec_res.raw_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(st) = st_opt else {
+        return TortureCaseResult {
+            id: 8,
+            name: "secret_redaction_and_raw_gc",
+            passed: false,
+            detail: "Redacted raw log missing on disk",
+        }
+    }
+    if (st.mode & 511u16) != 384u16 {
+        return TortureCaseResult {
+            id: 8,
+            name: "secret_redaction_and_raw_gc",
+            passed: false,
+            detail: "Redacted raw log permissions were not 0600",
+        }
+    }
+    let raw_disk_bytes = try { std.sys.Fs.read(sec_res.raw_path)? } catch { std.sys.IoError { .. } => Vec.new() }
+    let raw_disk_str = std.text.from_utf8_lossy(raw_disk_bytes.view_of())
+    if raw_disk_str.contains(gh_tok)
+        || raw_disk_str.contains(gho_tok)
+        || raw_disk_str.contains(ant_tok)
+        || raw_disk_str.contains(bearer_tok)
+        || raw_disk_str.contains(pw_val)
+        || raw_disk_str.contains(sec_val)
+        || raw_disk_str.contains(api_val)
+        || raw_disk_str.contains(priv_body)
+        || !raw_disk_str.contains("[REDACTED")
+        || !raw_disk_str.contains("ERROR: deploy failed with exit code 1")
+    {
+        return TortureCaseResult {
+            id: 8,
+            name: "secret_redaction_and_raw_gc",
+            passed: false,
+            detail: "Secret leaked into saved 0600 raw log or redaction marker missing",
+        }
+    }
+
+    // 8b. Codex `exec` wrapper envelope unwrapping + exit-code & error retention
+    let cx = std.bytes.Bytes.new()
+    cx.push_str("Chunk ID: 9a7f31\n")
+    cx.push_str("Wall time: 1.42 seconds\n")
+    cx.push_str("Process exited with code 1\n")
+    cx.push_str("Original token count: 9400\n")
+    cx.push_str("Output:\n")
+    for i in 0..55 {
+        cx.push_str("tests/test_engine.py::test_case_")
+        cx.push_u64(i)
+        cx.push_str(" PASSED [ 80%]\n")
+    }
+    cx.push_str("FAILED tests/test_engine.py::test_verify_sig - AssertionError: 401 != 200\n")
+    cx.push_str("1 failed, 55 passed in 1.42s\n")
+
+    let cx_res = bcomp.filter.filter_in_memory(
+        cx.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    let cx_out = out_text_of(cx_res)
+    if !cx_res.compressed
+        || !(cx_res.kind is .Test)
+        || !cx_out.contains("Process exited with code 1")
+        || !cx_out.contains("FAILED tests/test_engine.py::test_verify_sig")
+        || !cx_out.contains("AssertionError: 401 != 200")
+        || cx_out.contains("Chunk ID: 9a7f31")
+    {
+        return TortureCaseResult {
+            id: 8,
+            name: "secret_redaction_and_raw_gc",
+            passed: false,
+            detail: "Codex exec wrapper failed to unwrap, classify as Test, or preserve exit code + errors",
+        }
+    }
+
+    // 8c. Raw-log GC sweeps stale (>24h) bcomp-*.log files while keeping fresh & non-bcomp files
+    let gc_dir = std.path.join(work_dir, "gc_test")
+    let _ = try { std.sys.Fs.make_dir_all(gc_dir)?; true } catch { std.sys.IoError { .. } => false }
+    let stale1 = std.path.join(gc_dir, "bcomp-generic-old1.log")
+    let stale2 = std.path.join(gc_dir, "bcomp-test-old2.log")
+    let fresh1 = std.path.join(gc_dir, "bcomp-generic-fresh1.log")
+    let keep_other = std.path.join(gc_dir, "user_notes.txt")
+    let _ = try { std.sys.write_text(stale1, "old log 1\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(stale2, "old log 2\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(fresh1, "fresh log 1\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(keep_other, "unrelated user file\n")?; true } catch { std.sys.IoError { .. } => false }
+    touch_backdate(stale1)
+    touch_backdate(stale2)
+
+    let gc_rep = bcomp.filter.gc_raw_logs(gc_dir, 24)
+    let s1_exists = std.sys.Fs.exists(stale1) ?? true
+    let s2_exists = std.sys.Fs.exists(stale2) ?? true
+    let f1_exists = std.sys.Fs.exists(fresh1) ?? false
+    let other_exists = std.sys.Fs.exists(keep_other) ?? false
+    if gc_rep.removed != 2 || gc_rep.kept != 1 || s1_exists || s2_exists || !f1_exists || !other_exists {
+        return TortureCaseResult {
+            id: 8,
+            name: "secret_redaction_and_raw_gc",
+            passed: false,
+            detail: "Raw-log GC mismatch (removed=${gc_rep.removed}, kept=${gc_rep.kept})",
+        }
+    }
+
+    TortureCaseResult {
+        id: 8,
+        name: "secret_redaction_and_raw_gc",
+        passed: true,
+        detail: "8/8 secret patterns scrubbed in 0600 raw log, Codex exec unwrapped as Test (exit code + error kept), GC swept 2 stale logs & kept 1 fresh + 1 non-bcomp file",
+    }
+}
+
+priv fn build_torture_report(move cases: Vec<TortureCaseResult>) -> TortureReport {
     let passed: u64 = 0
     for i in 0..cases.len() {
         if cases[i].passed {
@@ -673,9 +1333,48 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     }
 }
 
+pub fn run_round1_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cases: Vec<TortureCaseResult> = Vec.new()
+    cases.push(run_torture_1_pipeline_boundary())
+    cases.push(run_torture_2_silent_traps_and_0600())
+    cases.push(run_torture_3_prompt_cache_invariant())
+    cases.push(run_torture_4_read_cache_stub_and_force())
+    build_torture_report(move cases)
+}
+
+pub fn run_round2_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cases: Vec<TortureCaseResult> = Vec.new()
+    cases.push(run_torture_5_log_bomb_10mb())
+    cases.push(run_torture_6_binary_and_invalid_utf8())
+    cases.push(run_torture_7_hook_fail_open_adversarial())
+    cases.push(run_torture_8_secret_redaction_and_raw_gc())
+    build_torture_report(move cases)
+}
+
+pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cases: Vec<TortureCaseResult> = Vec.new()
+    cases.push(run_torture_1_pipeline_boundary())
+    cases.push(run_torture_2_silent_traps_and_0600())
+    cases.push(run_torture_3_prompt_cache_invariant())
+    cases.push(run_torture_4_read_cache_stub_and_force())
+    cases.push(run_torture_5_log_bomb_10mb())
+    cases.push(run_torture_6_binary_and_invalid_utf8())
+    cases.push(run_torture_7_hook_fail_open_adversarial())
+    cases.push(run_torture_8_secret_redaction_and_raw_gc())
+    build_torture_report(move cases)
+}
+
+pub fn run_torture_suite(mode: TortureSuiteMode) -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    match mode {
+        .Round1 => run_round1_torture_checks(),
+        .Round2 => run_round2_torture_checks(),
+        .All => run_all_torture_checks(),
+    }
+}
+
 pub fn format_text_report(r: TortureReport) -> str {
     let b = std.bytes.Bytes.new()
-    b.push_str("bcomp torture-check — 4 Adversarial Correctness & Safety Torture Tests\n")
+    b.push_str("bcomp torture-check — ${r.total} Adversarial Correctness & Safety Torture Tests\n")
     b.push_str("======================================================================\n")
     for i in 0..r.cases.len() {
         let c = r.cases[i]

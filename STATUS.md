@@ -1,7 +1,7 @@
 # bcomp Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 3 (`bcomp rules`, `bcomp turn0-plan`, `bcomp bench`) Complete** — all planned slices (Slice 0 -> Slice 3) implemented & verified
+- **Status:** **Round-2 Production Hardening & Torture Suite Complete** — Slice 0 -> Slice 3 + native `<1 ms` Claude hook (`bcomp hook`), Codex `exec` unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite verified
 
 ## Milestones
 
@@ -11,7 +11,44 @@
 | **Slice 0:** `bcomp audit` read-only Claude/Codex session & Turn-0 token profiler | Done | Streaming Blood JSONL scanner (`audit.blood`, `main.blood`, `audit_tests.blood`); `0` lint findings, release binary scans multi-GB logs at `~1.1 GB/s` |
 | **Slice 1:** `bcomp filter` `<1 ms` shell/test/diff/build/json output compressor + `bcomp run --` + `bcomp filter-bench` | Done | Pure-Blood compressors (`filter.blood`, `filter_bench.blood`, `filter_tests.blood`); `0` lint findings, `19/19` tests passing, `22/22` adversarial failure cases (`0` dropped errors), sub-millisecond `p50`/`p95` latency on 83.8k replayed shell calls |
 | **Slice 2:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + duplicate-read blocker + MCP | Done | Pure-Blood symbol/dependency graph, split `.idx`/`.det` binary cache (`pack.blood`), per-session read cache (`read_cache.blood`), and stdio JSON-RPC 2.0 MCP server (`mcp.blood`); `0` lint findings, `26/26` tests passing, `~10.8 ms` warm pack on a ~3k-file repo (`-96.3%` tokens) |
-| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + read-only Turn-0 profiler (`bcomp turn0-plan`) + 3-stream replay benchmark (`bcomp bench`) | Done | Pure-Blood JIT rule engine (`rules.blood`), Turn-0 slimmer profiler (`turn0.blood`), 3-stream historical replay benchmark (`bench.blood`), MCP `bcomp_rules_match`, and unit suite (`rules_tests.blood`); `0` lint findings, `39/39` tests passing, `4/4` torture checks passing, `<1 ms` rule match & `0` prefix-cache busts |
+| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + read-only Turn-0 profiler (`bcomp turn0-plan`) + 3-stream replay benchmark (`bcomp bench`) | Done | Pure-Blood JIT rule engine (`rules.blood`), Turn-0 slimmer profiler (`turn0.blood`), 3-stream historical replay benchmark (`bench.blood`), MCP `bcomp_rules_match`, and unit suite (`rules_tests.blood`); `0` lint findings, `39/39` tests passing, `4/4` Round-1 torture checks passing, `<1 ms` rule match & `0` prefix-cache busts |
+| **Round-2 Hardening:** Native `<1 ms` Claude Code hook (`bcomp hook`), Codex `exec` wrapper unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite | Done | Pure-Blood fail-open hook (`hook.blood`), Codex `exec` envelope unwrapping + single-pass `>1 MB` log streaming + secret redaction + `bcomp gc` (`filter.blood`), and Round-2 torture suite (`torture.blood`, `torture_tests.blood`); `0` lint findings, `44/44` tests passing, **`8/8` torture checks passing** (`16.1 ms` on 10 MB log bomb, `-99.9%`), Codex `exec` compression jumped **`-27.4%` -> `-51.6%`** |
+
+---
+
+## Round-2 Production Hardening & Torture Suite Summary (`bcomp hook`, `bcomp gc`, Codex `exec` Unwrapping)
+
+### Implemented
+- **Native `<1 ms` Fail-Open Claude Code Hook (`hook.blood`):**
+  - CLI: `bcomp hook --event PreToolUse|PostToolUse|UserPromptSubmit [--rules PATH] [--cache-dir PATH] [--raw-dir PATH] [--budget 800]`.
+  - Reads Claude Code hook JSON from `stdin` via zero-copy `std.json.Cursor` and emits valid Claude Code `hookSpecificOutput` JSON to `stdout`:
+    - **`UserPromptSubmit` / `PreToolUse`:** runs `bcomp rules match` (against `tool_input.file_path`, `tool_input.command`, or prompt text + path-like prompt tokens) and `bcomp read-check` (for `Read` / `read_file` / `code_read` calls), emitting `hookSpecificOutput.additionalContext` only when matched (empty stdout / exit `0` when nothing matched).
+    - **`PostToolUse`:** compresses noisy `Bash` tool responses at `--boundary tool-result`, saving redacted `0600` raw escape logs under `--raw-dir`.
+  - **100% Fail-Open Guarantee:** `BCOMP_OFF=1`, malformed/empty stdin JSON, missing rules file, read-only cache/raw dir, or unexpected errors ALWAYS exit `0` with safe no-op stdout and zero stderr noise (`<0.5 ms` verified).
+- **Codex `exec` Wrapper Unwrapping & High-Throughput Large-Log Path (`filter.blood`):**
+  - Recognizes Codex `exec` wrapper envelopes (`Chunk ID:`, `Wall time:` / `Wall time ... seconds`, `Process exited with code ...`, `Exit code:`, `Original token count:`, `Script completed`, `Script failed`, `Script running with cell ID ...`, `Output:\n...`), unwraps the inner stdout/stderr body, classifies accurately (`test`/`git`/`build`/`json`/`generic`), compresses embedded large JSON / long non-error lines, and preserves the exit-code/status header line + 100% of error lines.
+  - Added single-pass zero-allocation streaming compressor for `>1 MB` logs (`10.7 MB` synthetic log bomb compressed **`-99.9%`** in **`16.1 ms`** with 100% buried middle error + traceback retention) and full control-byte + invalid UTF-8 sanitization.
+- **Secret Redaction + Automatic 24h Raw-Log GC (`filter.blood` + `bcomp gc`):**
+  - Scrubs GitHub tokens (`ghp_`, `gho_`, `ghu_`, `ghs_`, `ghr_`, `github_pat_`), API keys (`sk-ant-...`, `sk-proj-...`, `sk-...`), AWS keys (`AKIA...`), `Bearer <token>`, key-value secrets (`password=...`, `secret=...`, `API_KEY=...`, JSON `"password": "..."`), and PEM private key blocks before writing `0600` raw escape logs (preserving normal error prose like `password authentication failed`).
+  - Added `bcomp gc [--raw-dir PATH] [--max-age-hours 24] [--json]` plus a lightweight hourly automatic sweep on `save_raw_output` that deletes only stale `bcomp-*.log` files older than 24 hours.
+- **Round-2 Adversarial Torture Suite (`bcomp torture-check --round1|--round2|--all` — `8/8 PASS`):**
+  - Round 1 (`#1`–`#4`): pipeline boundary guard, exit-0 silent failure traps + `0600` raw logs, prompt-cache append-only prefix immutability, duplicate-read stub / `force=true` / 1-byte flip (`4/4 PASS`).
+  - Round 2 (`#5`–`#8`):
+    5. **`log_bomb_10mb` (`PASS`):** `10,700,019B -> 2,512B` (**`-99.9%`**) in **`16.1 ms`** (`<50 ms`), buried middle error + traceback 100% preserved, zero OOM.
+    6. **`binary_and_invalid_utf8` (`PASS`):** NUL, `0xFF`/`0xFE`, overlong UTF-8, UTF-16 surrogates, and truncated ESC mixed with error text -> zero crash, 100% valid UTF-8, 0 control-byte leaks, all errors intact.
+    7. **`hook_fail_open_adversarial` (`PASS`):** malformed JSON, empty stdin, missing rules path, read-only (`0500`) cache dir, and `BCOMP_OFF=1` -> 100% exit `0` in max **`386 µs`** (`<2,000 µs`), plus positive `PreToolUse`, `PostToolUse`, and `UserPromptSubmit` JSON round-trip verified.
+    8. **`secret_redaction_and_raw_gc` (`PASS`):** `8/8` secret patterns redacted in `0600` raw log, Codex `exec` envelope unwrapped as `Test` preserving exit code + errors, and raw-log GC swept stale `>24h` files while keeping fresh + non-`bcomp` files.
+
+### Live 14-Day Replay Benchmark Post-Hardening (`./bcomp filter-bench --days 14`, Anonymized Aggregate)
+- **Dataset:** `1,561` sessions (`4,241.0 MB`), `83,838` replayed shell calls (`45,856` compressed, `37,982` passthrough).
+- **Overall Token Savings:** `101,501,093 -> 45,154,936 tok` (**`56,346,157` tokens saved**, **`-55.5%` overall**, up from `-48.6%`; `-65.4%` on `>600B` outputs).
+- **By Provider:**
+  - **Claude (`Bash`):** `56,165` calls — `81,358,810 -> 35,415,697 tok` (**`-56.5%`**, up from `-53.9%`).
+  - **Codex (`exec`):** `27,673` calls — `20,142,283 -> 9,739,239 tok` (**`-51.6%`**, up from `-27.4%` — **`+24.2 pp` jump**).
+- **By Category:** `json` `-75.6%`, `generic` `-61.5%`, `test` `-32.4%`, `git` `-27.8%`, `build` `-10.4%`.
+- **Latency (`µs` per call):** all calls `p50 = 62.7 µs`, `p95 = 589.3 µs` (`n=83,838`).
+- **Adversarial Error-Retention Audit:** `22/22` cases passed (`65/65` markers verified, **`0` dropped errors**).
+- **Verification:** `blood check` (`ok`), `blood lint` (`0` findings), `blood test` (`44/44` passed), `blood build --release -o ./bcomp` (`ok`), `./bcomp torture-check --all` (`8/8 PASS`).
 
 ---
 
