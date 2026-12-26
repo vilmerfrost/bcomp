@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 88" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif">
+  <text x="0.0" y="14" font-size="15" font-weight="600" fill="#111111">230 MiB JSONL audit (50 sessions)</text>
+  <text x="0.0" y="42" font-size="13" fill="#111111" font-weight="600">bcomp</text>
+  <path fill="#E51732" d="M80.0,31h57.9a3.0,3.0 0 0 1 3.0,3.0v8.0a3.0,3.0 0 0 1 -3.0,3.0h-57.9z"/>
+  <text x="147.9" y="42" font-size="13" fill="#111111" font-weight="600">176 ms</text>
+  <text x="0.0" y="65" font-size="13" fill="#5c5c5c">python3</text>
+  <path fill="#b4b4b4" d="M80.0,54h185.0a3.0,3.0 0 0 1 3.0,3.0v8.0a3.0,3.0 0 0 1 -3.0,3.0h-185.0z"/>
+  <text x="275.0" y="65" font-size="13" fill="#5c5c5c">562 ms</text>
+
+  <text x="402.0" y="14" font-size="15" font-weight="600" fill="#111111">Peak memory (RSS)</text>
+  <text x="402.0" y="42" font-size="13" fill="#111111" font-weight="600">bcomp</text>
+  <path fill="#E51732" d="M482.0,31h34.1a3.0,3.0 0 0 1 3.0,3.0v8.0a3.0,3.0 0 0 1 -3.0,3.0h-34.1z"/>
+  <text x="526.1" y="42" font-size="13" fill="#111111" font-weight="600">2.8 MiB</text>
+  <text x="402.0" y="65" font-size="13" fill="#5c5c5c">python3</text>
+  <path fill="#b4b4b4" d="M482.0,54h185.0a3.0,3.0 0 0 1 3.0,3.0v8.0a3.0,3.0 0 0 1 -3.0,3.0h-185.0z"/>
+  <text x="677.0" y="65" font-size="13" fill="#5c5c5c">15.2 MiB</text>
+</svg>
