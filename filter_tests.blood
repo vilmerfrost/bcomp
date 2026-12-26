@@ -1,0 +1,549 @@
+namespace bcomp.filter
+
+priv fn out_str(res: FilterResult) -> str {
+    std.text.from_utf8_slice(res.output.view_of()) ?? ""
+}
+
+test "auto_classifier_cmd_and_sniffing" {
+    let empty_lines: Vec<str> = Vec.new()
+    assert(classify_output("pytest -q tests/", empty_lines, "") is .Test)
+    assert(classify_output("blood test", empty_lines, "") is .Test)
+    assert(classify_output("cargo test --workspace", empty_lines, "") is .Test)
+    assert(classify_output("git diff main", empty_lines, "") is .Git)
+    assert(classify_output("git status", empty_lines, "") is .Git)
+    assert(classify_output("blood check", empty_lines, "") is .Build)
+    assert(classify_output("tsc --noEmit", empty_lines, "") is .Build)
+    assert(classify_output("cargo build --release", empty_lines, "") is .Build)
+
+    // Output sniffing without --cmd
+    let diff_text = "diff --git a/src/a.blood b/src/a.blood\n@@ -1,2 +1,2 @@\n-old\n+new\n"
+    let diff_lines = diff_text.lines()
+    assert(classify_output("", diff_lines, diff_text) is .Git)
+
+    let test_text = "running 10 tests\ntest a ... ok\ntest result: ok. 10 passed; 0 failed\n"
+    let test_lines = test_text.lines()
+    assert(classify_output("", test_lines, test_text) is .Test)
+
+    let build_text = "Compiling foo v0.1.0\nerror[E0308]: mismatched types\n"
+    let build_lines = build_text.lines()
+    assert(classify_output("", build_lines, build_text) is .Build)
+
+    let json_text = "{\"ok\":true,\"items\":[1,2,3]}"
+    let json_lines = json_text.lines()
+    assert(classify_output("", json_lines, json_text) is .Json)
+
+    let jsonl_text = "{\"a\":1}\n{\"a\":2}\n{\"a\":3}\n"
+    let jsonl_lines = jsonl_text.lines()
+    assert(classify_output("", jsonl_lines, jsonl_text) is .Json)
+}
+
+test "ansi_and_cr_progress_stripping_and_generic_dedup" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..45 {
+        b.push_str("\x1b[32mDownloading 10%\rDownloading 55%\rDownloading 100%\x1b[0m\n")
+    }
+    b.push_str("\x1b]0;Window Title\x07")
+    b.push_str("\x1b[1;31mERROR: EPERM permission denied on /var/lock/db\x1b[0m\n")
+    for i in 0..40 {
+        b.push_str("tail info step ")
+        b.push_u64(i)
+        b.push_byte(10u8)
+    }
+
+    let res = filter_in_memory(
+        b.view_of(),
+        FilterOptions { kind: FilterKind.Generic, max_lines: 30, save_raw: false },
+    )
+    assert(res.compressed)
+    assert(res.out_tokens < res.raw_tokens)
+    let text = out_str(res)
+    assert(!text.contains("\x1b["))
+    assert(!text.contains("Downloading 10%"))
+    assert(text.contains("Downloading 100%  (x45)"))
+    assert(text.contains("ERROR: EPERM permission denied on /var/lock/db"))
+}
+
+test "test_mode_collapses_passing_and_keeps_live_fail" {
+    let b = std.bytes.Bytes.new()
+    for i in 0..60 {
+        b.push_str("test suite.case_")
+        b.push_u64(i)
+        b.push_str(" ... ok\n")
+    }
+    b.push_str("LIVE-FAIL suite.critical_invariant: assertion failed\n")
+    b.push_str("  Expected: 42\n")
+    b.push_str("  Received: 41\n")
+    b.push_str("ok listed=61 picked=61 executed=61 passed=60 failed=1 skipped=0\n")
+
+    let res = filter_in_memory(
+        b.view_of(),
+        FilterOptions { kind: FilterKind.Auto, cmd_hint: "blood test", save_raw: false },
+    )
+    assert(res.kind is .Test)
+    assert(res.compressed)
+    assert(res.out_tokens * 3 < res.raw_tokens)
+    let text = out_str(res)
+    assert(text.contains("[test: collapsed "))
+    assert(text.contains("LIVE-FAIL suite.critical_invariant: assertion failed"))
+    assert(text.contains("Expected: 42"))
+    assert(text.contains("Received: 41"))
+    assert(text.contains("passed=60 failed=1"))
+    assert(!text.contains("test suite.case_10 ... ok"))
+}
+
+test "git_diff_lockfile_collapse_and_bounded_context" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("diff --git a/package-lock.json b/package-lock.json\n")
+    b.push_str("index 1111111..2222222 100644\n")
+    b.push_str("--- a/package-lock.json\n")
+    b.push_str("+++ b/package-lock.json\n")
+    b.push_str("@@ -1,50 +1,50 @@\n")
+    for i in 0..50 {
+        b.push_str("-    \"pkg_")
+        b.push_u64(i)
+        b.push_str("\": \"1.0.0\",\n+    \"pkg_")
+        b.push_u64(i)
+        b.push_str("\": \"1.2.0\",\n")
+    }
+    b.push_str("diff --git a/src/core.blood b/src/core.blood\n")
+    b.push_str("@@ -10,16 +10,16 @@\n")
+    for i in 0..10 {
+        b.push_str(" unchanged context line ")
+        b.push_u64(i)
+        b.push_byte(10u8)
+    }
+    b.push_str("-let limit = 10\n")
+    b.push_str("+let limit = 20\n")
+    for i in 0..10 {
+        b.push_str(" trailing context line ")
+        b.push_u64(i)
+        b.push_byte(10u8)
+    }
+
+    let res = filter_in_memory(
+        b.view_of(),
+        FilterOptions { kind: FilterKind.Auto, cmd_hint: "git diff", save_raw: false },
+    )
+    assert(res.kind is .Git)
+    assert(res.compressed)
+    let text = out_str(res)
+    assert(text.contains("diff --git a/package-lock.json b/package-lock.json"))
+    assert(text.contains("[collapsed lockfile/generated diff: +50/-50 lines"))
+    assert(!text.contains("pkg_25"))
+    assert(text.contains("diff --git a/src/core.blood b/src/core.blood"))
+    assert(text.contains("-let limit = 10"))
+    assert(text.contains("+let limit = 20"))
+    assert(text.contains("context lines)"))
+}
+
+test "git_status_untracked_grouping_and_git_log_compaction" {
+    // git status with 30 untracked files across 2 dirs
+    let st = std.bytes.Bytes.new()
+    st.push_str("On branch main\n")
+    st.push_str("Changes not staged for commit:\n")
+    st.push_str("  (use \"git add <file>...\" to update what will be committed)\n")
+    st.push_str("\tmodified:   src/main.blood\n\n")
+    st.push_str("Untracked files:\n")
+    st.push_str("  (use \"git add <file>...\" to include in what will be committed)\n")
+    for i in 0..20 {
+        st.push_str("\tlogs/run_")
+        st.push_u64(i)
+        st.push_str(".txt\n")
+    }
+    for i in 0..15 {
+        st.push_str("\tcache/blob_")
+        b_push_u64(mut st, i)
+        st.push_str(".bin\n")
+    }
+    let st_res = filter_in_memory(
+        st.view_of(),
+        FilterOptions { kind: FilterKind.Auto, cmd_hint: "git status", save_raw: false },
+    )
+    assert(st_res.kind is .Git)
+    assert(st_res.compressed)
+    let st_text = out_str(st_res)
+    assert(st_text.contains("modified:   src/main.blood"))
+    assert(st_text.contains("[untracked: 35 files across 2 dirs]"))
+    assert(st_text.contains("logs/ (20)"))
+    assert(st_text.contains("cache/ (15)"))
+
+    // git log compaction
+    let lg = std.bytes.Bytes.new()
+    for i in 0..20 {
+        lg.push_str("commit 0123456789abcdef0123456789abcdef01234567\n")
+        lg.push_str("Author: Dev <dev@example.com>\n")
+        lg.push_str("Date:   Sat Dec 26 12:00:00 2026 +0100\n\n")
+        lg.push_str("    feat: implement step ")
+        lg.push_u64(i)
+        lg.push_str("\n\n    Extra body line explaining details.\n\n")
+    }
+    let lg_res = filter_in_memory(
+        lg.view_of(),
+        FilterOptions { kind: FilterKind.Auto, cmd_hint: "git log", max_lines: 10, save_raw: false },
+    )
+    assert(lg_res.kind is .Git)
+    assert(lg_res.compressed)
+    let lg_text = out_str(lg_res)
+    assert(lg_text.contains("01234567"))
+    assert(lg_text.contains("feat: implement step 0"))
+    assert(lg_text.contains("10 earlier commits omitted"))
+}
+
+priv fn b_push_u64(mut b: std.bytes.Bytes, v: u64) {
+    b.push_u64(v)
+}
+
+test "build_mode_strips_progress_and_dedups_cascaded_diagnostics" {
+    let b = std.bytes.Bytes.new()
+    for i in 0..35 {
+        b.push_str("   Compiling dep_pkg_")
+        b.push_u64(i)
+        b.push_str(" v1.0.0\n")
+    }
+    // Same diagnostic emitted 4 times (cascaded across targets)
+    for _ in 0..4 {
+        b.push_str("src/core.rs:19:5: error: cannot borrow `buf` as mutable\n")
+        b.push_str("  19 |     buf.push(1);\n")
+        b.push_str("     |     ^^^\n")
+    }
+    b.push_str("src/net.rs:88:12: warning: unused variable `retry`\n")
+    b.push_str("error: could not compile `app`\n")
+
+    let res = filter_in_memory(
+        b.view_of(),
+        FilterOptions { kind: FilterKind.Auto, cmd_hint: "cargo build", save_raw: false },
+    )
+    assert(res.kind is .Build)
+    assert(res.compressed)
+    let text = out_str(res)
+    assert(text.contains("[build: stripped 35 progress lines, deduped 3 repeated diagnostics]"))
+    assert(text.contains("src/core.rs:19:5: error: cannot borrow `buf` as mutable"))
+    assert(text.contains("(repeated x4)"))
+    assert(text.contains("src/net.rs:88:12: warning: unused variable `retry`"))
+    assert(text.contains("error: could not compile `app`"))
+    assert(!text.contains("Compiling dep_pkg_12"))
+}
+
+test "json_and_jsonl_summarize_arrays_and_preserve_errors" {
+    // Large JSON array with one embedded error item in the middle
+    let arr = std.bytes.Bytes.new()
+    arr.push_str("[")
+    for i in 0..50 {
+        if i > 0 { arr.push_str(",") }
+        if i == 25 {
+            arr.push_str("{\"id\":25,\"status\":\"error\",\"error\":\"DISK_FULL_ALERT\"}")
+        } else {
+            arr.push_str("{\"id\":")
+            arr.push_u64(i)
+            arr.push_str(",\"status\":\"ok\",\"payload\":\"normal_item_value\"}")
+        }
+    }
+    arr.push_str("]")
+
+    let r1 = filter_in_memory(
+        arr.view_of(),
+        FilterOptions { kind: FilterKind.Auto, save_raw: false },
+    )
+    assert(r1.kind is .Json)
+    assert(r1.compressed)
+    let t1 = out_str(r1)
+    assert(t1.contains("[json array: 50 items"))
+    assert(t1.contains("DISK_FULL_ALERT"))
+    assert(t1.contains("items omitted"))
+
+    // JSONL with 40 info lines and 1 error line
+    let jl = std.bytes.Bytes.new()
+    for i in 0..40 {
+        if i == 20 {
+            jl.push_str("{\"seq\":20,\"level\":\"error\",\"msg\":\"CRITICAL_CRASH_99\"}\n")
+        } else {
+            jl.push_str("{\"seq\":")
+            jl.push_u64(i)
+            jl.push_str(",\"level\":\"info\",\"msg\":\"routine_event_ok\"}\n")
+        }
+    }
+    let r2 = filter_in_memory(
+        jl.view_of(),
+        FilterOptions { kind: FilterKind.Auto, save_raw: false },
+    )
+    assert(r2.kind is .Json)
+    assert(r2.compressed)
+    let t2 = out_str(r2)
+    assert(t2.contains("[jsonl: 40 records"))
+    assert(t2.contains("CRITICAL_CRASH_99"))
+    assert(t2.contains("records omitted"))
+}
+
+test "short_output_passthrough_and_raw_escape_hatch_footer" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_filter_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Short input (<= 600B) -> verbatim passthrough, no raw file created
+        let short_in = "hello world\nshort output line 2\n"
+        let r_short = filter_bytes(
+            std.bytes.of_str(short_in).view_of(),
+            FilterOptions { save_raw_dir: tmp.path(), save_raw: true },
+        )
+        assert(!r_short.compressed)
+        assert(r_short.raw_path.is_empty())
+        assert(out_str(r_short) == short_in)
+
+        // Large compressible input (> 600B) -> compressed + saved raw file + footer
+        let big = std.bytes.Bytes.new()
+        for i in 0..40 {
+            big.push_str("test mod.pass_")
+            big.push_u64(i)
+            big.push_str(" ... ok\n")
+        }
+        big.push_str("test result: ok. 40 passed; 0 failed\n")
+
+        let r_big = filter_bytes(
+            big.view_of(),
+            FilterOptions { save_raw_dir: tmp.path(), cmd_hint: "cargo test", save_raw: true },
+        )
+        assert(r_big.compressed)
+        assert(!r_big.raw_path.is_empty())
+        assert(std.sys.Fs.exists(r_big.raw_path)?)
+        let saved_raw = std.sys.Fs.read(r_big.raw_path)?
+        assert(saved_raw.len() == big.len())
+        for i in 0..saved_raw.len() {
+            assert(saved_raw[i] == big.view_of()[i])
+        }
+        let out_t = out_str(r_big)
+        assert(out_t.contains("[bcomp: "))
+        assert(out_t.contains(" | raw: ${r_big.raw_path}]"))
+    }
+}
+
+priv layer BcompOffEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "BCOMP_OFF" { .Some("1") } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BCOMP_OFF" {
+            let b = std.bytes.Bytes.new()
+            b.push_str("1")
+            .Some(b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "bcomp_off_exact_raw_passthrough_including_binary_bytes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_off_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Build > 600 byte payload with ANSI + non-UTF-8 bytes
+        let raw = std.bytes.Bytes.new()
+        for i in 0..40 {
+            raw.push_str("\x1b[32mline ")
+            raw.push_u64(i)
+            raw.push_str(" with ANSI\x1b[0m\n")
+        }
+        raw.push_byte(255u8)
+        raw.push_byte(254u8)
+        raw.push_byte(0u8)
+        raw.push_byte(10u8)
+
+        // Provide custom Env layer with BCOMP_OFF=1
+        provide { BcompOffEnv } {
+            let res = filter_bytes(
+                raw.view_of(),
+                FilterOptions { save_raw_dir: tmp.path(), save_raw: true },
+            )
+            assert(!res.compressed)
+            assert(res.raw_path.is_empty())
+            assert(res.output.len() == raw.len())
+            for i in 0..raw.len() {
+                assert(res.output[i] == raw.view_of()[i])
+            }
+        }
+    }
+}
+
+test "run_wrapped_command_preserves_exit_codes_and_captures_stderr" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_run_")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let args_ok: Vec<str> = Vec.new()
+        args_ok.push("-c")
+        args_ok.push("echo ok_out")
+        let code0 = run_wrapped_command(RunOptions {
+            save_raw_dir: tmp.path(),
+            program: "/bin/sh",
+            args: move args_ok,
+        })
+        assert(code0 == 0u8)
+
+        let args_42: Vec<str> = Vec.new()
+        args_42.push("-c")
+        args_42.push("i=0; while [ $$i -lt 40 ]; do echo \"test case_$$i ... ok\"; i=$$((i+1)); done; echo 'FAIL: boom_42' >&2; exit 42")
+        let code42 = run_wrapped_command(RunOptions {
+            save_raw_dir: tmp.path(),
+            program: "/bin/sh",
+            args: move args_42,
+        })
+        assert(code42 == 42u8)
+
+        let args_255: Vec<str> = Vec.new()
+        args_255.push("-c")
+        args_255.push("exit 255")
+        let code255 = run_wrapped_command(RunOptions {
+            save_raw_dir: tmp.path(),
+            program: "/bin/sh",
+            args: move args_255,
+        })
+        assert(code255 == 255u8)
+    }
+}
+
+test "adversarial_error_retention_suite_zero_dropped_errors" {
+    let report = run_error_retention_suite()
+    assert(report.total_cases >= 20)
+    assert(report.passed_cases == report.total_cases)
+    assert(report.dropped_errors == 0)
+    assert(report.total_markers_checked >= 60)
+    for i in 0..report.cases.len() {
+        let c = report.cases[i]
+        assert(c.passed)
+        assert(c.compressed)
+    }
+}
+
+test "filter_bench_replays_claude_and_codex_read_only_and_json_roundtrips" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_fbench_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let cdir = tmp.join("claude")?
+        let xdir = tmp.join("codex")?
+        std.sys.Fs.make_dir_all(cdir)?
+        std.sys.Fs.make_dir_all(xdir)?
+
+        // Synthetic Claude session with 1 compressible pytest Bash output + 1 short Bash output
+        let pytest_out = std.bytes.Bytes.new()
+        for i in 0..35 {
+            pytest_out.push_str("tests/test_a.py::test_ok_")
+            pytest_out.push_u64(i)
+            pytest_out.push_str(" PASSED\\n")
+        }
+        pytest_out.push_str("35 passed in 0.20s\\n")
+
+        let cs = std.bytes.Bytes.new()
+        cs.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"content\":[{\"type\":\"tool_use\",\"id\":\"b1\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -v\"}}]}}\n")
+        cs.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b1\",\"content\":\"")
+        cs.push_str(pytest_out.to_str() ?? "")
+        cs.push_str("\"}]}}\n")
+        cs.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"content\":[{\"type\":\"tool_use\",\"id\":\"b2\",\"name\":\"Bash\",\"input\":{\"command\":\"echo hi\"}}]}}\n")
+        cs.push_str("{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"b2\",\"content\":\"hi\\n\"}]}}\n")
+        std.sys.Fs.write(std.path.join(cdir, "s1.jsonl"), std.bytes.Bytes.into_vec(move cs))?
+
+        // Synthetic Codex session with 1 compressible cargo build exec output (custom_tool_call)
+        let build_out = std.bytes.Bytes.new()
+        for i in 0..35 {
+            build_out.push_str("   Compiling dep_")
+            build_out.push_u64(i)
+            build_out.push_str(" v0.1.0\\n")
+        }
+        build_out.push_str("Finished dev [unoptimized] target(s) in 1.2s\\n")
+
+        let xs = std.bytes.Bytes.new()
+        xs.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call\",\"call_id\":\"e1\",\"name\":\"exec\",\"input\":\"cargo build\"}}\n")
+        xs.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"custom_tool_call_output\",\"call_id\":\"e1\",\"output\":[{\"type\":\"input_text\",\"text\":\"")
+        xs.push_str(build_out.to_str() ?? "")
+        xs.push_str("\"}]}}\n")
+        std.sys.Fs.write(std.path.join(xdir, "r1.jsonl"), std.bytes.Bytes.into_vec(move xs))?
+
+        let report = bcomp.filter_bench.run_filter_bench(bcomp.filter_bench.FilterBenchOptions {
+            claude_dir: cdir,
+            codex_dir: xdir,
+        })
+
+        assert(report.sessions_scanned == 2)
+        assert(report.total_calls == 3)
+        assert(report.compressed_calls == 2)
+        assert(report.passthrough_calls == 1)
+        assert(report.claude.calls == 2)
+        assert(report.codex.calls == 1)
+        assert(report.total_saved_tokens > 0)
+        assert(report.total_saved_pct > 50.0)
+        assert(report.error_retention.dropped_errors == 0)
+        assert(report.error_retention.passed_cases == report.error_retention.total_cases)
+
+        let text = bcomp.filter_bench.format_text_report(report)
+        assert(text.contains("bcomp filter-bench"))
+        assert(text.contains("Dropped Errors: 0"))
+
+        let json_out = bcomp.filter_bench.format_json_report(report)
+        let decoded = std.json.decode<bcomp.filter_bench.FilterBenchReport>(json_out)?
+        assert(decoded.total_calls == 3)
+        assert(decoded.error_retention.dropped_errors == 0)
+    }
+}
+
+test "cli_arg_parsing_filter_run_and_filter_bench" {
+    let fargs: Vec<str> = Vec.new()
+    fargs.push("filter")
+    fargs.push("--kind")
+    fargs.push("git")
+    fargs.push("--max-lines")
+    fargs.push("50")
+    fargs.push("--save-raw-dir")
+    fargs.push("/tmp/raw")
+    fargs.push("--cmd")
+    fargs.push("git diff")
+    fargs.push("--file")
+    fargs.push("input.log")
+    match bcomp.parse_cli_args(fargs) {
+        .Filter { opts } => {
+            assert(opts.kind is .Git)
+            assert(opts.max_lines == 50)
+            assert(opts.save_raw_dir == "/tmp/raw")
+            assert(opts.cmd_hint == "git diff")
+            assert(opts.file_path == "input.log")
+        },
+        _ => assert(false),
+    }
+
+    let rargs: Vec<str> = Vec.new()
+    rargs.push("run")
+    rargs.push("--kind")
+    rargs.push("test")
+    rargs.push("--")
+    rargs.push("pytest")
+    rargs.push("-v")
+    rargs.push("--maxfail=1")
+    match bcomp.parse_cli_args(rargs) {
+        .Run { opts } => {
+            assert(opts.kind is .Test)
+            assert(opts.program == "pytest")
+            assert(opts.args.len() == 2)
+            assert(opts.args[0] == "-v")
+            assert(opts.args[1] == "--maxfail=1")
+        },
+        _ => assert(false),
+    }
+
+    let bargs: Vec<str> = Vec.new()
+    bargs.push("filter-bench")
+    bargs.push("--days")
+    bargs.push("14")
+    bargs.push("--limit")
+    bargs.push("25")
+    bargs.push("--json")
+    match bcomp.parse_cli_args(bargs) {
+        .FilterBench { opts } => {
+            assert(opts.days == 14)
+            assert(opts.limit == 25)
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+}

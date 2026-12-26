@@ -8,28 +8,17 @@ pub enum CliAction {
     Help,
     Version,
     Audit { opts: bcomp.audit.AuditOptions },
+    Filter { opts: bcomp.filter.FilterOptions },
+    Run { opts: bcomp.filter.RunOptions },
+    FilterBench { opts: bcomp.filter_bench.FilterBenchOptions },
     Error { message: str },
 }
 
 pub fn usage_text() -> str {
-    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only scan transcripts modified within the last N days\n  --limit N           Max most-recent sessions to scan per provider\n  --json              Emit machine-readable JSON report\n"
+    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp filter [OPTIONS]\n  bcomp run [OPTIONS] -- <cmd> [args...]\n  bcomp filter-bench [OPTIONS]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only scan transcripts modified within the last N days\n  --limit N           Max most-recent sessions to scan per provider\n  --json              Emit machine-readable JSON report\n\nFilter Options:\n  --kind KIND         auto|test|git|build|json|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save full raw logs (default: temp dir)\n  --cmd \"...\"         Command hint for auto-classification\n  --file PATH         Read input from file instead of stdin\n\nRun Options:\n  --kind KIND         auto|test|git|build|json|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save full raw logs (default: temp dir)\n\nFilter-Bench Options (read-only):\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only replay transcripts modified within the last N days\n  --limit N           Max most-recent sessions to replay per provider\n  --json              Emit machine-readable JSON report\n\nEnvironment:\n  BCOMP_OFF=1         Immediate raw passthrough (zero filtering)\n"
 }
 
-pub fn parse_cli_args(args: Vec<str>) -> CliAction {
-    if args.is_empty() {
-        return .Help
-    }
-    let cmd = args[0]
-    if cmd == "-h" || cmd == "--help" || cmd == "help" {
-        return .Help
-    }
-    if cmd == "-V" || cmd == "--version" || cmd == "version" {
-        return .Version
-    }
-    if cmd != "audit" {
-        return .Error { message: "unknown command: ${cmd} (run 'bcomp --help')" }
-    }
-
+priv fn parse_audit_args(args: Vec<str>) -> CliAction {
     let claude_dir: str = ""
     let codex_dir: str = ""
     let days: u64 = 0
@@ -46,21 +35,15 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
             as_json = true
             i = i + 1
         } else if arg == "--claude-dir" {
-            if i + 1 >= n {
-                return .Error { message: "missing value for --claude-dir" }
-            }
+            if i + 1 >= n { return .Error { message: "missing value for --claude-dir" } }
             claude_dir = args[i + 1].clone()
             i = i + 2
         } else if arg == "--codex-dir" {
-            if i + 1 >= n {
-                return .Error { message: "missing value for --codex-dir" }
-            }
+            if i + 1 >= n { return .Error { message: "missing value for --codex-dir" } }
             codex_dir = args[i + 1].clone()
             i = i + 2
         } else if arg == "--days" {
-            if i + 1 >= n {
-                return .Error { message: "missing value for --days" }
-            }
+            if i + 1 >= n { return .Error { message: "missing value for --days" } }
             let raw = args[i + 1]
             let parsed = try {
                 std.num.parse_u64(raw)?
@@ -70,9 +53,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
             days = parsed
             i = i + 2
         } else if arg == "--limit" {
-            if i + 1 >= n {
-                return .Error { message: "missing value for --limit" }
-            }
+            if i + 1 >= n { return .Error { message: "missing value for --limit" } }
             let raw = args[i + 1]
             let parsed = try {
                 std.num.parse_u64(raw)?
@@ -95,6 +76,227 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
             as_json: as_json,
         },
     }
+}
+
+priv fn parse_filter_args(args: Vec<str>) -> CliAction {
+    let kind = bcomp.filter.FilterKind.Auto
+    let max_lines: u64 = bcomp.filter.DEFAULT_MAX_LINES
+    let save_raw_dir: str = ""
+    let cmd_hint: str = ""
+    let file_path: str = ""
+
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--kind" {
+            if i + 1 >= n { return .Error { message: "missing value for --kind" } }
+            let raw = args[i + 1]
+            let parsed = bcomp.filter.parse_filter_kind(raw)
+            let .Some(k) = parsed else {
+                return .Error { message: "invalid --kind value: ${raw} (expected auto|test|git|build|json|generic)" }
+            }
+            kind = k
+            i = i + 2
+        } else if arg == "--max-lines" {
+            if i + 1 >= n { return .Error { message: "missing value for --max-lines" } }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --max-lines value: ${raw}" }
+            }
+            if parsed == 0 {
+                return .Error { message: "--max-lines must be >= 1" }
+            }
+            max_lines = parsed
+            i = i + 2
+        } else if arg == "--save-raw-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --save-raw-dir" } }
+            save_raw_dir = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--cmd" {
+            if i + 1 >= n { return .Error { message: "missing value for --cmd" } }
+            cmd_hint = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--file" {
+            if i + 1 >= n { return .Error { message: "missing value for --file" } }
+            file_path = args[i + 1].clone()
+            i = i + 2
+        } else {
+            return .Error { message: "unknown option for filter: ${arg}" }
+        }
+    }
+
+    .Filter {
+        opts: bcomp.filter.FilterOptions {
+            kind: kind,
+            max_lines: max_lines,
+            save_raw_dir: move save_raw_dir,
+            cmd_hint: move cmd_hint,
+            file_path: move file_path,
+            save_raw: true,
+        },
+    }
+}
+
+priv fn parse_run_args(args: Vec<str>) -> CliAction {
+    let kind = bcomp.filter.FilterKind.Auto
+    let max_lines: u64 = bcomp.filter.DEFAULT_MAX_LINES
+    let save_raw_dir: str = ""
+    let program: str = ""
+    let child_args: Vec<str> = Vec.new()
+
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "--" {
+            i = i + 1
+            break
+        }
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--kind" {
+            if i + 1 >= n { return .Error { message: "missing value for --kind" } }
+            let raw = args[i + 1]
+            let parsed = bcomp.filter.parse_filter_kind(raw)
+            let .Some(k) = parsed else {
+                return .Error { message: "invalid --kind value: ${raw} (expected auto|test|git|build|json|generic)" }
+            }
+            kind = k
+            i = i + 2
+        } else if arg == "--max-lines" {
+            if i + 1 >= n { return .Error { message: "missing value for --max-lines" } }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --max-lines value: ${raw}" }
+            }
+            if parsed == 0 {
+                return .Error { message: "--max-lines must be >= 1" }
+            }
+            max_lines = parsed
+            i = i + 2
+        } else if arg == "--save-raw-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --save-raw-dir" } }
+            save_raw_dir = args[i + 1].clone()
+            i = i + 2
+        } else if arg.starts_with("-") {
+            return .Error { message: "unknown option for run: ${arg} (use '--' before command)" }
+        } else {
+            break
+        }
+    }
+
+    if i >= n {
+        return .Error { message: "missing command for run (usage: bcomp run -- <cmd> [args...])" }
+    }
+    program = args[i].clone()
+    i = i + 1
+    while i < n {
+        child_args.push(args[i].clone())
+        i = i + 1
+    }
+
+    .Run {
+        opts: bcomp.filter.RunOptions {
+            kind: kind,
+            max_lines: max_lines,
+            save_raw_dir: move save_raw_dir,
+            program: move program,
+            args: move child_args,
+        },
+    }
+}
+
+priv fn parse_filter_bench_args(args: Vec<str>) -> CliAction {
+    let claude_dir: str = ""
+    let codex_dir: str = ""
+    let days: u64 = 0
+    let limit: u64 = 0
+    let as_json = false
+
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--json" {
+            as_json = true
+            i = i + 1
+        } else if arg == "--claude-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --claude-dir" } }
+            claude_dir = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--codex-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --codex-dir" } }
+            codex_dir = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--days" {
+            if i + 1 >= n { return .Error { message: "missing value for --days" } }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --days value: ${raw}" }
+            }
+            days = parsed
+            i = i + 2
+        } else if arg == "--limit" {
+            if i + 1 >= n { return .Error { message: "missing value for --limit" } }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --limit value: ${raw}" }
+            }
+            limit = parsed
+            i = i + 2
+        } else {
+            return .Error { message: "unknown option for filter-bench: ${arg}" }
+        }
+    }
+
+    .FilterBench {
+        opts: bcomp.filter_bench.FilterBenchOptions {
+            claude_dir: move claude_dir,
+            codex_dir: move codex_dir,
+            days: days,
+            limit: limit,
+            as_json: as_json,
+        },
+    }
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliAction {
+    if args.is_empty() {
+        return .Help
+    }
+    let cmd = args[0]
+    if cmd == "-h" || cmd == "--help" || cmd == "help" {
+        return .Help
+    }
+    if cmd == "-V" || cmd == "--version" || cmd == "version" {
+        return .Version
+    }
+    if cmd == "audit" {
+        return parse_audit_args(args)
+    }
+    if cmd == "filter" {
+        return parse_filter_args(args)
+    }
+    if cmd == "run" {
+        return parse_run_args(args)
+    }
+    if cmd == "filter-bench" {
+        return parse_filter_bench_args(args)
+    }
+    .Error { message: "unknown command: ${cmd} (run 'bcomp --help')" }
 }
 
 pub fn main() -> u8 {
@@ -141,6 +343,60 @@ pub fn main() -> u8 {
                 } catch {
                     e => {
                         std.sys.Stdio.eprintln("bcomp: write failed: $e")
+                        return 1
+                    }
+                }
+                0
+            },
+            .Filter { opts } => {
+                let raw: Vec<u8> = if !opts.file_path.is_empty() {
+                    try {
+                        std.sys.Fs.read(opts.file_path)?
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("bcomp filter: failed to read '${opts.file_path}': $e")
+                            return 1
+                        }
+                    }
+                } else {
+                    let b = try {
+                        std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("bcomp filter: failed to read stdin: $e")
+                            return 1
+                        }
+                    }
+                    std.bytes.Bytes.into_vec(move b)
+                }
+                let res = bcomp.filter.filter_bytes(raw.view_of(), opts)
+                try {
+                    std.sys.Stdio.write_out(res.output.view_of())?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp filter: write failed: $e")
+                        return 1
+                    }
+                }
+                0
+            },
+            .Run { opts } => {
+                bcomp.filter.run_wrapped_command(opts)
+            },
+            .FilterBench { opts } => {
+                let want_json = opts.as_json
+                let report = bcomp.filter_bench.run_filter_bench(opts)
+                let output = if want_json {
+                    let s = bcomp.filter_bench.format_json_report(report)
+                    "${s}\n"
+                } else {
+                    bcomp.filter_bench.format_text_report(report)
+                }
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(output))?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp filter-bench: write failed: $e")
                         return 1
                     }
                 }

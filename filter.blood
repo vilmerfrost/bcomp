@@ -1,0 +1,3084 @@
+namespace bcomp.filter
+
+// Pure-Blood <1 ms shell / test / diff / build / json output compressor,
+// transparent command wrapper (`bcomp run --`), and adversarial error-retention suite.
+
+pub const DEFAULT_THRESHOLD_BYTES: u64 = 600
+pub const DEFAULT_MAX_LINES: u64 = 80
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum FilterKind {
+    Auto,
+    Test,
+    Git,
+    Build,
+    Json,
+    Generic,
+}
+
+pub fn filter_kind_name(k: FilterKind) -> str {
+    match k {
+        .Auto => "auto",
+        .Test => "test",
+        .Git => "git",
+        .Build => "build",
+        .Json => "json",
+        .Generic => "generic",
+    }
+}
+
+pub fn parse_filter_kind(s: str) -> Option<FilterKind> {
+    if s == "auto" {
+        .Some(.Auto)
+    } else if s == "test" {
+        .Some(.Test)
+    } else if s == "git" {
+        .Some(.Git)
+    } else if s == "build" {
+        .Some(.Build)
+    } else if s == "json" || s == "jsonl" {
+        .Some(.Json)
+    } else if s == "generic" {
+        .Some(.Generic)
+    } else {
+        .None
+    }
+}
+
+pub struct FilterOptions {
+    pub kind: FilterKind = FilterKind.Auto,
+    pub max_lines: u64 = DEFAULT_MAX_LINES,
+    pub save_raw_dir: str = "",
+    pub cmd_hint: str = "",
+    pub file_path: str = "",
+    pub threshold_bytes: u64 = DEFAULT_THRESHOLD_BYTES,
+    pub save_raw: bool = true,
+}
+
+pub struct FilterResult {
+    pub output: Vec<u8>,
+    pub kind: FilterKind,
+    pub compressed: bool,
+    pub raw_bytes: u64,
+    pub out_bytes: u64,
+    pub raw_tokens: u64,
+    pub out_tokens: u64,
+    pub raw_path: str,
+}
+
+pub struct RunOptions {
+    pub kind: FilterKind = FilterKind.Auto,
+    pub max_lines: u64 = DEFAULT_MAX_LINES,
+    pub save_raw_dir: str = "",
+    pub program: str = "",
+    pub args: Vec<str> = Vec.new(),
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorCaseResult {
+    pub name: str,
+    pub expected_kind: str,
+    pub actual_kind: str,
+    pub raw_tokens: u64,
+    pub out_tokens: u64,
+    pub compressed: bool,
+    pub passed: bool,
+    pub dropped_count: u64,
+    pub first_dropped: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ErrorRetentionReport {
+    pub total_cases: u64,
+    pub passed_cases: u64,
+    pub total_markers_checked: u64,
+    pub dropped_errors: u64,
+    pub cases: Vec<ErrorCaseResult>,
+}
+
+// ============================================================================
+// Fast ASCII & byte helpers (zero regex, linear-time, <1 us per line)
+// ============================================================================
+
+pub fn est_tokens(byte_len: u64) -> u64 {
+    if byte_len == 0 {
+        return 0
+    }
+    (byte_len + 3) / 4
+}
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_ascii_space(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
+priv fn to_ascii_lower_str(s: str) -> str {
+    let n = s.len()
+    let has_upper = for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_upper {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn str_contains_ci(hay: str, needle: str) -> bool {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 {
+        return true
+    }
+    if hlen < nlen {
+        return false
+    }
+    let last = hlen - nlen
+    let n0 = to_ascii_lower_byte(needle.byte(0))
+    for i in 0..=last {
+        if to_ascii_lower_byte(hay.byte(i)) != n0 {
+            continue
+        }
+        let ok = for j in 1..nlen {
+            if to_ascii_lower_byte(hay.byte(i + j)) != to_ascii_lower_byte(needle.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if ok {
+            return true
+        }
+    }
+    false
+}
+
+priv fn str_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if to_ascii_lower_byte(s.byte(i)) != to_ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_ends_with_ci(s: str, suffix: str) -> bool {
+    let slen = s.len()
+    let xlen = suffix.len()
+    if slen < xlen {
+        return false
+    }
+    let off = slen - xlen
+    for i in 0..xlen {
+        if to_ascii_lower_byte(s.byte(off + i)) != to_ascii_lower_byte(suffix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_str(s: str) -> str {
+    let n = s.len()
+    let a: u64 = 0
+    while a < n && is_ascii_space(s.byte(a)) {
+        a = a + 1
+    }
+    let b = n
+    while b > a && is_ascii_space(s.byte(b - 1)) {
+        b = b - 1
+    }
+    if a == 0 && b == n {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(b - a)
+    for i in a..b {
+        out.push_byte(s.byte(i))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn count_leading_spaces(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && (s.byte(i) == 32u8 || s.byte(i) == 9u8) {
+        i = i + 1
+    }
+    i
+}
+
+priv fn safe_truncate_str(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes {
+        return s.clone()
+    }
+    let cut = s.floor_char_boundary(max_bytes)
+    let out = std.bytes.Bytes.with_capacity(cut + 3)
+    for i in 0..cut {
+        out.push_byte(s.byte(i))
+    }
+    out.push_str("...")
+    out.to_str() ?? ""
+}
+
+pub fn fmt_u64_commas(n: u64) -> str {
+    let raw = std.text.show(n)
+    let len = raw.len()
+    if len <= 3 {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(len + (len / 3))
+    let rem = len % 3
+    for i in 0..len {
+        if i > 0 && (i % 3 == rem) {
+            out.push_byte(44u8)
+        }
+        out.push_byte(raw.byte(i))
+    }
+    out.to_str() ?? raw
+}
+
+pub fn fmt_pct_tenths(saved_x10: u64) -> str {
+    let whole = saved_x10 / 10
+    let frac = saved_x10 % 10
+    "${whole}.${frac}"
+}
+
+// ============================================================================
+// ANSI escape stripping & carriage-return (\r) progress bar resolution
+// ============================================================================
+
+pub fn strip_ansi_and_cr(raw: [u8]) -> std.bytes.Bytes {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let line_buf = std.bytes.Bytes.with_capacity(256)
+    let last_nonempty = std.bytes.Bytes.with_capacity(256)
+    let saw_cr_in_line = false
+
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        // ESC (0x1B) sequences: CSI, OSC, or 2-byte escape
+        if b == 27u8 {
+            if i + 1 < n {
+                let next = raw[i + 1]
+                if next == 91u8 {
+                    // CSI: ESC [ ... final byte 0x40..=0x7E
+                    let j = i + 2
+                    while j < n {
+                        let cb = raw[j]
+                        if cb >= 64u8 && cb <= 126u8 {
+                            j = j + 1
+                            break
+                        }
+                        j = j + 1
+                    }
+                    i = j
+                    continue
+                } else if next == 93u8 {
+                    // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                    let j = i + 2
+                    while j < n {
+                        if raw[j] == 7u8 {
+                            j = j + 1
+                            break
+                        }
+                        if raw[j] == 27u8 && j + 1 < n && raw[j + 1] == 92u8 {
+                            j = j + 2
+                            break
+                        }
+                        j = j + 1
+                    }
+                    i = j
+                    continue
+                } else if next == 40u8 || next == 41u8 {
+                    // Charset select ESC ( X / ESC ) X
+                    i = if i + 3 <= n { i + 3 } else { n }
+                    continue
+                } else {
+                    i = i + 2
+                    continue
+                }
+            } else {
+                i = i + 1
+                continue
+            }
+        }
+
+        if b == 13u8 {
+            // Carriage return: if followed by \n it's just CRLF; otherwise progress bar overwrite!
+            if i + 1 < n && raw[i + 1] == 10u8 {
+                i = i + 1
+                continue
+            }
+            saw_cr_in_line = true
+            if !line_buf.is_empty() {
+                last_nonempty.clear()
+                last_nonempty.push_bytes(line_buf.view_of())
+                line_buf.clear()
+            }
+            i = i + 1
+            continue
+        }
+
+        if b == 10u8 {
+            if saw_cr_in_line {
+                if !line_buf.is_empty() {
+                    out.push_bytes(line_buf.view_of())
+                } else if !last_nonempty.is_empty() {
+                    out.push_bytes(last_nonempty.view_of())
+                }
+            } else {
+                out.push_bytes(line_buf.view_of())
+            }
+            out.push_byte(10u8)
+            line_buf.clear()
+            last_nonempty.clear()
+            saw_cr_in_line = false
+            i = i + 1
+            continue
+        }
+
+        // Skip NUL or BEL control bytes cleanly; keep tab + printable + UTF-8 bytes
+        if b == 0u8 || b == 7u8 || b == 8u8 {
+            i = i + 1
+            continue
+        }
+        line_buf.push_byte(b)
+        i = i + 1
+    }
+
+    if saw_cr_in_line {
+        if !line_buf.is_empty() {
+            out.push_bytes(line_buf.view_of())
+        } else if !last_nonempty.is_empty() {
+            out.push_bytes(last_nonempty.view_of())
+        }
+    } else if !line_buf.is_empty() {
+        out.push_bytes(line_buf.view_of())
+    }
+    out
+}
+
+priv fn bytes_to_lossy_str(data: [u8]) -> str {
+    let ok: Option<str> = try {
+        .Some(std.text.from_utf8_slice(data)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+    if ok is .Some(s) {
+        return s
+    }
+    // Fallback: sanitize invalid UTF-8 bytes to '?'
+    let clean = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        let b = data[i]
+        if b < 128u8 {
+            clean.push_byte(b)
+        } else {
+            clean.push_byte(63u8)
+        }
+    }
+    clean.to_str() ?? ""
+}
+
+priv fn split_lines_fast(text: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let n = text.len()
+    if n == 0 {
+        return lines
+    }
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == 10u8 {
+            lines.push(text[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start < n {
+        lines.push(text[start..n].clone())
+    }
+    lines
+}
+
+// ============================================================================
+// Universal Zero-Dropped-Error Invariant Detector
+// ============================================================================
+
+priv fn has_file_line_col_pattern(s: str) -> bool {
+    // Matches patterns like `foo.rs:12:5` or `src/a.ts(42,13)` or `foo.py:18:`
+    let n = s.len()
+    if n < 5 {
+        return false
+    }
+    for i in 1..n {
+        let b = s.byte(i)
+        if b == 58u8 && i + 1 < n && is_ascii_digit(s.byte(i + 1)) {
+            // Check previous char looks like filename char (letter/digit/_/.)
+            let prev = s.byte(i - 1)
+            let is_fname = (prev >= 97u8 && prev <= 122u8)
+                || (prev >= 65u8 && prev <= 90u8)
+                || is_ascii_digit(prev)
+                || prev == 95u8
+                || prev == 45u8
+            if is_fname {
+                // Scan digits after ':'
+                let j = i + 1
+                while j < n && is_ascii_digit(s.byte(j)) {
+                    j = j + 1
+                }
+                if j < n && s.byte(j) == 58u8 {
+                    // Check there's a '.' before ':' (e.g. .rs, .ts, .py, .c, .go, .blood)
+                    let look_start = if i > 40 { i - 40 } else { 0u64 }
+                    for k in look_start..i {
+                        if s.byte(k) == 46u8 {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else if b == 40u8 && i + 3 < n && is_ascii_digit(s.byte(i + 1)) {
+            // TypeScript `file.ts(42,13):`
+            let j = i + 1
+            while j < n && is_ascii_digit(s.byte(j)) {
+                j = j + 1
+            }
+            if j < n && s.byte(j) == 44u8 && j + 1 < n && is_ascii_digit(s.byte(j + 1)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn is_critical_error_line(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    // Fast exact-prefix checks first (no allocation)
+    if t == "FAIL"
+        || t == "======="
+        || t == "<<<<<<<"
+        || t == ">>>>>>>"
+        || t.starts_with("<<<<<<< ")
+        || t.starts_with(">>>>>>> ")
+        || t.starts_with("E   ")
+        || t.starts_with("E\t")
+        || t.starts_with("● ")
+        || t.starts_with("✗ ")
+        || t.starts_with("× ")
+        || t.starts_with("✖ ")
+    {
+        return true
+    }
+
+    // Lowercase once and use fast native str.contains
+    let lo = to_ascii_lower_str(t)
+    if lo.contains("fail") {
+        if lo.contains("live-fail")
+            || lo.contains("failed")
+            || lo.contains("failure")
+            || lo.contains("fail:")
+            || lo.contains("--- fail:")
+            || lo.starts_with("fail ")
+            || lo.starts_with("fail\t")
+            || ((lo.contains(" fail ") || lo.contains("... fail")) && !lo.contains("0 fail"))
+        {
+            return true
+        }
+    }
+    if lo.contains("err") {
+        if lo.contains("error:")
+            || lo.contains("error[")
+            || lo.contains("error ts")
+            || lo.contains("err:")
+            || lo.contains("err!")
+            || lo.contains("[error]")
+            || lo.contains("syntaxerror")
+            || lo.contains("typeerror")
+            || lo.contains("valueerror")
+            || lo.contains("keyerror")
+            || lo.contains("attributeerror")
+            || lo.contains("importerror")
+            || lo.contains("modulenotfounderror")
+            || lo.contains("runtimeerror")
+            || lo.contains("nameerror")
+            || lo.contains("indexerror")
+            || lo.contains("zerodivisionerror")
+            || lo.contains("referenceerror")
+            || lo.contains("rangeerror")
+            || lo.contains("bus error")
+            || lo.contains("\"level\":\"error\"")
+            || lo.contains("\"level\": \"error\"")
+            || lo.contains("\"status\":\"error\"")
+            || lo.contains("\"status\": \"error\"")
+            || ((lo.contains(" error ") || lo.starts_with("error ") || lo.ends_with(" error"))
+                && !lo.contains("0 error")
+                && !lo.contains("no error"))
+        {
+            return true
+        }
+    }
+    if lo.contains("blood trap:")
+        || lo.contains("blood failure:")
+        || lo.contains("traceback")
+        || lo.contains("stack trace")
+        || lo.contains("stack backtrace")
+        || lo.contains("backtrace:")
+        || lo.contains("caused by:")
+        || lo.contains("panicked")
+        || lo.contains("panic:")
+        || lo.contains("fatal:")
+        || lo.contains("fatal ")
+        || lo.contains("exception")
+        || lo.contains("assertion")
+        || lo.contains("assert ")
+        || lo.contains("denied")
+        || lo.contains("eperm")
+        || lo.contains("eacces")
+        || lo.contains("enoent")
+        || lo.contains("econnrefused")
+        || lo.contains("etimedout")
+        || lo.contains("enospc")
+        || lo.contains("segfault")
+        || lo.contains("segmentation fault")
+        || lo.contains("sigsegv")
+        || lo.contains("sigabrt")
+        || lo.contains("sigkill")
+        || lo.contains("sigterm")
+        || lo.contains("core dumped")
+        || lo.contains("out of memory")
+        || lo.contains("oom-kill")
+        || lo.contains("exit code")
+        || lo.contains("exit status")
+        || lo.contains("exited with")
+        || lo.contains("non-zero")
+        || lo.contains("uncaught ")
+        || lo.contains("unhandled")
+        || lo.contains("undefined reference")
+        || lo.contains("unresolved")
+        || lo.contains("cannot find")
+        || lo.contains("command not found")
+        || lo.contains("no such file")
+        || lo.contains("merge conflict")
+        || lo.contains("conflict (")
+        || lo.contains("unmerged")
+        || lo.contains("[rejected]")
+        || lo.contains("\"ok\":false")
+        || lo.contains("\"ok\": false")
+        || lo.contains("not ok ")
+        || lo.contains("mismatch")
+        || lo.contains("expected:")
+        || lo.contains("received:")
+    {
+        return true
+    }
+    if has_file_line_col_pattern(t)
+        && (lo.contains("error") || lo.contains("warn") || lo.contains("fail") || lo.contains("got ") || lo.contains("want "))
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_diagnostic_continuation(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    if t.starts_with("--> ")
+        || t.starts_with("|")
+        || t.starts_with("= note:")
+        || t.starts_with("= help:")
+        || t.starts_with("note:")
+        || t.starts_with("help:")
+        || t.starts_with("File \"")
+        || t.starts_with("at ")
+        || t.starts_with("> ")
+        || t.starts_with("E ")
+        || t.starts_with("left:")
+        || t.starts_with("right:")
+        || t.starts_with("actual:")
+        || t.starts_with("expected:")
+        || t.starts_with("Expected:")
+        || t.starts_with("Received:")
+        || t.starts_with("diff ")
+        || t.starts_with("goroutine ")
+        || t.starts_with("^")
+        || t.starts_with("~")
+        || (count_leading_spaces(line) >= 2 && (t.contains(" | ") || t.starts_with("at ") || t.starts_with("File \"") || t.starts_with("+ ") || t.starts_with("- ") || has_file_line_col_pattern(t)))
+    {
+        return true
+    }
+    // Rust/Blood line-numbered source snippet: e.g. `12 |     let x = ...`
+    let i: u64 = 0
+    while i < t.len() && is_ascii_digit(t.byte(i)) {
+        i = i + 1
+    }
+    if i > 0 && i + 2 <= t.len() && t.byte(i) == 32u8 && t.byte(i + 1) == 124u8 {
+        return true
+    }
+    false
+}
+
+priv fn has_count_word(t: str, word: str) -> bool {
+    // True if standalone `<digits> <word>` or `<word>=<digits>` appears (case-insensitive),
+    // distinguishing summary lines (`35 passed`, `passed=60`) from per-test lines (`test_ok_0 PASSED`).
+    let tlen = t.len()
+    let wlen = word.len()
+    if tlen < wlen + 2 {
+        return false
+    }
+    let last = tlen - wlen
+    for i in 0..=last {
+        let matched = for j in 0..wlen {
+            if to_ascii_lower_byte(t.byte(i + j)) != to_ascii_lower_byte(word.byte(j)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !matched {
+            continue
+        }
+        // Standalone `<digits> <word>`: walk back over digits and ensure boundary before them
+        if i >= 2 && t.byte(i - 1) == 32u8 && is_ascii_digit(t.byte(i - 2)) {
+            let d = i - 2
+            while d > 0 && is_ascii_digit(t.byte(d - 1)) {
+                d = d - 1
+            }
+            let ok_before = if d == 0 {
+                true
+            } else {
+                let pb = t.byte(d - 1)
+                pb == 32u8 || pb == 9u8 || pb == 44u8 || pb == 59u8 || pb == 40u8 || pb == 124u8 || pb == 61u8
+            }
+            if ok_before {
+                return true
+            }
+        }
+        // `<word>=<digit>`
+        if i + wlen + 1 < tlen && t.byte(i + wlen) == 61u8 && is_ascii_digit(t.byte(i + wlen + 1)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_summary_line(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    str_starts_with_ci(t, "test result:")
+        || str_starts_with_ci(t, "ran ")
+        || str_starts_with_ci(t, "tests:")
+        || str_starts_with_ci(t, "test suites:")
+        || str_starts_with_ci(t, "ok listed=")
+        || str_starts_with_ci(t, "finished ")
+        || str_starts_with_ci(t, "found ")
+        || str_starts_with_ci(t, "summary:")
+        || has_count_word(t, "passed")
+        || has_count_word(t, "failed")
+        || str_contains_ci(t, " lint findings")
+        || t == "OK"
+        || t == "PASS"
+        || t == "FAIL"
+}
+
+// ============================================================================
+// Auto-Classifier (--cmd hint + output sniffing)
+// ============================================================================
+
+priv fn looks_like_json_text(text: str) -> bool {
+    let t = trim_ascii_str(text)
+    if t.len() < 2 {
+        return false
+    }
+    let first = t.byte(0)
+    let last = t.byte(t.len() - 1)
+    if (first == 123u8 && last == 125u8) || (first == 91u8 && last == 93u8) {
+        return true
+    }
+    false
+}
+
+priv fn looks_like_jsonl_lines(lines: Vec<str>) -> bool {
+    let json_lines: u64 = 0
+    let checked: u64 = 0
+    let n = lines.len()
+    for i in 0..n {
+        if checked >= 12 {
+            break
+        }
+        let t = trim_ascii_str(lines[i])
+        if t.is_empty() {
+            continue
+        }
+        checked = checked + 1
+        if t.len() >= 2 && t.byte(0) == 123u8 && t.byte(t.len() - 1) == 125u8 {
+            json_lines = json_lines + 1
+        }
+    }
+    checked >= 2 && json_lines * 4 >= checked * 3
+}
+
+priv fn classify_from_cmd(cmd: str) -> Option<FilterKind> {
+    if cmd.is_empty() {
+        return .None
+    }
+    // Check explicit test runners first
+    if str_contains_ci(cmd, "pytest")
+        || str_contains_ci(cmd, "unittest")
+        || str_contains_ci(cmd, "blood test")
+        || str_contains_ci(cmd, "cargo test")
+        || str_contains_ci(cmd, "cargo nextest")
+        || str_contains_ci(cmd, "vitest")
+        || str_contains_ci(cmd, "jest")
+        || str_contains_ci(cmd, "go test")
+        || str_contains_ci(cmd, "npm test")
+        || str_contains_ci(cmd, "pnpm test")
+        || str_contains_ci(cmd, "yarn test")
+        || str_contains_ci(cmd, "bun test")
+        || str_contains_ci(cmd, "mocha")
+        || str_contains_ci(cmd, "rspec")
+        || str_contains_ci(cmd, "phpunit")
+        || str_contains_ci(cmd, "ctest")
+        || str_contains_ci(cmd, "dotnet test")
+        || str_contains_ci(cmd, "zig test")
+        || str_contains_ci(cmd, "node --test")
+    {
+        return .Some(.Test)
+    }
+
+    // Git commands
+    if str_contains_ci(cmd, "git diff")
+        || str_contains_ci(cmd, "git status")
+        || str_contains_ci(cmd, "git log")
+        || str_contains_ci(cmd, "git show")
+        || str_contains_ci(cmd, "git stash")
+        || str_contains_ci(cmd, "git merge")
+        || str_contains_ci(cmd, "git rebase")
+        || str_contains_ci(cmd, "git push")
+        || str_contains_ci(cmd, "git pull")
+        || str_contains_ci(cmd, "git fetch")
+        || str_contains_ci(cmd, "git commit")
+        || str_contains_ci(cmd, "git branch")
+        || str_contains_ci(cmd, "diff -u")
+        || str_contains_ci(cmd, "diff -ru")
+        || str_starts_with_ci(trim_ascii_str(cmd), "git ")
+    {
+        return .Some(.Git)
+    }
+
+    // Build / compiler / linter commands
+    if str_contains_ci(cmd, "blood check")
+        || str_contains_ci(cmd, "blood build")
+        || str_contains_ci(cmd, "blood lint")
+        || str_contains_ci(cmd, "cargo check")
+        || str_contains_ci(cmd, "cargo build")
+        || str_contains_ci(cmd, "cargo clippy")
+        || str_contains_ci(cmd, "rustc")
+        || str_contains_ci(cmd, "tsc")
+        || str_contains_ci(cmd, "clang")
+        || str_contains_ci(cmd, "gcc")
+        || str_contains_ci(cmd, "g++")
+        || str_contains_ci(cmd, "eslint")
+        || str_contains_ci(cmd, "ruff")
+        || str_contains_ci(cmd, "mypy")
+        || str_contains_ci(cmd, "pyright")
+        || str_contains_ci(cmd, "flake8")
+        || str_contains_ci(cmd, "biome")
+        || str_contains_ci(cmd, "golangci-lint")
+        || str_contains_ci(cmd, "go build")
+        || str_contains_ci(cmd, "go vet")
+        || str_contains_ci(cmd, "cmake")
+        || str_contains_ci(cmd, "ninja")
+        || str_contains_ci(cmd, "make ")
+        || trim_ascii_str(cmd) == "make"
+        || str_contains_ci(cmd, "swift build")
+        || str_contains_ci(cmd, "xcodebuild")
+        || str_contains_ci(cmd, "vite build")
+        || str_contains_ci(cmd, "npm run build")
+        || str_contains_ci(cmd, "pnpm build")
+        || str_contains_ci(cmd, "zig build")
+    {
+        return .Some(.Build)
+    }
+
+    if str_contains_ci(cmd, "jq ") || str_contains_ci(cmd, "| jq") {
+        return .Some(.Json)
+    }
+
+    .None
+}
+
+pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) -> FilterKind {
+    let from_cmd = classify_from_cmd(cmd_hint)
+    // If output is clearly JSON/JSONL (e.g. `bcomp audit --json`, `gh ... --json`, `curl ...`), prefer Json
+    if looks_like_json_text(clean_text) || looks_like_jsonl_lines(clean_lines) {
+        if from_cmd is .None {
+            return .Json
+        }
+        if str_contains_ci(cmd_hint, "--json") || from_cmd is .Some(.Json) {
+            return .Json
+        }
+    }
+    if from_cmd is .Some(k) {
+        return k
+    }
+
+    // Sniff first 45 non-empty lines
+    let n = clean_lines.len()
+    let scanned: u64 = 0
+    let git_score: u64 = 0
+    let test_score: u64 = 0
+    let build_score: u64 = 0
+
+    for i in 0..n {
+        if scanned >= 45 {
+            break
+        }
+        let line = clean_lines[i]
+        let t = trim_ascii_str(line)
+        if t.is_empty() {
+            continue
+        }
+        scanned = scanned + 1
+
+        // Strong git signals
+        if t.starts_with("diff --git ")
+            || t.starts_with("@@ -")
+            || t.starts_with("On branch ")
+            || t.starts_with("Changes not staged for commit:")
+            || t.starts_with("Changes to be committed:")
+            || t.starts_with("Untracked files:")
+            || (t.starts_with("commit ") && t.len() >= 47 && is_ascii_hex(t.byte(7)))
+            || t.starts_with("index ") && t.contains("..")
+        {
+            git_score = git_score + 3
+        } else if (line.len() >= 4 && (line.starts_with("?? ") || line.starts_with(" M ") || line.starts_with("M  ") || line.starts_with("A  ") || line.starts_with("D  "))) {
+            git_score = git_score + 1
+        }
+
+        // Strong test signals
+        if t.starts_with("test result:")
+            || t.starts_with("=== RUN ")
+            || t.starts_with("--- PASS:")
+            || t.starts_with("--- FAIL:")
+            || t.starts_with("ok listed=")
+            || t.starts_with("Test Suites:")
+            || t.starts_with("LIVE-FAIL")
+            || str_contains_ci(t, "test session starts")
+            || str_contains_ci(t, "short test summary info")
+            || (t.starts_with("running ") && str_contains_ci(t, " test"))
+            || (t.starts_with("Ran ") && str_contains_ci(t, " test"))
+            || (t.starts_with("test ") && (t.ends_with("... ok") || t.ends_with("... FAILED")))
+            || t.starts_with("PASS ")
+            || t.starts_with("FAIL ")
+            || t.starts_with("✓ ")
+            || t.starts_with("✔ ")
+        {
+            test_score = test_score + 3
+        } else if str_contains_ci(t, " passed") || str_contains_ci(t, " failed") || t.ends_with(" PASSED") || t.ends_with(" FAILED") {
+            test_score = test_score + 1
+        }
+
+        // Strong build signals
+        if t.starts_with("Compiling ")
+            || t.starts_with("Downloading ")
+            || t.starts_with("Checking ")
+            || t.starts_with("Finished ")
+            || t.starts_with("error[E")
+            || t.starts_with("warning[")
+            || str_contains_ci(t, "): error TS")
+            || str_contains_ci(t, ": error:")
+            || str_contains_ci(t, ": warning:")
+            || str_contains_ci(t, "lint findings")
+            || str_contains_ci(t, "undefined reference")
+        {
+            build_score = build_score + 3
+        }
+    }
+
+    // Also inspect tail lines for test/build summaries
+    let tail_start = if n > 12 { n - 12 } else { 0u64 }
+    for i in tail_start..n {
+        let t = trim_ascii_str(clean_lines[i])
+        if t.starts_with("test result:")
+            || t.starts_with("ok listed=")
+            || t.starts_with("Ran ")
+            || t.starts_with("Test Suites:")
+            || (t.starts_with("===") && (str_contains_ci(t, "passed") || str_contains_ci(t, "failed")))
+        {
+            test_score = test_score + 3
+        } else if t.starts_with("Finished ") || str_contains_ci(t, "could not compile") || str_contains_ci(t, "Found ") && str_contains_ci(t, " error") {
+            build_score = build_score + 2
+        }
+    }
+
+    if git_score >= 3 && git_score >= test_score && git_score >= build_score {
+        return .Git
+    }
+    if test_score >= 3 && test_score >= build_score {
+        return .Test
+    }
+    if build_score >= 3 {
+        return .Build
+    }
+    .Generic
+}
+
+// ============================================================================
+// Mode 1: `test` Compressor
+// ============================================================================
+
+priv fn is_pure_dots_or_progress(t: str) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    let dots: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 46u8 || b == 115u8 || b == 120u8 || b == 32u8 || b == 91u8 || b == 93u8 || b == 37u8 || is_ascii_digit(b) {
+            if b == 46u8 {
+                dots = dots + 1
+            }
+        } else {
+            return false
+        }
+    }
+    dots >= 3
+}
+
+priv fn is_unambiguous_passing_test_line(t: str) -> bool {
+    // Unambiguous passing-test lines even if the test NAME contains words like "error"/"fail"/"panic".
+    (t.starts_with("test ") && (t.ends_with("... ok") || t.ends_with("... ignored")))
+        || t.ends_with(" ... ok")
+        || t.ends_with(" ... skipped")
+        || t.ends_with(" PASSED")
+        || (t.contains(" PASSED [") && !t.contains("FAILED"))
+        || t.starts_with("--- PASS:")
+        || t.starts_with("=== RUN ")
+        || t.starts_with("=== PAUSE ")
+        || t.starts_with("=== CONT ")
+        || t.starts_with("PASS ")
+        || t.starts_with("ok  \t")
+        || t.starts_with("ok   ")
+        || t.starts_with("?   \t")
+        || t.starts_with("✓ ")
+        || t.starts_with("✔ ")
+        || is_pure_dots_or_progress(t)
+}
+
+priv fn is_passing_test_line(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return true
+    }
+    if is_unambiguous_passing_test_line(t) {
+        return true
+    }
+    if is_critical_error_line(t) {
+        return false
+    }
+    if (t.starts_with("ok ") && !t.starts_with("ok listed="))
+        || (t.contains(" ....") && !str_contains_ci(t, "F"))
+        || t.starts_with("Compiling ")
+        || t.starts_with("Downloading ")
+        || t.starts_with("Checking ")
+        || t.starts_with("Running ")
+        || t.starts_with("Doc-tests ")
+        || t.starts_with("collecting ")
+        || t.starts_with("collected ")
+        || t.starts_with("platform ")
+        || t.starts_with("rootdir:")
+        || t.starts_with("plugins:")
+        || t.starts_with("cachedir:")
+        || t.starts_with("configfile:")
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_failure_section_start(t: str) -> bool {
+    if t.is_empty() {
+        return false
+    }
+    (t.starts_with("===") && (str_contains_ci(t, "FAIL") || str_contains_ci(t, "ERROR")))
+        || (t.starts_with("___") && t.ends_with("___"))
+        || t == "failures:"
+        || t.starts_with("---- ") && t.ends_with(" stdout ----")
+        || t.starts_with("--- FAIL:")
+        || t.starts_with("FAIL:")
+        || t.starts_with("ERROR:")
+        || t.starts_with("● ")
+        || t.starts_with("LIVE-FAIL")
+        || t.starts_with("Traceback (most recent call last):")
+        || str_contains_ci(t, "panicked at")
+        || str_starts_with_ci(t, "FAIL ")
+        || str_starts_with_ci(t, "FAIL\t")
+}
+
+priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
+    let n = lines.len()
+    let keep = Vec.filled(n, false)
+    let must_keep = Vec.filled(n, false)
+    let passing_collapsed: u64 = 0
+    let in_failure_block = false
+    let blank_streak: u64 = 0
+
+    for i in 0..n {
+        let line = lines[i]
+        let t = trim_ascii_str(line)
+        if t.is_empty() {
+            blank_streak = blank_streak + 1
+            if in_failure_block && blank_streak <= 1 {
+                keep[i] = true
+            }
+            if blank_streak >= 2 {
+                in_failure_block = false
+            }
+            continue
+        }
+        blank_streak = 0
+
+        // Unambiguous passing tests (e.g. `test foo::error_case ... ok`, `--- PASS: TestPanic`)
+        // MUST collapse even if the test name mentions "error"/"fail"/"panic".
+        if is_unambiguous_passing_test_line(t) {
+            in_failure_block = false
+            passing_collapsed = passing_collapsed + 1
+            continue
+        }
+
+        if is_failure_section_start(t) || is_critical_error_line(line) {
+            in_failure_block = true
+            keep[i] = true
+            must_keep[i] = true
+            continue
+        }
+
+        if is_summary_line(line) {
+            keep[i] = true
+            must_keep[i] = true
+            if str_starts_with_ci(t, "test result:") || str_starts_with_ci(t, "ok listed=") || str_starts_with_ci(t, "ran ") {
+                in_failure_block = false
+            }
+            continue
+        }
+
+        if in_failure_block {
+            if is_passing_test_line(line) && !is_diagnostic_continuation(line) {
+                in_failure_block = false
+                passing_collapsed = passing_collapsed + 1
+            } else {
+                keep[i] = true
+                if is_diagnostic_continuation(line) {
+                    must_keep[i] = true
+                }
+            }
+            continue
+        }
+
+        if is_passing_test_line(line) {
+            passing_collapsed = passing_collapsed + 1
+        } else if is_diagnostic_continuation(line) {
+            keep[i] = true
+            must_keep[i] = true
+        } else {
+            passing_collapsed = passing_collapsed + 1
+        }
+    }
+
+    // Always keep the last 3 non-empty lines so final test summary is never lost
+    let tail_kept: u64 = 0
+    let idx = n
+    while idx > 0 && tail_kept < 3 {
+        idx = idx - 1
+        let t = trim_ascii_str(lines[idx])
+        if !t.is_empty() {
+            keep[idx] = true
+            must_keep[idx] = true
+            tail_kept = tail_kept + 1
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    if passing_collapsed > 0 {
+        out.push_str("[test: collapsed ")
+        out.push_u64(passing_collapsed)
+        out.push_str(" passing/progress lines]\n")
+    }
+
+    let emitted: u64 = 0
+    let omitted_noncrit: u64 = 0
+    for i in 0..n {
+        if !keep[i] {
+            continue
+        }
+        let line = lines[i]
+        if must_keep[i] || emitted < max_lines {
+            if omitted_noncrit > 0 {
+                out.push_str("... (")
+                out.push_u64(omitted_noncrit)
+                out.push_str(" lines omitted)\n")
+                omitted_noncrit = 0
+            }
+            out.push_str(line)
+            out.push_byte(10u8)
+            emitted = emitted + 1
+        } else {
+            omitted_noncrit = omitted_noncrit + 1
+        }
+    }
+    if omitted_noncrit > 0 {
+        out.push_str("... (")
+        out.push_u64(omitted_noncrit)
+        out.push_str(" lines omitted)\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Mode 2: `git` Compressor (diff, status, log)
+// ============================================================================
+
+priv fn is_lockfile_or_generated_path(header_line: str) -> bool {
+    str_contains_ci(header_line, "package-lock.json")
+        || str_contains_ci(header_line, "pnpm-lock.yaml")
+        || str_contains_ci(header_line, "yarn.lock")
+        || str_contains_ci(header_line, "cargo.lock")
+        || str_contains_ci(header_line, "poetry.lock")
+        || str_contains_ci(header_line, "uv.lock")
+        || str_contains_ci(header_line, "gemfile.lock")
+        || str_contains_ci(header_line, "composer.lock")
+        || str_contains_ci(header_line, "go.sum")
+        || str_contains_ci(header_line, "flake.lock")
+        || str_contains_ci(header_line, "podfile.lock")
+        || str_contains_ci(header_line, "bun.lock")
+        || str_contains_ci(header_line, ".min.js")
+        || str_contains_ci(header_line, ".min.css")
+        || str_contains_ci(header_line, ".bundle.js")
+        || str_contains_ci(header_line, ".js.map")
+        || str_contains_ci(header_line, ".css.map")
+        || str_contains_ci(header_line, ".pb.go")
+        || str_contains_ci(header_line, ".generated.")
+        || str_contains_ci(header_line, ".snap")
+}
+
+priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.new()
+
+    // Split into file sections starting at `diff --git ` (keeping any preamble lines first)
+    let file_starts: Vec<u64> = Vec.new()
+    for i in 0..n {
+        if lines[i].starts_with("diff --git ") {
+            file_starts.push(i)
+        }
+    }
+
+    // Emit preamble before first `diff --git ` (or all lines if unified diff without `diff --git`)
+    let first_file = if !file_starts.is_empty() { file_starts[0] } else { n }
+    if first_file > 0 {
+        let ctx_run: u64 = 0
+        for i in 0..first_file {
+            let line = lines[i]
+            let is_unchanged_ctx = line.starts_with(" ") && !is_critical_error_line(line)
+            if is_unchanged_ctx {
+                ctx_run = ctx_run + 1
+                if ctx_run <= 2 {
+                    out.push_str(line)
+                    out.push_byte(10u8)
+                }
+            } else {
+                if ctx_run > 2 {
+                    out.push_str("  ... (")
+                    out.push_u64(ctx_run - 2)
+                    out.push_str(" context lines)\n")
+                }
+                ctx_run = 0
+                out.push_str(line)
+                out.push_byte(10u8)
+            }
+        }
+        if ctx_run > 2 {
+            out.push_str("  ... (")
+            out.push_u64(ctx_run - 2)
+            out.push_str(" context lines)\n")
+        }
+    }
+
+    let emitted_budget: u64 = 0
+    let fcount = file_starts.len()
+    for fi in 0..fcount {
+        let start = file_starts[fi]
+        let end = if fi + 1 < fcount { file_starts[fi + 1] } else { n }
+        let hdr = lines[start]
+
+        // Compute file stats (+, -, total bytes, max line len, has_error)
+        let adds: u64 = 0
+        let dels: u64 = 0
+        let sec_bytes: u64 = 0
+        let long_lines: u64 = 0
+        let body_lines: u64 = 0
+        for j in (start + 1)..end {
+            let l = lines[j]
+            sec_bytes = sec_bytes + l.len() + 1
+            if l.starts_with("+") && !l.starts_with("+++") {
+                adds = adds + 1
+                body_lines = body_lines + 1
+                if l.len() > 240 {
+                    long_lines = long_lines + 1
+                }
+            } else if l.starts_with("-") && !l.starts_with("---") {
+                dels = dels + 1
+                body_lines = body_lines + 1
+                if l.len() > 240 {
+                    long_lines = long_lines + 1
+                }
+            }
+        }
+
+        let is_lock = is_lockfile_or_generated_path(hdr)
+        let is_minified = body_lines >= 4 && long_lines * 2 >= body_lines
+        let collapse_section = (is_lock && (adds + dels) > 12)
+            || (is_minified && sec_bytes > 1200)
+            || (emitted_budget >= max_lines && (adds + dels) > 15)
+            || ((adds + dels) > max_lines * 2 && sec_bytes > 8000)
+
+        out.push_str(hdr)
+        out.push_byte(10u8)
+        emitted_budget = emitted_budget + 1
+
+        if collapse_section {
+            let reason = if is_lock {
+                "lockfile/generated"
+            } else if is_minified {
+                "minified"
+            } else {
+                "large hunk"
+            }
+            out.push_str("  [collapsed ")
+            out.push_str(reason)
+            out.push_str(" diff: +")
+            out.push_u64(adds)
+            out.push_str("/-")
+            out.push_u64(dels)
+            out.push_str(" lines, ")
+            out.push_u64(end - start)
+            out.push_str(" total lines, ")
+            out.push_u64(sec_bytes)
+            out.push_str(" bytes]\n")
+            // Zero-dropped-error invariant: still emit any error/conflict lines inside collapsed section!
+            for j in (start + 1)..end {
+                if is_critical_error_line(lines[j]) {
+                    out.push_str(lines[j])
+                    out.push_byte(10u8)
+                }
+            }
+            continue
+        }
+
+        // Emit normal code file with bounded context (at most 2 unchanged lines before/after changes)
+        let pending_ctx: Vec<str> = Vec.new()
+        let since_change: u64 = 999
+        for j in (start + 1)..end {
+            let l = lines[j]
+            let is_header = l.starts_with("index ")
+                || l.starts_with("--- ")
+                || l.starts_with("+++ ")
+                || l.starts_with("@@ ")
+                || l.starts_with("new file")
+                || l.starts_with("deleted file")
+                || l.starts_with("rename ")
+                || l.starts_with("similarity ")
+                || l.starts_with("Binary files ")
+            let is_change = (l.starts_with("+") && !l.starts_with("+++"))
+                || (l.starts_with("-") && !l.starts_with("---"))
+                || is_critical_error_line(l)
+
+            if is_header {
+                if pending_ctx.len() > 0 {
+                    // Flush trailing context from previous hunk (already bounded)
+                    pending_ctx.clear()
+                }
+                out.push_str(l)
+                out.push_byte(10u8)
+                emitted_budget = emitted_budget + 1
+                since_change = 999
+            } else if is_change {
+                // Flush up to 2 leading context lines right before this change
+                let plen = pending_ctx.len()
+                if plen > 2 {
+                    out.push_str("  ... (")
+                    out.push_u64(plen - 2)
+                    out.push_str(" context lines)\n")
+                    out.push_str(pending_ctx[plen - 2])
+                    out.push_byte(10u8)
+                    out.push_str(pending_ctx[plen - 1])
+                    out.push_byte(10u8)
+                    emitted_budget = emitted_budget + 3
+                } else {
+                    for k in 0..plen {
+                        out.push_str(pending_ctx[k])
+                        out.push_byte(10u8)
+                        emitted_budget = emitted_budget + 1
+                    }
+                }
+                pending_ctx.clear()
+                out.push_str(l)
+                out.push_byte(10u8)
+                emitted_budget = emitted_budget + 1
+                since_change = 0
+            } else {
+                // Unchanged context line
+                if since_change < 2 {
+                    out.push_str(l)
+                    out.push_byte(10u8)
+                    emitted_budget = emitted_budget + 1
+                    since_change = since_change + 1
+                } else {
+                    pending_ctx.push(l.clone())
+                }
+            }
+        }
+        if !pending_ctx.is_empty() {
+            out.push_str("  ... (")
+            out.push_u64(pending_ctx.len())
+            out.push_str(" context lines)\n")
+        }
+    }
+
+    out.to_str() ?? ""
+}
+
+priv fn top_dir_bucket(path: str) -> str {
+    let t = trim_ascii_str(path)
+    // Strip porcelain prefix like `?? ` if present
+    let p = if t.starts_with("?? ") {
+        let rest = std.bytes.Bytes.with_capacity(t.len() - 3)
+        for i in 3..t.len() {
+            rest.push_byte(t.byte(i))
+        }
+        rest.to_str() ?? t
+    } else {
+        t
+    }
+    for i in 0..p.len() {
+        if p.byte(i) == 47u8 {
+            let dir = std.bytes.Bytes.with_capacity(i + 1)
+            for j in 0..=i {
+                dir.push_byte(p.byte(j))
+            }
+            return dir.to_str() ?? "./"
+        }
+    }
+    "./"
+}
+
+priv fn emit_grouped_paths(mut out: std.bytes.Bytes, label: str, items: Vec<str>) {
+    let cnt = items.len()
+    if cnt <= 10 {
+        for i in 0..cnt {
+            out.push_str(items[i])
+            out.push_byte(10u8)
+        }
+        return
+    }
+    // Group by top-level directory with exact counts + samples
+    let counts: Map<str, u64> = Map.new()
+    let samples: Map<str, str> = Map.new()
+    for i in 0..cnt {
+        let bucket = top_dir_bucket(items[i])
+        let prev = counts.lookup(bucket) ?? 0u64
+        if prev == 0 {
+            samples.insert(move bucket.clone(), move trim_ascii_str(items[i]))
+        }
+        let next = prev + 1
+        counts.insert(move bucket, move next)
+    }
+    out.push_str("  [")
+    out.push_str(label)
+    out.push_str(": ")
+    out.push_u64(cnt)
+    out.push_str(" files across ")
+    out.push_u64(counts.len())
+    out.push_str(" dirs]\n")
+    let keys = counts.keys_view()
+    let shown: u64 = 0
+    for k in keys {
+        if shown >= 20 {
+            out.push_str("  ... (")
+            out.push_u64(keys.len() - shown)
+            out.push_str(" more dirs)\n")
+            break
+        }
+        let c = counts.lookup(k) ?? 0u64
+        let sample = samples.lookup(k) ?? ""
+        out.push_str("    ")
+        out.push_str(k)
+        out.push_str(" (")
+        out.push_u64(c)
+        out.push_str(") e.g. ")
+        out.push_str(sample)
+        out.push_byte(10u8)
+        shown = shown + 1
+    }
+}
+
+priv fn compress_git_status(lines: Vec<str>) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.new()
+    let untracked: Vec<str> = Vec.new()
+    let in_untracked = false
+
+    for i in 0..n {
+        let line = lines[i]
+        let t = trim_ascii_str(line)
+        if is_critical_error_line(line) {
+            if !untracked.is_empty() {
+                emit_grouped_paths(mut out, "untracked", untracked)
+                untracked.clear()
+            }
+            out.push_str(line)
+            out.push_byte(10u8)
+            continue
+        }
+        // Skip noisy git status hints `(use "git add ...")`
+        if t.starts_with("(use \"git ") && t.ends_with(")") {
+            continue
+        }
+        if t.starts_with("Untracked files:") {
+            in_untracked = true
+            out.push_str(line)
+            out.push_byte(10u8)
+            continue
+        }
+        if line.starts_with("?? ") {
+            untracked.push(line.clone())
+            continue
+        }
+        if in_untracked {
+            if t.is_empty() {
+                if !untracked.is_empty() {
+                    emit_grouped_paths(mut out, "untracked", untracked)
+                    untracked.clear()
+                }
+                in_untracked = false
+            } else if line.starts_with("\t") || line.starts_with("  ") {
+                untracked.push(line.clone())
+            } else {
+                if !untracked.is_empty() {
+                    emit_grouped_paths(mut out, "untracked", untracked)
+                    untracked.clear()
+                }
+                in_untracked = false
+                out.push_str(line)
+                out.push_byte(10u8)
+            }
+            continue
+        }
+        out.push_str(line)
+        out.push_byte(10u8)
+    }
+    if !untracked.is_empty() {
+        emit_grouped_paths(mut out, "untracked", untracked)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.new()
+    let commits_emitted: u64 = 0
+    let commits_omitted: u64 = 0
+
+    let cur_hash: str = ""
+    let cur_date: str = ""
+    let cur_subj: str = ""
+    let has_commit = false
+
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i]
+        let t = trim_ascii_str(line)
+        if is_critical_error_line(line) {
+            out.push_str(line)
+            out.push_byte(10u8)
+            i = i + 1
+            continue
+        }
+        if line.starts_with("commit ") && line.len() >= 14 {
+            if has_commit {
+                if commits_emitted < max_lines {
+                    out.push_str(cur_hash)
+                    if !cur_date.is_empty() {
+                        out.push_str(" ")
+                        out.push_str(cur_date)
+                    }
+                    out.push_str(" ")
+                    out.push_str(cur_subj)
+                    out.push_byte(10u8)
+                    commits_emitted = commits_emitted + 1
+                } else {
+                    commits_omitted = commits_omitted + 1
+                }
+            }
+            let hlen = if line.len() >= 15 { 8u64 } else { line.len() - 7 }
+            let hb = std.bytes.Bytes.with_capacity(hlen)
+            for k in 0..hlen {
+                hb.push_byte(line.byte(7 + k))
+            }
+            cur_hash = hb.to_str() ?? ""
+            cur_date = ""
+            cur_subj = ""
+            has_commit = true
+            i = i + 1
+            continue
+        }
+        if has_commit {
+            if line.starts_with("Author:") || line.starts_with("Merge:") {
+                i = i + 1
+                continue
+            }
+            if line.starts_with("Date:") {
+                let d = trim_ascii_str(line)
+                // Keep compact date slice
+                let db = std.bytes.Bytes.new()
+                for k in 5..d.len() {
+                    db.push_byte(d.byte(k))
+                }
+                cur_date = safe_truncate_str(trim_ascii_str(db.to_str() ?? ""), 24)
+                i = i + 1
+                continue
+            }
+            if cur_subj.is_empty() && !t.is_empty() {
+                cur_subj = safe_truncate_str(t, 120)
+            }
+        } else {
+            if commits_emitted < max_lines {
+                out.push_str(line)
+                out.push_byte(10u8)
+                commits_emitted = commits_emitted + 1
+            } else {
+                commits_omitted = commits_omitted + 1
+            }
+        }
+        i = i + 1
+    }
+
+    if has_commit {
+        if commits_emitted < max_lines {
+            out.push_str(cur_hash)
+            if !cur_date.is_empty() {
+                out.push_str(" ")
+                out.push_str(cur_date)
+            }
+            out.push_str(" ")
+            out.push_str(cur_subj)
+            out.push_byte(10u8)
+        } else {
+            commits_omitted = commits_omitted + 1
+        }
+    }
+    if commits_omitted > 0 {
+        out.push_str("... (")
+        out.push_u64(commits_omitted)
+        out.push_str(" earlier commits omitted)\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compress_git(lines: Vec<str>, max_lines: u64, cmd_hint: str) -> str {
+    let has_diff = false
+    let has_status = false
+    let commit_headers: u64 = 0
+    let n = lines.len()
+    for i in 0..n {
+        let l = lines[i]
+        if l.starts_with("diff --git ") || l.starts_with("@@ -") {
+            has_diff = true
+            break
+        }
+        if l.starts_with("On branch ") || l.starts_with("Untracked files:") || l.starts_with("?? ") || l.starts_with("Changes not staged") {
+            has_status = true
+        }
+        if l.starts_with("commit ") && l.len() >= 47 {
+            commit_headers = commit_headers + 1
+        }
+    }
+    if has_diff || str_contains_ci(cmd_hint, "git diff") || str_contains_ci(cmd_hint, "git show") {
+        return compress_git_diff(lines, max_lines)
+    }
+    if has_status || str_contains_ci(cmd_hint, "git status") {
+        return compress_git_status(lines)
+    }
+    if commit_headers >= 2 || str_contains_ci(cmd_hint, "git log") {
+        return compress_git_log(lines, max_lines)
+    }
+    compress_generic(lines, max_lines)
+}
+
+// ============================================================================
+// Mode 3: `build` Compressor
+// ============================================================================
+
+priv fn is_build_progress_chatter(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    if is_critical_error_line(line) {
+        return false
+    }
+    t.starts_with("Compiling ")
+        || t.starts_with("Downloading ")
+        || t.starts_with("Downloaded ")
+        || t.starts_with("Updating ")
+        || t.starts_with("Locking ")
+        || t.starts_with("Checking ")
+        || t.starts_with("Fetching ")
+        || t.starts_with("Fresh ")
+        || t.starts_with("Packaging ")
+        || t.starts_with("Archiving ")
+        || t.starts_with("Linking ")
+        || t.starts_with("Blocking waiting for file lock")
+        || t.starts_with("Building [")
+        || (t.starts_with("[") && (t.contains("] Building ") || t.contains("] Linking ") || t.contains("] Compiling ")))
+        || t.starts_with("Running `")
+        || t.starts_with("info: ")
+        || t.starts_with("cc ")
+        || t.starts_with("clang ")
+        || t.starts_with("gcc ")
+        || t.starts_with("c++ ")
+        || t.starts_with("ar ")
+        || t.starts_with("mkdir -p ")
+        || t.starts_with("rm -f ")
+        || t.starts_with("rustc --crate-name")
+}
+
+priv fn is_diagnostic_header(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    t.starts_with("error[")
+        || t.starts_with("error:")
+        || t.starts_with("warning[")
+        || t.starts_with("warning:")
+        || has_file_line_col_pattern(t)
+        || (is_critical_error_line(line) && !is_diagnostic_continuation(line))
+}
+
+priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
+    let n = lines.len()
+    let stripped_chatter: u64 = 0
+
+    // Parse into diagnostic blocks so we can deduplicate identical repeated diagnostics
+    // while keeping 100% of unique file:line:col errors, warnings, and their code snippets.
+    let block_keys: Vec<str> = Vec.new()
+    let block_bodies: Vec<str> = Vec.new()
+    let block_counts: Map<str, u64> = Map.new()
+    let block_index_by_key: Map<str, u64> = Map.new()
+    let summary_lines: Vec<str> = Vec.new()
+
+    let i: u64 = 0
+    while i < n {
+        let line = lines[i]
+        let t = trim_ascii_str(line)
+        if t.is_empty() {
+            i = i + 1
+            continue
+        }
+        if is_build_progress_chatter(line) {
+            stripped_chatter = stripped_chatter + 1
+            i = i + 1
+            continue
+        }
+        if is_diagnostic_header(line) {
+            let key = t.clone()
+            let body = std.bytes.Bytes.new()
+            body.push_str(line)
+            body.push_byte(10u8)
+            let j = i + 1
+            while j < n {
+                let nl = lines[j]
+                let nt = trim_ascii_str(nl)
+                if nt.is_empty() {
+                    // Stop block on blank line unless next line is still `=` note/help
+                    if j + 1 < n && (trim_ascii_str(lines[j + 1]).starts_with("= ") || trim_ascii_str(lines[j + 1]).starts_with("note:")) {
+                        j = j + 1
+                        continue
+                    }
+                    break
+                }
+                if is_diagnostic_header(nl) || is_build_progress_chatter(nl) {
+                    break
+                }
+                if is_diagnostic_continuation(nl) || count_leading_spaces(nl) >= 2 {
+                    body.push_str(nl)
+                    body.push_byte(10u8)
+                    j = j + 1
+                } else {
+                    break
+                }
+            }
+            let body_str = body.to_str() ?? ""
+            if block_counts.lookup(key) is .Some(prev) {
+                let next = prev + 1
+                block_counts.insert(move key, move next)
+            } else {
+                let bidx = block_keys.len()
+                block_keys.push(key.clone())
+                block_bodies.push(move body_str)
+                block_index_by_key.insert(move key.clone(), move bidx)
+                let one: u64 = 1
+                block_counts.insert(move key, move one)
+            }
+            i = j
+            continue
+        }
+        if is_summary_line(line) || is_critical_error_line(line) {
+            summary_lines.push(line.clone())
+            i = i + 1
+            continue
+        }
+        // Other non-chatter build lines: keep up to small cap
+        if summary_lines.len() < max_lines {
+            summary_lines.push(line.clone())
+        } else {
+            stripped_chatter = stripped_chatter + 1
+        }
+        i = i + 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    let dup_collapsed: u64 = 0
+    for b in 0..block_keys.len() {
+        let cnt = block_counts.lookup(block_keys[b]) ?? 1u64
+        if cnt > 1 {
+            dup_collapsed = dup_collapsed + (cnt - 1)
+        }
+    }
+    if stripped_chatter > 0 || dup_collapsed > 0 {
+        out.push_str("[build: stripped ")
+        out.push_u64(stripped_chatter)
+        out.push_str(" progress lines")
+        if dup_collapsed > 0 {
+            out.push_str(", deduped ")
+            out.push_u64(dup_collapsed)
+            out.push_str(" repeated diagnostics")
+        }
+        out.push_str("]\n")
+    }
+
+    // Emit 100% of unique diagnostic blocks
+    for b in 0..block_keys.len() {
+        let cnt = block_counts.lookup(block_keys[b]) ?? 1u64
+        out.push_str(block_bodies[b])
+        if cnt > 1 {
+            out.push_str("  (repeated x")
+            out.push_u64(cnt)
+            out.push_str(")\n")
+        }
+    }
+
+    // Emit summary lines
+    for s in 0..summary_lines.len() {
+        out.push_str(summary_lines[s])
+        out.push_byte(10u8)
+    }
+
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Mode 4: `json` / `jsonl` Compressor
+// ============================================================================
+
+priv fn is_json_important_key(key: str) -> bool {
+    str_contains_ci(key, "error")
+        || key == "err"
+        || key == "status"
+        || key == "ok"
+        || key == "code"
+        || key == "exit_code"
+        || key == "exitCode"
+        || key == "message"
+        || key == "msg"
+        || key == "detail"
+        || key == "details"
+        || key == "reason"
+        || key == "failure"
+        || key == "failures"
+        || key == "failed"
+        || key == "warnings"
+        || key == "traceback"
+        || key == "stack"
+        || key == "summary"
+        || key == "exception"
+}
+
+priv fn collect_obj_keys(cur: std.json.Cursor, mut seen: Set<str>, mut ordered: Vec<str>, max_keys: u64) {
+    let k = cur.kind() ?? std.json.Kind.Null
+    if !(k is .Object) {
+        return
+    }
+    let obj = cur
+    while ordered.len() < max_keys {
+        let nf: Option<std.json.Field> = obj.next_field() ?? Option.None
+        let .Some(f) = nf else { break }
+        let kname = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        if !seen.contains(kname) {
+            seen.insert(move kname.clone())
+            ordered.push(move kname)
+        }
+    }
+}
+
+priv fn json_raw_has_error_signal(raw: [u8]) -> bool {
+    let s = bytes_to_lossy_str(raw)
+    is_critical_error_line(s)
+        || str_contains_ci(s, "\"error\":")
+        || str_contains_ci(s, "\"errors\":")
+        || str_contains_ci(s, "\"exception\"")
+        || str_contains_ci(s, "\"traceback\"")
+        || str_contains_ci(s, "\"failed\":true")
+        || str_contains_ci(s, "\"failed\": true")
+}
+
+priv fn summarize_json_array(cur: std.json.Cursor) -> str {
+    let arr = cur
+    let count: u64 = 0
+    let keys_seen: Set<str> = Set.new()
+    let keys_order: Vec<str> = Vec.new()
+    let head_samples: Vec<str> = Vec.new()
+    let error_items: Vec<str> = Vec.new()
+    let tail_item: str = ""
+
+    while true {
+        let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+        let .Some(el) = ne else { break }
+        if count < 20 {
+            collect_obj_keys(el, mut keys_seen, mut keys_order, 12)
+        }
+        let raw_slice = try { el.raw()? } catch { std.json.Bad { .. } => continue }
+        let is_err = json_raw_has_error_signal(raw_slice)
+        if count < 2 {
+            head_samples.push(safe_truncate_str(bytes_to_lossy_str(raw_slice), 180))
+        } else if is_err {
+            // Preserve 100% of error items in array!
+            error_items.push(safe_truncate_str(bytes_to_lossy_str(raw_slice), 400))
+        }
+        tail_item = safe_truncate_str(bytes_to_lossy_str(raw_slice), 180)
+        count = count + 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[json array: ")
+    out.push_u64(count)
+    out.push_str(" items")
+    if !keys_order.is_empty() {
+        out.push_str(" | keys: ")
+        out.push_str(std.text.join(keys_order, ", "))
+    }
+    out.push_str("]\n")
+    for i in 0..head_samples.len() {
+        out.push_str("  [")
+        out.push_u64(i)
+        out.push_str("] ")
+        out.push_str(head_samples[i])
+        out.push_byte(10u8)
+    }
+    if !error_items.is_empty() {
+        out.push_str("  [preserved ")
+        out.push_u64(error_items.len())
+        out.push_str(" error/status items]:\n")
+        for i in 0..error_items.len() {
+            out.push_str("  ! ")
+            out.push_str(error_items[i])
+            out.push_byte(10u8)
+        }
+    }
+    if count > 3 {
+        let omitted = if count > 3 + error_items.len() { count - 3 - error_items.len() } else { 0u64 }
+        if omitted > 0 {
+            out.push_str("  ... (")
+            out.push_u64(omitted)
+            out.push_str(" items omitted)\n")
+        }
+        out.push_str("  [")
+        out.push_u64(count - 1)
+        out.push_str("] ")
+        out.push_str(tail_item)
+        out.push_byte(10u8)
+    } else if count == 3 {
+        out.push_str("  [2] ")
+        out.push_str(tail_item)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compress_jsonl(lines: Vec<str>) -> str {
+    let n = lines.len()
+    let records: Vec<str> = Vec.new()
+    let keys_seen: Set<str> = Set.new()
+    let keys_order: Vec<str> = Vec.new()
+    let error_indices: Vec<u64> = Vec.new()
+
+    for i in 0..n {
+        let t = trim_ascii_str(lines[i])
+        if t.is_empty() {
+            continue
+        }
+        let ridx = records.len()
+        if ridx < 25 {
+            let cur = std.json.Cursor.new(std.bytes.of_str(t))
+            collect_obj_keys(cur, mut keys_seen, mut keys_order, 14)
+        }
+        if is_critical_error_line(t) || str_contains_ci(t, "\"error\":") || str_contains_ci(t, "\"level\":\"error\"") || str_contains_ci(t, "\"status\":\"error\"") {
+            error_indices.push(ridx)
+        }
+        records.push(move t)
+    }
+
+    let total = records.len()
+    let out = std.bytes.Bytes.new()
+    out.push_str("[jsonl: ")
+    out.push_u64(total)
+    out.push_str(" records")
+    if !keys_order.is_empty() {
+        out.push_str(" | keys: ")
+        out.push_str(std.text.join(keys_order, ", "))
+    }
+    out.push_str("]\n")
+
+    let emitted = Vec.filled(total, false)
+    let head_n = if total < 3 { total } else { 3u64 }
+    for i in 0..head_n {
+        emitted[i] = true
+        out.push_str(safe_truncate_str(records[i], 240))
+        out.push_byte(10u8)
+    }
+
+    // Preserve 100% of error records verbatim!
+    for ei in 0..error_indices.len() {
+        let idx = error_indices[ei]
+        if !emitted[idx] {
+            emitted[idx] = true
+            out.push_str(records[idx])
+            out.push_byte(10u8)
+        }
+    }
+
+    let tail_start = if total > 2 { total - 2 } else { 0u64 }
+    let omitted: u64 = 0
+    for i in 0..tail_start {
+        if !emitted[i] {
+            omitted = omitted + 1
+        }
+    }
+    if omitted > 0 {
+        out.push_str("... (")
+        out.push_u64(omitted)
+        out.push_str(" records omitted)\n")
+    }
+    for i in tail_start..total {
+        if !emitted[i] {
+            emitted[i] = true
+            out.push_str(safe_truncate_str(records[i], 240))
+            out.push_byte(10u8)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compress_json(clean_text: str, lines: Vec<str>, max_lines: u64) -> str {
+    if looks_like_jsonl_lines(lines) {
+        return compress_jsonl(lines)
+    }
+    let trimmed = trim_ascii_str(clean_text)
+    if trimmed.is_empty() {
+        return ""
+    }
+    let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    let rk = try {
+        root.kind()?
+    } catch {
+        std.json.Bad { .. } => {
+            if looks_like_jsonl_lines(lines) {
+                return compress_jsonl(lines)
+            }
+            return compress_generic(lines, max_lines)
+        }
+    }
+
+    match rk {
+        .Array => summarize_json_array(root),
+        .Object => {
+            let out = std.bytes.Bytes.new()
+            out.push_str("{\n")
+            let obj = root
+            let fields_shown: u64 = 0
+            let fields_omitted: u64 = 0
+            while true {
+                let nf = try {
+                    obj.next_field()?
+                } catch {
+                    std.json.Bad { .. } => return compress_generic(lines, max_lines)
+                }
+                let .Some(f) = nf else { break }
+                let kname = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+                let important = is_json_important_key(kname)
+                let fk = f.value.kind() ?? std.json.Kind.Null
+                let raw_val = try { f.value.raw()? } catch { std.json.Bad { .. } => continue }
+                let has_err = important || json_raw_has_error_signal(raw_val)
+
+                if !has_err && fields_shown >= max_lines {
+                    fields_omitted = fields_omitted + 1
+                    continue
+                }
+
+                out.push_str("  \"")
+                out.push_str(kname)
+                out.push_str("\": ")
+
+                if fk is .Array && raw_val.len() > 360 {
+                    let arr_summary = summarize_json_array(f.value)
+                    out.push_str(trim_ascii_str(arr_summary))
+                    out.push_byte(10u8)
+                } else if raw_val.len() > 500 && !important {
+                    out.push_str(safe_truncate_str(bytes_to_lossy_str(raw_val), 200))
+                    out.push_str(" (")
+                    out.push_u64(raw_val.len())
+                    out.push_str(" bytes)\n")
+                } else {
+                    out.push_str(bytes_to_lossy_str(raw_val))
+                    out.push_byte(10u8)
+                }
+                fields_shown = fields_shown + 1
+            }
+            if fields_omitted > 0 {
+                out.push_str("  ... (")
+                out.push_u64(fields_omitted)
+                out.push_str(" more keys omitted)\n")
+            }
+            out.push_str("}\n")
+            out.to_str() ?? ""
+        },
+        _ => compress_generic(lines, max_lines),
+    }
+}
+
+// ============================================================================
+// Mode 5: `generic` Compressor
+// ============================================================================
+
+priv fn compress_generic(lines: Vec<str>, max_lines: u64) -> str {
+    let n = lines.len()
+    // Pass 1: Collapse consecutive duplicate lines (`xN`) and consecutive blank lines
+    let dedup: Vec<str> = Vec.new()
+    let i: u64 = 0
+    let blank_run: u64 = 0
+    while i < n {
+        let cur = lines[i]
+        let t = trim_ascii_str(cur)
+        if t.is_empty() {
+            blank_run = blank_run + 1
+            if blank_run == 1 {
+                dedup.push("")
+            }
+            i = i + 1
+            continue
+        }
+        blank_run = 0
+        let run: u64 = 1
+        while i + run < n && lines[i + run] == cur {
+            run = run + 1
+        }
+        if run > 1 {
+            let b = std.bytes.Bytes.with_capacity(cur.len() + 12)
+            b.push_str(cur)
+            b.push_str("  (x")
+            b.push_u64(run)
+            b.push_str(")")
+            dedup.push(b.to_str() ?? cur.clone())
+        } else {
+            dedup.push(cur.clone())
+        }
+        i = i + run
+    }
+
+    let m = dedup.len()
+    if m <= max_lines {
+        let out = std.bytes.Bytes.new()
+        for k in 0..m {
+            out.push_str(dedup[k])
+            out.push_byte(10u8)
+        }
+        return out.to_str() ?? ""
+    }
+
+    // Pass 2: Keep head + 100% of error/traceback/diagnostic lines + tail
+    let keep = Vec.filled(m, false)
+    let head_n = if max_lines >= 30 { 12u64 } else { max_lines / 3 }
+    let tail_n = if max_lines >= 30 { 16u64 } else { max_lines / 3 }
+    let head_lim = if head_n < m { head_n } else { m }
+    for k in 0..head_lim {
+        keep[k] = true
+    }
+    let tail_start = if m > tail_n { m - tail_n } else { 0u64 }
+    for k in tail_start..m {
+        keep[k] = true
+    }
+
+    let in_diag = false
+    for k in 0..m {
+        let line = dedup[k]
+        if is_critical_error_line(line) {
+            keep[k] = true
+            in_diag = true
+        } else if in_diag {
+            if is_diagnostic_continuation(line) {
+                keep[k] = true
+            } else {
+                in_diag = false
+            }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let omitted: u64 = 0
+    for k in 0..m {
+        if keep[k] {
+            if omitted > 0 {
+                out.push_str("... (")
+                out.push_u64(omitted)
+                out.push_str(" lines omitted)\n")
+                omitted = 0
+            }
+            out.push_str(dedup[k])
+            out.push_byte(10u8)
+        } else {
+            omitted = omitted + 1
+        }
+    }
+    if omitted > 0 {
+        out.push_str("... (")
+        out.push_u64(omitted)
+        out.push_str(" lines omitted)\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Main In-Memory & Disk-Backed Filter Entry Points
+// ============================================================================
+
+priv fn format_footer(raw_tok: u64, out_tok: u64, raw_path: str) -> str {
+    let saved_x10: u64 = if raw_tok > 0 && raw_tok >= out_tok {
+        ((raw_tok - out_tok) * 1000u64) / raw_tok
+    } else {
+        0u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("[bcomp: ")
+    out.push_str(fmt_u64_commas(raw_tok))
+    out.push_str(" -> ")
+    out.push_str(fmt_u64_commas(out_tok))
+    out.push_str(" tok (-")
+    out.push_str(fmt_pct_tenths(saved_x10))
+    out.push_str("%)")
+    if !raw_path.is_empty() {
+        out.push_str(" | raw: ")
+        out.push_str(raw_path)
+    }
+    out.push_str("]\n")
+    out.to_str() ?? ""
+}
+
+priv fn clone_slice_to_vec(raw: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    b.push_bytes(raw)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
+    let raw_len = raw.len()
+    let raw_tok = est_tokens(raw_len)
+    let threshold = if opts.threshold_bytes > 0 { opts.threshold_bytes } else { DEFAULT_THRESHOLD_BYTES }
+    let max_lines = if opts.max_lines > 0 { opts.max_lines } else { DEFAULT_MAX_LINES }
+
+    // Short output passthrough: exact raw bytes, zero overhead
+    if raw_len <= threshold {
+        let detected = if opts.kind is .Auto {
+            if classify_from_cmd(opts.cmd_hint) is .Some(ck) {
+                ck
+            } else {
+                let clean = strip_ansi_and_cr(raw)
+                let clean_str = bytes_to_lossy_str(clean.view_of())
+                let lines = split_lines_fast(clean_str)
+                classify_output(opts.cmd_hint, lines, clean_str)
+            }
+        } else {
+            opts.kind
+        }
+        return FilterResult {
+            output: clone_slice_to_vec(raw),
+            kind: detected,
+            compressed: false,
+            raw_bytes: raw_len,
+            out_bytes: raw_len,
+            raw_tokens: raw_tok,
+            out_tokens: raw_tok,
+            raw_path: "",
+        }
+    }
+
+    let clean_bytes = strip_ansi_and_cr(raw)
+    let clean_str = bytes_to_lossy_str(clean_bytes.view_of())
+    let lines = split_lines_fast(clean_str)
+    let kind = if opts.kind is .Auto {
+        classify_output(opts.cmd_hint, lines, clean_str)
+    } else {
+        opts.kind
+    }
+
+    let compressed_str = match kind {
+        .Test => compress_test(lines, max_lines),
+        .Git => compress_git(lines, max_lines, opts.cmd_hint),
+        .Build => compress_build(lines, max_lines),
+        .Json => compress_json(clean_str, lines, max_lines),
+        .Generic => compress_generic(lines, max_lines),
+        .Auto => compress_generic(lines, max_lines),
+    }
+
+    let comp_len = compressed_str.len()
+    // Never inflate output: if compression didn't shrink the payload, return raw verbatim!
+    if comp_len >= raw_len {
+        return FilterResult {
+            output: clone_slice_to_vec(raw),
+            kind: kind,
+            compressed: false,
+            raw_bytes: raw_len,
+            out_bytes: raw_len,
+            raw_tokens: raw_tok,
+            out_tokens: raw_tok,
+            raw_path: "",
+        }
+    }
+
+    let out_tok = est_tokens(comp_len)
+    FilterResult {
+        output: std.bytes.of_str(compressed_str),
+        kind: kind,
+        compressed: true,
+        raw_bytes: raw_len,
+        out_bytes: comp_len,
+        raw_tokens: raw_tok,
+        out_tokens: out_tok,
+        raw_path: "",
+    }
+}
+
+pub fn is_bcomp_off() -> bool needs { std.sys.Env } {
+    let val = std.sys.Env.var("BCOMP_OFF") ?? ""
+    val == "1" || val == "true" || val == "TRUE"
+}
+
+priv fn save_raw_output(
+    raw: [u8],
+    save_dir: str,
+    kind: FilterKind,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let dir = if !save_dir.is_empty() {
+        save_dir.clone()
+    } else {
+        std.path.join(std.sys.temp_dir(), "bcomp-raw")
+    }
+    let mk_ok = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !mk_ok {
+        return ""
+    }
+    let wall_ns = std.sys.Clock.wall().ns
+    let mono_ns = std.sys.Clock.now()
+    let pid = std.sys.Process.pid()
+    let fname = "bcomp-${filter_kind_name(kind)}-${wall_ns}-${pid}-${mono_ns}.log"
+    let full = std.path.join(dir, fname)
+    let wrote = try {
+        std.sys.Fs.write(full, clone_slice_to_vec(raw))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote { full } else { "" }
+}
+
+pub fn filter_bytes(
+    raw: [u8],
+    opts: FilterOptions,
+) -> FilterResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    // Instant kill switch: exact raw bytes, zero alteration
+    if is_bcomp_off() {
+        let len = raw.len()
+        let tok = est_tokens(len)
+        return FilterResult {
+            output: clone_slice_to_vec(raw),
+            kind: opts.kind,
+            compressed: false,
+            raw_bytes: len,
+            out_bytes: len,
+            raw_tokens: tok,
+            out_tokens: tok,
+            raw_path: "",
+        }
+    }
+
+    let res = filter_in_memory(raw, opts)
+    if !res.compressed {
+        return res
+    }
+
+    let raw_path = if opts.save_raw {
+        save_raw_output(raw, opts.save_raw_dir, res.kind)
+    } else {
+        ""
+    }
+
+    let out_buf = std.bytes.Bytes.with_capacity(res.output.len() + 128)
+    out_buf.push_bytes(res.output.view_of())
+    if out_buf.len() > 0 && out_buf.view_of()[out_buf.len() - 1] != 10u8 {
+        out_buf.push_byte(10u8)
+    }
+    let footer = format_footer(res.raw_tokens, res.out_tokens, raw_path)
+    out_buf.push_str(footer)
+
+    let total_bytes = out_buf.len()
+    let total_tok = est_tokens(total_bytes)
+    FilterResult {
+        output: std.bytes.Bytes.into_vec(move out_buf),
+        kind: res.kind,
+        compressed: true,
+        raw_bytes: res.raw_bytes,
+        out_bytes: total_bytes,
+        raw_tokens: res.raw_tokens,
+        out_tokens: total_tok,
+        raw_path: move raw_path,
+    }
+}
+
+// ============================================================================
+// Transparent Wrapper Mode (`bcomp run -- <cmd> [args...]`)
+// ============================================================================
+
+pub fn exit_status_to_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code,
+        .Signal { number } => {
+            let sum = 128u64 + number.to_u64()
+            if sum > 255u64 { 255u8 } else { sum.to_u8() }
+        },
+        .Unknown => 1u8,
+    }
+}
+
+priv fn build_cmd_hint(program: str, args: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(program)
+    for i in 0..args.len() {
+        out.push_byte(32u8)
+        out.push_str(args[i])
+    }
+    out.to_str() ?? program.clone()
+}
+
+pub fn run_wrapped_command(
+    opts: RunOptions,
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if opts.program.is_empty() {
+        std.sys.Stdio.eprintln("bcomp run: missing command (usage: bcomp run -- <cmd> [args...])")
+        return 1u8
+    }
+
+    let cmd = std.sys.command(opts.program)
+    for i in 0..opts.args.len() {
+        std.sys.arg(mut cmd, opts.args[i])
+    }
+
+    // BCOMP_OFF=1 immediate passthrough: inherit stdio directly, exact exit code
+    if is_bcomp_off() {
+        cmd.stdout = std.sys.Stream.Inherit
+        cmd.stderr = std.sys.Stream.Inherit
+        let out_res = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, path, .. } => {
+                std.sys.Stdio.eprintln("bcomp run: failed to execute '${path}': ${std.sys.IoKind.message(kind)}")
+                return match kind {
+                    .NotFound => 127u8,
+                    .Denied => 126u8,
+                    _ => 1u8,
+                }
+            }
+        }
+        return exit_status_to_code(out_res.status)
+    }
+
+    // Capture combined stdout + stderr in chronological order
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.MergeStdout
+
+    let captured = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            std.sys.Stdio.eprintln("bcomp run: failed to execute '${path}': ${std.sys.IoKind.message(kind)}")
+            return match kind {
+                .NotFound => 127u8,
+                .Denied => 126u8,
+                _ => 1u8,
+            }
+        }
+    }
+
+    let raw_buf = std.bytes.Bytes.with_capacity(captured.stdout.len() + captured.stderr.len())
+    raw_buf.push_bytes(captured.stdout.view_of())
+    if !captured.stderr.is_empty() {
+        raw_buf.push_bytes(captured.stderr.view_of())
+    }
+
+    let hint = build_cmd_hint(opts.program, opts.args)
+    let fopts = FilterOptions {
+        kind: opts.kind,
+        max_lines: opts.max_lines,
+        save_raw_dir: opts.save_raw_dir.clone(),
+        cmd_hint: move hint,
+        save_raw: true,
+    }
+    let filtered = filter_bytes(raw_buf.view_of(), fopts)
+    try {
+        std.sys.Stdio.write_out(filtered.output.view_of())?
+    } catch {
+        e => {
+            std.sys.Stdio.eprintln("bcomp run: write failed: $e")
+        }
+    }
+
+    exit_status_to_code(captured.status)
+}
+
+// ============================================================================
+// Built-in Adversarial Error-Retention Suite (22 real failure formats)
+// ============================================================================
+
+priv struct AdversarialCase {
+    name: str,
+    cmd_hint: str,
+    expected_kind: FilterKind,
+    payload: str,
+    markers: Vec<str>,
+}
+
+priv fn make_markers(a: str, b: str, c: str) -> Vec<str> {
+    let v: Vec<str> = Vec.new()
+    if !a.is_empty() { v.push(a.clone()) }
+    if !b.is_empty() { v.push(b.clone()) }
+    if !c.is_empty() { v.push(c.clone()) }
+    v
+}
+
+priv fn repeat_line(line: str, count: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity((line.len() + 1) * count)
+    for i in 0..count {
+        b.push_str(line)
+        b.push_u64(i)
+        b.push_byte(10u8)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn build_adversarial_suite() -> Vec<AdversarialCase> {
+    let cases: Vec<AdversarialCase> = Vec.new()
+
+    // 1. pytest assertion failure + 40 passing tests
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str("============================= test session starts ==============================\n")
+        b.push_str("collected 41 items\n")
+        for i in 0..40 {
+            b.push_str("tests/test_math.py::test_case_")
+            b.push_u64(i)
+            b.push_str(" PASSED [ 50%]\n")
+        }
+        b.push_str("tests/test_math.py::test_divide_precision FAILED [100%]\n")
+        b.push_str("=================================== FAILURES ===================================\n")
+        b.push_str("____________________________ test_divide_precision _____________________________\n")
+        b.push_str(">       assert compute_ratio(10, 3) == 3.5\n")
+        b.push_str("E       AssertionError: assert 3.3333 == 3.5\n")
+        b.push_str("tests/test_math.py:88: AssertionError\n")
+        b.push_str("=========================== short test summary info ============================\n")
+        b.push_str("FAILED tests/test_math.py::test_divide_precision - AssertionError: assert 3.3333 == 3.5\n")
+        b.push_str("========================= 1 failed, 40 passed in 0.42s =========================\n")
+        cases.push(AdversarialCase {
+            name: "pytest_assertion_failure",
+            cmd_hint: "pytest -v",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("test_divide_precision", "AssertionError: assert 3.3333 == 3.5", "1 failed, 40 passed"),
+        })
+    }
+
+    // 2. Python unittest failure + traceback
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..35 {
+            b.push_str("test_ok_")
+            b.push_u64(i)
+            b.push_str(" (tests.test_api.ApiSuite) ... ok\n")
+        }
+        b.push_str("test_auth_token (tests.test_api.ApiSuite) ... FAIL\n")
+        b.push_str("======================================================================\n")
+        b.push_str("FAIL: test_auth_token (tests.test_api.ApiSuite)\n")
+        b.push_str("Traceback (most recent call last):\n")
+        b.push_str("  File \"tests/test_api.py\", line 114, in test_auth_token\n")
+        b.push_str("    self.assertEqual(resp.status, 200)\n")
+        b.push_str("AssertionError: 401 != 200\n")
+        b.push_str("Ran 36 tests in 0.19s\n")
+        b.push_str("FAILED (failures=1)\n")
+        cases.push(AdversarialCase {
+            name: "python_unittest_traceback",
+            cmd_hint: "python3 -m unittest -v",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("FAIL: test_auth_token", "AssertionError: 401 != 200", "FAILED (failures=1)"),
+        })
+    }
+
+    // 3. Blood `blood test` LIVE-FAIL + blood trap
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..35 {
+            b.push_str("test bcomp.mod.case_")
+            b.push_u64(i)
+            b.push_str(" ... ok\n")
+        }
+        b.push_str("LIVE-FAIL bcomp.parser.parse_header: blood trap: bounds_check\n")
+        b.push_str("  at parser.blood:142:19\n")
+        b.push_str("blood failure: assert failed\n")
+        b.push_str("ok listed=36 picked=36 executed=36 passed=35 failed=1 skipped=0\n")
+        cases.push(AdversarialCase {
+            name: "blood_test_live_fail_and_trap",
+            cmd_hint: "blood test",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("LIVE-FAIL bcomp.parser.parse_header", "blood trap: bounds_check", "failed=1"),
+        })
+    }
+
+    // 4. Rust `cargo test` panic + failures list
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str("running 45 tests\n")
+        for i in 0..44 {
+            b.push_str("test engine::tests::ok_case_")
+            b.push_u64(i)
+            b.push_str(" ... ok\n")
+        }
+        b.push_str("test engine::tests::parse_empty ... FAILED\n")
+        b.push_str("failures:\n")
+        b.push_str("---- engine::tests::parse_empty stdout ----\n")
+        b.push_str("thread 'engine::tests::parse_empty' panicked at src/engine.rs:77:9:\n")
+        b.push_str("assertion `left == right` failed\n")
+        b.push_str("  left: 0\n")
+        b.push_str(" right: 42\n")
+        b.push_str("test result: FAILED. 44 passed; 1 failed; 0 ignored; 0 measured\n")
+        cases.push(AdversarialCase {
+            name: "cargo_test_panic",
+            cmd_hint: "cargo test",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("engine::tests::parse_empty", "panicked at src/engine.rs:77:9", "44 passed; 1 failed"),
+        })
+    }
+
+    // 5. Go `go test` failure
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..35 {
+            b.push_str("=== RUN   TestWorker_")
+            b.push_u64(i)
+            b.push_str("\n--- PASS: TestWorker_")
+            b.push_u64(i)
+            b.push_str(" (0.00s)\n")
+        }
+        b.push_str("=== RUN   TestQueueOverflow\n")
+        b.push_str("--- FAIL: TestQueueOverflow (0.02s)\n")
+        b.push_str("    queue_test.go:53: got capacity 8, want 16\n")
+        b.push_str("FAIL\tgithub.com/example/proj/queue\t0.142s\n")
+        cases.push(AdversarialCase {
+            name: "go_test_failure",
+            cmd_hint: "go test -v ./...",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("--- FAIL: TestQueueOverflow", "queue_test.go:53: got capacity 8, want 16", "FAIL\tgithub.com/example/proj/queue"),
+        })
+    }
+
+    // 6. Jest failure with Expected/Received
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..30 {
+            b.push_str("  ✓ renders item ")
+            b.push_u64(i)
+            b.push_str(" (2 ms)\n")
+        }
+        b.push_str("FAIL src/cart.test.ts\n")
+        b.push_str("  ● Cart › calculates discount total\n")
+        b.push_str("    Expected: 90\n")
+        b.push_str("    Received: 100\n")
+        b.push_str("      at Object.<anonymous> (src/cart.test.ts:44:21)\n")
+        b.push_str("Test Suites: 1 failed, 5 passed, 6 total\n")
+        b.push_str("Tests:       1 failed, 30 passed, 31 total\n")
+        cases.push(AdversarialCase {
+            name: "jest_failure_diff",
+            cmd_hint: "npx jest",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("● Cart › calculates discount total", "Expected: 90", "Received: 100"),
+        })
+    }
+
+    // 7. Vitest failure
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..30 {
+            b.push_str(" ✓ src/utils.test.ts > helper_")
+            b.push_u64(i)
+            b.push_str(" 1ms\n")
+        }
+        b.push_str(" FAIL  src/router.test.ts > matches wildcard path\n")
+        b.push_str("AssertionError: expected '/v2/users' to deeply equal '/v1/users'\n")
+        b.push_str(" ❯ src/router.test.ts:29:18\n")
+        b.push_str("Tests  1 failed | 30 passed (31)\n")
+        cases.push(AdversarialCase {
+            name: "vitest_assertion_failure",
+            cmd_hint: "vitest run",
+            expected_kind: FilterKind.Test,
+            payload: b.to_str() ?? "",
+            markers: make_markers("src/router.test.ts > matches wildcard path", "AssertionError: expected '/v2/users'", "1 failed | 30 passed"),
+        })
+    }
+
+    // 8. Rust `cargo build` compiler error + Compiling chatter
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..30 {
+            b.push_str("   Compiling dep_crate_")
+            b.push_u64(i)
+            b.push_str(" v0.4.1\n")
+        }
+        b.push_str("error[E0308]: mismatched types\n")
+        b.push_str(" --> src/lib.rs:42:18\n")
+        b.push_str("  |\n")
+        b.push_str("42 |     let n: u64 = \"hello\";\n")
+        b.push_str("  |                  ^^^^^^^ expected `u64`, found `&str`\n")
+        b.push_str("error: could not compile `mycrate` due to 1 previous error\n")
+        cases.push(AdversarialCase {
+            name: "rustc_cargo_build_error",
+            cmd_hint: "cargo build",
+            expected_kind: FilterKind.Build,
+            payload: b.to_str() ?? "",
+            markers: make_markers("error[E0308]: mismatched types", "--> src/lib.rs:42:18", "could not compile `mycrate`"),
+        })
+    }
+
+    // 9. Blood `blood check` diagnostic
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..25 {
+            b.push_str("Checking module pkg.sub_")
+            b.push_u64(i)
+            b.push_str("\n")
+        }
+        b.push_str("src/filter.blood:119:12: error: type mismatch: expected u64, got str\n")
+        b.push_str("  119 |     let x: u64 = name\n")
+        b.push_str("      |                  ^^^^\n")
+        b.push_str("error: check failed with 1 diagnostic\n")
+        cases.push(AdversarialCase {
+            name: "blood_check_diagnostic",
+            cmd_hint: "blood check",
+            expected_kind: FilterKind.Build,
+            payload: b.to_str() ?? "",
+            markers: make_markers("src/filter.blood:119:12: error: type mismatch", "let x: u64 = name", "check failed"),
+        })
+    }
+
+    // 10. TypeScript `tsc` error with cascaded duplicates
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..25 {
+            b.push_str("info: compiling target chunk_")
+            b.push_u64(i)
+            b.push_str("\n")
+        }
+        b.push_str("src/api/client.ts(84,15): error TS2322: Type 'string' is not assignable to type 'number'.\n")
+        b.push_str("src/api/client.ts(84,15): error TS2322: Type 'string' is not assignable to type 'number'.\n")
+        b.push_str("src/api/auth.ts(19,7): error TS2339: Property 'token' does not exist on type 'Session'.\n")
+        b.push_str("Found 2 errors in 2 files.\n")
+        cases.push(AdversarialCase {
+            name: "tsc_type_errors",
+            cmd_hint: "tsc --noEmit",
+            expected_kind: FilterKind.Build,
+            payload: b.to_str() ?? "",
+            markers: make_markers("src/api/client.ts(84,15): error TS2322", "src/api/auth.ts(19,7): error TS2339", "Found 2 errors"),
+        })
+    }
+
+    // 11. C/C++ clang compile + linker undefined reference
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..25 {
+            b.push_str("[")
+            b.push_u64(i + 1)
+            b.push_str("/26] Building C object CMakeFiles/app.dir/mod_")
+            b.push_u64(i)
+            b.push_str(".c.o\n")
+        }
+        b.push_str("src/net.c:212:9: error: use of undeclared identifier 'SOCK_NONBLOCK'\n")
+        b.push_str("  212 |     int fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);\n")
+        b.push_str("      |                                            ^\n")
+        b.push_str("ld: undefined reference to `ssl_ctx_init`\n")
+        cases.push(AdversarialCase {
+            name: "clang_and_linker_error",
+            cmd_hint: "cmake --build build",
+            expected_kind: FilterKind.Build,
+            payload: b.to_str() ?? "",
+            markers: make_markers("src/net.c:212:9: error: use of undeclared identifier", "undefined reference to `ssl_ctx_init`", "SOCK_NONBLOCK"),
+        })
+    }
+
+    // 12. Python mypy / ruff errors
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..25 {
+            b.push_str("Checking src/pkg/mod_")
+            b.push_u64(i)
+            b.push_str(".py\n")
+        }
+        b.push_str("src/pkg/billing.py:45: error: Argument 1 to \"charge\" has incompatible type \"str\"; expected \"int\"  [arg-type]\n")
+        b.push_str("src/pkg/billing.py:61: error: Item \"None\" of \"Optional[User]\" has no attribute \"id\"  [union-attr]\n")
+        b.push_str("Found 2 errors in 1 file (checked 26 source files)\n")
+        cases.push(AdversarialCase {
+            name: "mypy_type_errors",
+            cmd_hint: "mypy src/",
+            expected_kind: FilterKind.Build,
+            payload: b.to_str() ?? "",
+            markers: make_markers("src/pkg/billing.py:45: error:", "src/pkg/billing.py:61: error:", "Found 2 errors"),
+        })
+    }
+
+    // 13. ESLint errors
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..25 {
+            b.push_str("info: linting src/components/Widget_")
+            b.push_u64(i)
+            b.push_str(".tsx\n")
+        }
+        b.push_str("src/components/Form.tsx\n")
+        b.push_str("  14:7  error  'unusedVal' is assigned a value but never used  no-unused-vars\n")
+        b.push_str("  29:3  error  Missing return type on function  @typescript-eslint/explicit-function-return-type\n")
+        b.push_str("2 problems (2 errors, 0 warnings)\n")
+        cases.push(AdversarialCase {
+            name: "eslint_errors",
+            cmd_hint: "npx eslint src/",
+            expected_kind: FilterKind.Build,
+            payload: b.to_str() ?? "",
+            markers: make_markers("'unusedVal' is assigned a value", "Missing return type on function", "2 problems (2 errors"),
+        })
+    }
+
+    // 14. git merge conflict
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..55 {
+            b.push_str("Auto-merging src/module_")
+            b.push_u64(i)
+            b.push_str(".blood\n")
+        }
+        b.push_str("CONFLICT (content): Merge conflict in src/scheduler.blood\n")
+        b.push_str("<<<<<<< HEAD\n")
+        b.push_str("let timeout = 30\n")
+        b.push_str("=======\n")
+        b.push_str("let timeout = 60\n")
+        b.push_str(">>>>>>> feature/timeout\n")
+        b.push_str("Automatic merge failed; fix conflicts and then commit the result.\n")
+        cases.push(AdversarialCase {
+            name: "git_merge_conflict",
+            cmd_hint: "git merge feature/timeout",
+            expected_kind: FilterKind.Git,
+            payload: b.to_str() ?? "",
+            markers: make_markers("CONFLICT (content): Merge conflict in src/scheduler.blood", "<<<<<<< HEAD", "Automatic merge failed"),
+        })
+    }
+
+    // 15. git push rejected
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..55 {
+            b.push_str("remote: Counting objects: ")
+            b.push_u64(i * 10)
+            b.push_str(" done.\n")
+        }
+        b.push_str("To github.com:example/repo.git\n")
+        b.push_str(" ! [rejected]        main -> main (non-fast-forward)\n")
+        b.push_str("error: failed to push some refs to 'github.com:example/repo.git'\n")
+        cases.push(AdversarialCase {
+            name: "git_push_rejected",
+            cmd_hint: "git push origin main",
+            expected_kind: FilterKind.Git,
+            payload: b.to_str() ?? "",
+            markers: make_markers("! [rejected]", "non-fast-forward", "error: failed to push some refs"),
+        })
+    }
+
+    // 16. git diff with giant lockfile + real code + fatal error
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str("diff --git a/package-lock.json b/package-lock.json\n")
+        b.push_str("@@ -1,40 +1,40 @@\n")
+        for i in 0..40 {
+            b.push_str("-  \"dep_")
+            b.push_u64(i)
+            b.push_str("\": \"1.0.0\",\n+  \"dep_")
+            b.push_u64(i)
+            b.push_str("\": \"1.0.1\",\n")
+        }
+        b.push_str("diff --git a/src/app.ts b/src/app.ts\n")
+        b.push_str("@@ -10,3 +10,3 @@\n")
+        b.push_str("-const retries = 1;\n")
+        b.push_str("+const retries = 3;\n")
+        b.push_str("fatal: ambiguous argument 'HEAD~999': unknown revision\n")
+        cases.push(AdversarialCase {
+            name: "git_diff_lockfile_plus_fatal",
+            cmd_hint: "git diff",
+            expected_kind: FilterKind.Git,
+            payload: b.to_str() ?? "",
+            markers: make_markers("collapsed lockfile/generated diff", "+const retries = 3;", "fatal: ambiguous argument"),
+        })
+    }
+
+    // 17. JSON API response with large items array + error object
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str("{\"status\":\"error\",\"code\":429,\"error\":{\"type\":\"RATE_LIMITED\",\"message\":\"Quota exceeded for tenant\"},\"items\":[")
+        for i in 0..40 {
+            if i > 0 { b.push_str(",") }
+            b.push_str("{\"id\":")
+            b.push_u64(i)
+            b.push_str(",\"name\":\"record_")
+            b.push_u64(i)
+            b.push_str("\",\"active\":true}")
+        }
+        b.push_str("]}")
+        cases.push(AdversarialCase {
+            name: "json_api_error_with_large_array",
+            cmd_hint: "curl -s https://api.example/v1/items",
+            expected_kind: FilterKind.Json,
+            payload: b.to_str() ?? "",
+            markers: make_markers("\"status\": \"error\"", "RATE_LIMITED", "Quota exceeded for tenant"),
+        })
+    }
+
+    // 18. JSONL structured log with 50 info lines + 2 error lines
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..25 {
+            b.push_str("{\"ts\":17000000")
+            b.push_u64(i)
+            b.push_str(",\"level\":\"info\",\"msg\":\"heartbeat ok\"}\n")
+        }
+        b.push_str("{\"ts\":1700000099,\"level\":\"error\",\"msg\":\"DB connection pool exhausted\",\"code\":\"POOL_EMPTY\"}\n")
+        for i in 25..50 {
+            b.push_str("{\"ts\":17000001")
+            b.push_u64(i)
+            b.push_str(",\"level\":\"info\",\"msg\":\"heartbeat ok\"}\n")
+        }
+        b.push_str("{\"ts\":1700000199,\"level\":\"error\",\"msg\":\"Unhandled exception in worker\",\"exc\":\"TimeoutError\"}\n")
+        cases.push(AdversarialCase {
+            name: "jsonl_structured_log_errors",
+            cmd_hint: "cat service.jsonl",
+            expected_kind: FilterKind.Json,
+            payload: b.to_str() ?? "",
+            markers: make_markers("DB connection pool exhausted", "POOL_EMPTY", "Unhandled exception in worker"),
+        })
+    }
+
+    // 19. Generic ANSI + \r progress bar + EPERM / Permission denied
+    {
+        let b = std.bytes.Bytes.new()
+        for i in 0..45 {
+            b.push_str("\x1b[32mProcessing item ")
+            b.push_u64(i)
+            b.push_str(" 10%\rProcessing item ")
+            b.push_u64(i)
+            b.push_str(" 100%\x1b[0m\n")
+        }
+        b.push_str("\x1b[31mError: EPERM: operation not permitted, open '/etc/shadow'\x1b[0m\n")
+        b.push_str("Permission denied while syncing artifacts\n")
+        for i in 0..30 {
+            b.push_str("cleanup step ok ")
+            b.push_u64(i)
+            b.push_str("\n")
+        }
+        cases.push(AdversarialCase {
+            name: "generic_ansi_cr_eperm",
+            cmd_hint: "sync-tool --all",
+            expected_kind: FilterKind.Generic,
+            payload: b.to_str() ?? "",
+            markers: make_markers("EPERM: operation not permitted", "Permission denied while syncing artifacts", ""),
+        })
+    }
+
+    // 20. Generic SIGSEGV + core dumped + exit code 139
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str(repeat_line("worker tick healthy id=", 55))
+        b.push_str("Segmentation fault (core dumped) [SIGSEGV]\n")
+        b.push_str("Process exited with exit code 139\n")
+        b.push_str(repeat_line("supervisor shutting down child=", 35))
+        cases.push(AdversarialCase {
+            name: "generic_sigsegv_exit_139",
+            cmd_hint: "./bin/worker",
+            expected_kind: FilterKind.Generic,
+            payload: b.to_str() ?? "",
+            markers: make_markers("Segmentation fault (core dumped)", "SIGSEGV", "exit code 139"),
+        })
+    }
+
+    // 21. Node.js uncaught TypeError + stack trace in middle of noisy log
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str(repeat_line("GET /health 200 OK req=", 50))
+        b.push_str("Uncaught TypeError: Cannot read properties of undefined (reading 'userId')\n")
+        b.push_str("    at handleRequest (src/server.js:91:24)\n")
+        b.push_str("    at Server.emit (node:events:517:28)\n")
+        b.push_str(repeat_line("GET /metrics 200 OK req=", 45))
+        cases.push(AdversarialCase {
+            name: "node_uncaught_typeerror_stack",
+            cmd_hint: "node src/server.js",
+            expected_kind: FilterKind.Generic,
+            payload: b.to_str() ?? "",
+            markers: make_markers("Uncaught TypeError: Cannot read properties of undefined", "at handleRequest (src/server.js:91:24)", "at Server.emit"),
+        })
+    }
+
+    // 22. Network / DB ECONNREFUSED + FATAL auth failure
+    {
+        let b = std.bytes.Bytes.new()
+        b.push_str(repeat_line("migrating table step=", 50))
+        b.push_str("connect ECONNREFUSED 127.0.0.1:5432\n")
+        b.push_str("FATAL: password authentication failed for user \"app\"\n")
+        b.push_str("ETIMEDOUT waiting for replica readiness\n")
+        b.push_str(repeat_line("retrying backoff tick=", 45))
+        cases.push(AdversarialCase {
+            name: "db_network_econnrefused_fatal",
+            cmd_hint: "migrate up",
+            expected_kind: FilterKind.Generic,
+            payload: b.to_str() ?? "",
+            markers: make_markers("ECONNREFUSED 127.0.0.1:5432", "FATAL: password authentication failed", "ETIMEDOUT"),
+        })
+    }
+
+    cases
+}
+
+pub fn run_error_retention_suite() -> ErrorRetentionReport {
+    let suite = build_adversarial_suite()
+    let results: Vec<ErrorCaseResult> = Vec.new()
+    let passed_cases: u64 = 0
+    let total_markers: u64 = 0
+    let dropped_total: u64 = 0
+
+    for i in 0..suite.len() {
+        let c = suite[i]
+        let opts = FilterOptions {
+            kind: FilterKind.Auto,
+            max_lines: 40,
+            cmd_hint: c.cmd_hint.clone(),
+            save_raw: false,
+        }
+        let res = filter_in_memory(std.bytes.of_str(c.payload).view_of(), opts)
+        let out_text = bytes_to_lossy_str(res.output.view_of())
+
+        let dropped: u64 = 0
+        let first_drop: str = ""
+        for m in 0..c.markers.len() {
+            total_markers = total_markers + 1
+            if !out_text.contains(c.markers[m]) {
+                dropped = dropped + 1
+                if first_drop.is_empty() {
+                    first_drop = c.markers[m].clone()
+                }
+            }
+        }
+        let ok = dropped == 0
+        if ok {
+            passed_cases = passed_cases + 1
+        }
+        dropped_total = dropped_total + dropped
+        results.push(ErrorCaseResult {
+            name: c.name.clone(),
+            expected_kind: filter_kind_name(c.expected_kind),
+            actual_kind: filter_kind_name(res.kind),
+            raw_tokens: res.raw_tokens,
+            out_tokens: res.out_tokens,
+            compressed: res.compressed,
+            passed: ok,
+            dropped_count: dropped,
+            first_dropped: move first_drop,
+        })
+    }
+
+    ErrorRetentionReport {
+        total_cases: suite.len(),
+        passed_cases: passed_cases,
+        total_markers_checked: total_markers,
+        dropped_errors: dropped_total,
+        cases: move results,
+    }
+}
