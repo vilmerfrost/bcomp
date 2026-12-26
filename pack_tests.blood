@@ -225,7 +225,7 @@ test "read_cache_miss_hit_changed_range_and_sessions" {
         })
         assert(r2.ok)
         assert(r2.status == "HIT")
-        assert(r2.message.contains("HIT: unchanged since earlier read in this session"))
+        assert(r2.message.contains("unchanged since turn 1 (sha256 match"))
         assert(r2.message.contains("skip re-reading ~"))
         assert(r2.read_count == 2)
 
@@ -335,7 +335,7 @@ test "mcp_jsonrpc_roundtrip_all_tools_and_lifecycle" {
 
         let rc2 = bcomp.mcp.handle_jsonrpc_message(rc_req, cache_dir)
         let .Some(rc2_s) = rc2 else { assert(false); return }
-        assert(rc2_s.contains("HIT: unchanged since earlier read in this session"))
+        assert(rc2_s.contains("unchanged since turn 1 (sha256 match"))
 
         // 6. tools/call -> bcomp_filter
         let noisy = std.bytes.Bytes.new()

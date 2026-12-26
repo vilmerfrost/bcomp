@@ -36,8 +36,13 @@
 - **Thin Stdio JSON-RPC 2.0 MCP Server (`mcp.blood`):**
   - CLI: `bcomp mcp [--cache-dir PATH]`.
   - Supports both newline-delimited JSON-RPC (MCP 2024-11-05+) and `Content-Length` framing over stdio; implements `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` exposing `bcomp_pack`, `bcomp_read_check`, and `bcomp_filter` with zero external dependencies and zero edits to target repos or agent harnesses.
-- **Verification (`pack_tests.blood`):**
-  - `26/26` total tests passing (`blood test`), `0` lint findings (`blood lint`), clean release binary (`blood build --release -o ./bcomp`).
+- **Verification (`pack_tests.blood`, `torture.blood`, `torture_tests.blood`):**
+  - `31/31` total tests passing (`blood test`), `0` lint findings (`blood lint`), clean release binary (`blood build --release -o ./bcomp`).
+  - **Adversarial Torture Suite (`bcomp torture-check` — `4/4 PASS`):**
+    1. **Pipeline boundary guard (`PASS`):** `bcomp filter` / `bcomp run --` default to `--boundary auto` (TTY-or-opt-in via `--boundary tool-result` / `BCOMP_BOUNDARY=tool-result`), guaranteeing piped commands into `jq`, `git apply`, or Python pass through 100% verbatim without mangling.
+    2. **Exit-0 & mid-log silent failure traps + `0600` raw logs (`PASS`):** 100% lossless retention on exit-0 `pytest` skipped/xfail/warning regressions, untracked secret files (`.env`, `*.pem`, `id_rsa`) in `git status`, multi-line `blood check` / `mypy` errors where line 4 holds the type mismatch/hint, exact-context `cat` / single-file `git diff` edit-target passthrough (`--verbatim` / heuristic), and strict `0600` POSIX permissions on saved raw logs.
+    3. **Prompt-cache preservation invariant (`PASS`):** `append_filtered_tool_turn` verified strictly append-only across multi-turn transcripts (exact SHA-256 prefix immutability across prior turns).
+    4. **Duplicate same-file read stub & `force=true` override (`PASS`):** CLI `bcomp read-check` and MCP `bcomp_read_check` both return a 1-line `HIT: unchanged since turn N (sha256 match, skip re-reading ~M tokens)` stub, honor `--force` / `force: true` verbatim overrides (`FORCE`), and immediately return `CHANGED` on a 1-byte same-length file modification.
 
 ### Live Benchmark (Anonymized)
 - **Large mixed-language repo (`2,989` indexed source files, `--budget 4000`):**

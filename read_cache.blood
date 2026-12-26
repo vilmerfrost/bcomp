@@ -8,13 +8,14 @@ pub const CACHE_MAGIC_0: u8 = 66u8 // 'B'
 pub const CACHE_MAGIC_1: u8 = 67u8 // 'C'
 pub const CACHE_MAGIC_2: u8 = 82u8 // 'R'
 pub const CACHE_MAGIC_3: u8 = 67u8 // 'C'
-pub const CACHE_VERSION: u32 = 1u32
+pub const CACHE_VERSION: u32 = 2u32
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum ReadStatus {
     Miss,
     Hit,
     Changed,
+    Force,
     Error,
 }
 
@@ -23,6 +24,7 @@ pub fn read_status_name(s: ReadStatus) -> str {
         .Miss => "MISS",
         .Hit => "HIT",
         .Changed => "CHANGED",
+        .Force => "FORCE",
         .Error => "ERROR",
     }
 }
@@ -32,6 +34,7 @@ pub struct ReadCheckOptions {
     pub file: str = "",
     pub range: str = "",
     pub cache_dir: str = "",
+    pub force: bool = false,
     pub as_json: bool = false,
 }
 
@@ -56,7 +59,7 @@ priv struct CachedReadEntry {
     key: str,
     mtime_ns: i64,
     size_bytes: u64,
-    content_hash: u64,
+    sha256_hex: str,
     est_tokens: u64,
     first_turn: u64,
     read_count: u64,
@@ -105,6 +108,18 @@ pub fn hex_u64(v: u64) -> str {
         i = i + 1
     }
     b.to_str() ?? "0000000000000000"
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let hex_chars = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte = digest[i].to_u64()
+        b.push_byte(hex_chars.byte((byte >> 4u64) & 15u64))
+        b.push_byte(hex_chars.byte(byte & 15u64))
+    }
+    b.to_str() ?? ""
 }
 
 priv fn hash_str_u64(s: str) -> u64 {
@@ -268,8 +283,7 @@ priv fn load_session_store(path: str) -> SessionStore needs { std.sys.Fs } {
         pos = pos + 8
         let .Some(size_bytes) = read_u64_le(data, pos) else { return empty }
         pos = pos + 8
-        let .Some(content_hash) = read_u64_le(data, pos) else { return empty }
-        pos = pos + 8
+        let .Some(sha_hex) = read_len_str(data, mut pos) else { return empty }
         let .Some(est_tokens) = read_u64_le(data, pos) else { return empty }
         pos = pos + 8
         let .Some(first_turn) = read_u64_le(data, pos) else { return empty }
@@ -282,7 +296,7 @@ priv fn load_session_store(path: str) -> SessionStore needs { std.sys.Fs } {
             key: move key,
             mtime_ns: mtime_u.to_i64(),
             size_bytes: size_bytes,
-            content_hash: content_hash,
+            sha256_hex: move sha_hex,
             est_tokens: est_tokens,
             first_turn: first_turn,
             read_count: read_count,
@@ -324,7 +338,7 @@ priv fn save_session_store(path: str, store: SessionStore) needs { std.sys.Fs, s
         push_len_str(mut b, e.key)
         b.push_u64_le(e.mtime_ns.to_u64())
         b.push_u64_le(e.size_bytes)
-        b.push_u64_le(e.content_hash)
+        push_len_str(mut b, e.sha256_hex)
         b.push_u64_le(e.est_tokens)
         b.push_u64_le(e.first_turn)
         b.push_u64_le(e.read_count)
@@ -442,7 +456,7 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
 
     let mtime_ns = st.modified.ns
     let size_bytes = target_bytes.len()
-    let content_hash = std.hash.xxh64(target_bytes.view_of(), 0x517cc1b727220a95u64)
+    let digest_hex = sha256_hex(target_bytes.view_of())
     let est_tok = bcomp.filter.est_tokens(size_bytes)
     let now_ns = std.time.wall_ns()
 
@@ -468,23 +482,29 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
                 key: move key,
                 mtime_ns: mtime_ns,
                 size_bytes: size_bytes,
-                content_hash: content_hash,
+                sha256_hex: digest_hex.clone(),
                 est_tokens: est_tok,
                 first_turn: current_turn,
                 read_count: 1,
                 timestamp_ns: now_ns,
             })
             save_session_store(store_path, store)
+            let status_str = if opts.force { "FORCE" } else { "MISS" }
+            let msg = if opts.force {
+                "FORCE: forced verbatim read in this session (~${est_tok} tokens)"
+            } else {
+                "MISS: first read in this session (~${est_tok} tokens)"
+            }
             ReadCheckResult {
-                status: "MISS",
-                message: "MISS: first read in this session (~${est_tok} tokens)",
+                status: status_str,
+                message: move msg,
                 session: opts.session.clone(),
                 file: move norm_file,
                 range: move norm_range,
                 est_tokens: est_tok,
                 size_bytes: size_bytes,
                 mtime_ns: mtime_ns,
-                content_hash: hex_u64(content_hash),
+                content_hash: move digest_hex,
                 first_turn: current_turn,
                 current_turn: current_turn,
                 read_count: 1,
@@ -493,15 +513,49 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
         },
         .Some(idx) => {
             let prev = store.entries[idx]
-            let unchanged = (prev.content_hash == content_hash && prev.size_bytes == size_bytes)
-            if unchanged {
+            let unchanged = (prev.sha256_hex == digest_hex && prev.size_bytes == size_bytes)
+            if opts.force {
+                let new_count = prev.read_count + 1
+                let updated = CachedReadEntry {
+                    key: prev.key.clone(),
+                    mtime_ns: mtime_ns,
+                    size_bytes: size_bytes,
+                    sha256_hex: digest_hex.clone(),
+                    est_tokens: est_tok,
+                    first_turn: current_turn,
+                    read_count: new_count,
+                    timestamp_ns: now_ns,
+                }
+                let _ = try {
+                    let _ = std.Vec.replace(mut store.entries, idx, move updated)?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+                save_session_store(store_path, store)
+                ReadCheckResult {
+                    status: "FORCE",
+                    message: "FORCE: forced verbatim re-read requested (~${est_tok} tokens)",
+                    session: opts.session.clone(),
+                    file: move norm_file,
+                    range: move norm_range,
+                    est_tokens: est_tok,
+                    size_bytes: size_bytes,
+                    mtime_ns: mtime_ns,
+                    content_hash: move digest_hex,
+                    first_turn: current_turn,
+                    current_turn: current_turn,
+                    read_count: new_count,
+                    ok: true,
+                }
+            } else if unchanged {
                 let new_count = prev.read_count + 1
                 let first_turn = prev.first_turn
                 let updated = CachedReadEntry {
                     key: prev.key.clone(),
                     mtime_ns: mtime_ns,
                     size_bytes: size_bytes,
-                    content_hash: content_hash,
+                    sha256_hex: digest_hex.clone(),
                     est_tokens: est_tok,
                     first_turn: first_turn,
                     read_count: new_count,
@@ -516,14 +570,14 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
                 save_session_store(store_path, store)
                 ReadCheckResult {
                     status: "HIT",
-                    message: "HIT: unchanged since earlier read in this session (skip re-reading ~${est_tok} tokens)",
+                    message: "HIT: unchanged since turn ${first_turn} (sha256 match, skip re-reading ~${est_tok} tokens)",
                     session: opts.session.clone(),
                     file: move norm_file,
                     range: move norm_range,
                     est_tokens: est_tok,
                     size_bytes: size_bytes,
                     mtime_ns: mtime_ns,
-                    content_hash: hex_u64(content_hash),
+                    content_hash: move digest_hex,
                     first_turn: first_turn,
                     current_turn: current_turn,
                     read_count: new_count,
@@ -531,11 +585,12 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
                 }
             } else {
                 let new_count = prev.read_count + 1
+                let prev_turn = prev.first_turn
                 let updated = CachedReadEntry {
                     key: prev.key.clone(),
                     mtime_ns: mtime_ns,
                     size_bytes: size_bytes,
-                    content_hash: content_hash,
+                    sha256_hex: digest_hex.clone(),
                     est_tokens: est_tok,
                     first_turn: current_turn,
                     read_count: new_count,
@@ -550,14 +605,14 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
                 save_session_store(store_path, store)
                 ReadCheckResult {
                     status: "CHANGED",
-                    message: "CHANGED: file modified since earlier read in this session (re-read ~${est_tok} tokens)",
+                    message: "CHANGED: file modified since turn ${prev_turn} (re-read ~${est_tok} tokens)",
                     session: opts.session.clone(),
                     file: move norm_file,
                     range: move norm_range,
                     est_tokens: est_tok,
                     size_bytes: size_bytes,
                     mtime_ns: mtime_ns,
-                    content_hash: hex_u64(content_hash),
+                    content_hash: move digest_hex,
                     first_turn: current_turn,
                     current_turn: current_turn,
                     read_count: new_count,

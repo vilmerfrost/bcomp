@@ -45,6 +45,53 @@ pub fn parse_filter_kind(s: str) -> Option<FilterKind> {
     }
 }
 
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum FilterBoundary {
+    Auto,
+    ToolResult,
+    Pipeline,
+}
+
+pub fn filter_boundary_name(b: FilterBoundary) -> str {
+    match b {
+        .Auto => "auto",
+        .ToolResult => "tool-result",
+        .Pipeline => "pipeline",
+    }
+}
+
+pub fn parse_filter_boundary(s: str) -> Option<FilterBoundary> {
+    if s == "auto" {
+        .Some(.Auto)
+    } else if s == "tool-result" || s == "tool_result" || s == "llm" {
+        .Some(.ToolResult)
+    } else if s == "pipeline" || s == "pipe" || s == "passthrough" {
+        .Some(.Pipeline)
+    } else {
+        .None
+    }
+}
+
+pub fn should_compress_at_boundary(
+    boundary: FilterBoundary,
+    stdout_is_tty: bool,
+    env_boundary: str,
+) -> bool {
+    match boundary {
+        .Pipeline => false,
+        .ToolResult => true,
+        .Auto => {
+            if env_boundary == "pipeline" || env_boundary == "pipe" || env_boundary == "passthrough" {
+                false
+            } else if env_boundary == "tool-result" || env_boundary == "tool_result" || env_boundary == "llm" {
+                true
+            } else {
+                stdout_is_tty
+            }
+        },
+    }
+}
+
 pub struct FilterOptions {
     pub kind: FilterKind = FilterKind.Auto,
     pub max_lines: u64 = DEFAULT_MAX_LINES,
@@ -53,6 +100,9 @@ pub struct FilterOptions {
     pub file_path: str = "",
     pub threshold_bytes: u64 = DEFAULT_THRESHOLD_BYTES,
     pub save_raw: bool = true,
+    pub boundary: FilterBoundary = FilterBoundary.ToolResult,
+    pub stdout_is_tty: bool = true,
+    pub verbatim: bool = false,
 }
 
 pub struct FilterResult {
@@ -72,6 +122,8 @@ pub struct RunOptions {
     pub save_raw_dir: str = "",
     pub program: str = "",
     pub args: Vec<str> = Vec.new(),
+    pub boundary: FilterBoundary = FilterBoundary.Auto,
+    pub verbatim: bool = false,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -618,6 +670,8 @@ priv fn is_diagnostic_continuation(line: str) -> bool {
         || t.starts_with("= help:")
         || t.starts_with("note:")
         || t.starts_with("help:")
+        || t.starts_with("hint:")
+        || (has_file_line_col_pattern(t) && str_contains_ci(t, ": note:"))
         || t.starts_with("File \"")
         || t.starts_with("at ")
         || t.starts_with("> ")
@@ -627,12 +681,16 @@ priv fn is_diagnostic_continuation(line: str) -> bool {
         || t.starts_with("actual:")
         || t.starts_with("expected:")
         || t.starts_with("Expected:")
+        || t.starts_with("Got:")
+        || t.starts_with("got:")
+        || t.starts_with("Found:")
+        || t.starts_with("found:")
         || t.starts_with("Received:")
         || t.starts_with("diff ")
         || t.starts_with("goroutine ")
         || t.starts_with("^")
         || t.starts_with("~")
-        || (count_leading_spaces(line) >= 2 && (t.contains(" | ") || t.starts_with("at ") || t.starts_with("File \"") || t.starts_with("+ ") || t.starts_with("- ") || has_file_line_col_pattern(t)))
+        || (count_leading_spaces(line) >= 2 && (t.contains(" | ") || t.starts_with("at ") || t.starts_with("File \"") || t.starts_with("+ ") || t.starts_with("- ") || has_file_line_col_pattern(t) || str_starts_with_ci(t, "hint:") || str_starts_with_ci(t, "expected") || str_starts_with_ci(t, "got") || str_starts_with_ci(t, "found")))
     {
         return true
     }
@@ -1047,6 +1105,37 @@ priv fn is_failure_section_start(t: str) -> bool {
         || str_starts_with_ci(t, "FAIL\t")
 }
 
+priv fn is_silent_test_regression_line(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    if is_unambiguous_passing_test_line(t) {
+        return false
+    }
+    str_contains_ci(t, "skipped")
+        || str_contains_ci(t, "xfail")
+        || str_contains_ci(t, "xpass")
+        || str_contains_ci(t, "warnings summary")
+        || str_contains_ci(t, "short test summary")
+        || str_contains_ci(t, "deprecationwarning")
+        || str_contains_ci(t, "userwarning")
+        || str_contains_ci(t, "pytestwarning")
+        || str_contains_ci(t, "runtimewarning")
+        || str_contains_ci(t, "futurewarning")
+        || str_contains_ci(t, "resourcewarning")
+        || str_contains_ci(t, "pendingdeprecationwarning")
+        || str_contains_ci(t, "warnings in ")
+        || str_contains_ci(t, "warning in ")
+        || t.contains(" IGNORED")
+        || t.ends_with("... ignored")
+}
+
+priv fn is_test_warning_section_start(t: str) -> bool {
+    str_contains_ci(t, "warnings summary")
+        || str_contains_ci(t, "short test summary info")
+}
+
 priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let keep = Vec.filled(n, false)
@@ -1078,10 +1167,20 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
             continue
         }
 
-        if is_failure_section_start(t) || is_critical_error_line(line) {
+        if is_failure_section_start(t) || is_test_warning_section_start(t) || is_critical_error_line(line) {
             in_failure_block = true
             keep[i] = true
             must_keep[i] = true
+            continue
+        }
+
+        // Preserve silent exit-0 test regressions (skipped, xfail, warnings) 100% verbatim
+        if is_silent_test_regression_line(line) {
+            keep[i] = true
+            must_keep[i] = true
+            if str_contains_ci(t, "warning") {
+                in_failure_block = true
+            }
             continue
         }
 
@@ -1404,11 +1503,75 @@ priv fn top_dir_bucket(path: str) -> str {
     "./"
 }
 
+pub fn is_sensitive_secret_path(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    let p = if t.starts_with("?? ") {
+        t[3..t.len()].trim()
+    } else {
+        t
+    }
+    let lo = to_ascii_lower_str(p)
+    // Extract basename
+    let base_start: u64 = 0
+    let i = lo.len()
+    while i > 0 {
+        if lo.byte(i - 1) == 47u8 {
+            base_start = i
+            break
+        }
+        i = i - 1
+    }
+    let base = lo[base_start..lo.len()]
+    base == ".env"
+        || base.starts_with(".env.")
+        || base.ends_with(".env")
+        || base.ends_with(".pem")
+        || base.ends_with(".key")
+        || base.ends_with(".p12")
+        || base.ends_with(".pfx")
+        || base.ends_with(".jks")
+        || base.ends_with(".keystore")
+        || base.ends_with(".kdbx")
+        || base == "id_rsa"
+        || base.starts_with("id_rsa.")
+        || base == "id_ed25519"
+        || base.starts_with("id_ed25519.")
+        || base == "id_ecdsa"
+        || base == "id_dsa"
+        || base == ".netrc"
+        || base == ".npmrc"
+        || base == ".pypirc"
+        || base == ".htpasswd"
+        || base == "kubeconfig"
+        || base.contains("secret")
+        || base.contains("credential")
+        || base == "token.json"
+        || base == "auth.json"
+}
+
 priv fn emit_grouped_paths(mut out: std.bytes.Bytes, label: str, items: Vec<str>) {
-    let cnt = items.len()
+    // NEVER collapse untracked secret/credential files into generic counts!
+    let sensitive: Vec<str> = Vec.new()
+    let regular: Vec<str> = Vec.new()
+    for i in 0..items.len() {
+        if is_sensitive_secret_path(items[i]) {
+            sensitive.push(items[i].clone())
+        } else {
+            regular.push(items[i].clone())
+        }
+    }
+    for i in 0..sensitive.len() {
+        out.push_str(sensitive[i])
+        out.push_byte(10u8)
+    }
+
+    let cnt = regular.len()
+    if cnt == 0 {
+        return
+    }
     if cnt <= 10 {
         for i in 0..cnt {
-            out.push_str(items[i])
+            out.push_str(regular[i])
             out.push_byte(10u8)
         }
         return
@@ -1417,10 +1580,10 @@ priv fn emit_grouped_paths(mut out: std.bytes.Bytes, label: str, items: Vec<str>
     let counts: Map<str, u64> = Map.new()
     let samples: Map<str, str> = Map.new()
     for i in 0..cnt {
-        let bucket = top_dir_bucket(items[i])
+        let bucket = top_dir_bucket(regular[i])
         let prev = counts.lookup(bucket) ?? 0u64
         if prev == 0 {
-            samples.insert(move bucket.clone(), move trim_ascii_str(items[i]))
+            samples.insert(move bucket.clone(), move trim_ascii_str(regular[i]))
         }
         let next = prev + 1
         counts.insert(move bucket, move next)
@@ -1690,10 +1853,17 @@ priv fn is_diagnostic_header(line: str) -> bool {
     if t.is_empty() {
         return false
     }
+    // Continuations (`--> file:line:col`, `file:line: note: ...`, `hint: ...`) belong to the current block
+    if t.starts_with("--> ") || t.starts_with("hint:") || t.starts_with("note:") || t.starts_with("help:") || (has_file_line_col_pattern(t) && str_contains_ci(t, ": note:")) {
+        return false
+    }
     t.starts_with("error[")
         || t.starts_with("error:")
         || t.starts_with("warning[")
         || t.starts_with("warning:")
+        || t.starts_with("[check]")
+        || t.starts_with("[access]")
+        || t.starts_with("[load]")
         || has_file_line_col_pattern(t)
         || (is_critical_error_line(line) && !is_diagnostic_continuation(line))
 }
@@ -1702,8 +1872,8 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let stripped_chatter: u64 = 0
 
-    // Parse into diagnostic blocks so we can deduplicate identical repeated diagnostics
-    // while keeping 100% of unique file:line:col errors, warnings, and their code snippets.
+    // Parse into diagnostic blocks and deduplicate ONLY when the FULL multi-line body is identical,
+    // so multi-line blood check / mypy errors whose details live on lines 2-6 are never truncated or merged.
     let block_keys: Vec<str> = Vec.new()
     let block_bodies: Vec<str> = Vec.new()
     let block_counts: Map<str, u64> = Map.new()
@@ -1724,7 +1894,6 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
             continue
         }
         if is_diagnostic_header(line) {
-            let key = t.clone()
             let body = std.bytes.Bytes.new()
             body.push_str(line)
             body.push_byte(10u8)
@@ -1733,10 +1902,13 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
                 let nl = lines[j]
                 let nt = trim_ascii_str(nl)
                 if nt.is_empty() {
-                    // Stop block on blank line unless next line is still `=` note/help
-                    if j + 1 < n && (trim_ascii_str(lines[j + 1]).starts_with("= ") || trim_ascii_str(lines[j + 1]).starts_with("note:")) {
-                        j = j + 1
-                        continue
+                    // Stop block on blank line unless next line is still `=` note/help/hint
+                    if j + 1 < n {
+                        let next_t = trim_ascii_str(lines[j + 1])
+                        if next_t.starts_with("= ") || next_t.starts_with("note:") || next_t.starts_with("hint:") || next_t.starts_with("help:") {
+                            j = j + 1
+                            continue
+                        }
                     }
                     break
                 }
@@ -1752,6 +1924,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
                 }
             }
             let body_str = body.to_str() ?? ""
+            let key = body_str.clone()
             if block_counts.lookup(key) is .Some(prev) {
                 let next = prev + 1
                 block_counts.insert(move key, move next)
@@ -2219,11 +2392,46 @@ priv fn format_footer(raw_tok: u64, out_tok: u64, raw_path: str) -> str {
     out.push_str(fmt_pct_tenths(saved_x10))
     out.push_str("%)")
     if !raw_path.is_empty() {
-        out.push_str(" | raw: ")
+        out.push_str(" | compressed (0600) | raw: ")
         out.push_str(raw_path)
     }
     out.push_str("]\n")
     out.to_str() ?? ""
+}
+
+pub fn is_edit_target_passthrough(cmd_hint: str, kind: FilterKind, lines: Vec<str>) -> bool {
+    let lo_cmd = to_ascii_lower_str(trim_ascii_str(cmd_hint))
+    // 1. Direct source/config file inspection (`cat`, `nl`, `sed -n`, `head`, `tail`) for edit_file context:
+    //    never mangle non-log, non-JSON files when the user/agent is reading verbatim lines.
+    if (lo_cmd.starts_with("cat ") || lo_cmd.starts_with("nl ") || lo_cmd.starts_with("sed -n ") || lo_cmd.starts_with("head ") || lo_cmd.starts_with("tail "))
+        && !(kind is .Json)
+        && !lo_cmd.ends_with(".log")
+        && !lo_cmd.ends_with(".jsonl")
+        && !lo_cmd.ends_with(".ndjson")
+        && !lo_cmd.contains(".log ")
+        && !lo_cmd.contains(".jsonl ")
+    {
+        return true
+    }
+
+    // 2. Single-file non-lockfile `git diff` with bounded size (<= 250 lines):
+    //    preserve exact hunk context verbatim for `edit_file` / `git apply`.
+    if kind is .Git {
+        let diff_headers: u64 = 0
+        let has_lockfile = false
+        for i in 0..lines.len() {
+            if lines[i].starts_with("diff --git ") {
+                diff_headers = diff_headers + 1
+                if is_lockfile_or_generated_path(lines[i]) {
+                    has_lockfile = true
+                }
+            }
+        }
+        if diff_headers == 1 && !has_lockfile && lines.len() <= 250 {
+            return true
+        }
+    }
+    false
 }
 
 priv fn clone_slice_to_vec(raw: [u8]) -> Vec<u8> {
@@ -2237,6 +2445,20 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     let raw_tok = est_tokens(raw_len)
     let threshold = if opts.threshold_bytes > 0 { opts.threshold_bytes } else { DEFAULT_THRESHOLD_BYTES }
     let max_lines = if opts.max_lines > 0 { opts.max_lines } else { DEFAULT_MAX_LINES }
+
+    // Explicit verbatim / exact-context passthrough
+    if opts.verbatim {
+        return FilterResult {
+            output: clone_slice_to_vec(raw),
+            kind: opts.kind,
+            compressed: false,
+            raw_bytes: raw_len,
+            out_bytes: raw_len,
+            raw_tokens: raw_tok,
+            out_tokens: raw_tok,
+            raw_path: "",
+        }
+    }
 
     // Short output passthrough: exact raw bytes, zero overhead
     if raw_len <= threshold {
@@ -2271,6 +2493,21 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         classify_output(opts.cmd_hint, lines, clean_str)
     } else {
         opts.kind
+    }
+
+    // Exact-context edit-target heuristic: pass through verbatim when reading a source file
+    // or a single non-lockfile git diff target in Auto mode.
+    if (opts.kind is .Auto) && is_edit_target_passthrough(opts.cmd_hint, kind, lines) {
+        return FilterResult {
+            output: clone_slice_to_vec(raw),
+            kind: kind,
+            compressed: false,
+            raw_bytes: raw_len,
+            out_bytes: raw_len,
+            raw_tokens: raw_tok,
+            out_tokens: raw_tok,
+            raw_path: "",
+        }
     }
 
     let compressed_str = match kind {
@@ -2339,21 +2576,48 @@ priv fn save_raw_output(
     let pid = std.sys.Process.pid()
     let fname = "bcomp-${filter_kind_name(kind)}-${wall_ns}-${pid}-${mono_ns}.log"
     let full = std.path.join(dir, fname)
+    // Create atomically with strict 0600 permissions (384u32) and enforce via fchmod (immune to umask)
     let wrote = try {
-        std.sys.Fs.write(full, clone_slice_to_vec(raw))?
-        true
+        let af = std.sys.AtomicFile.create(full, 384u32)?
+        let write_ok = try {
+            af.write_all(raw)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if write_ok {
+            std.sys.AtomicFile.commit(move af)?
+            true
+        } else {
+            std.sys.AtomicFile.abort(move af)
+            false
+        }
     } catch {
         std.sys.IoError { .. } => false
     }
-    if wrote { full } else { "" }
+    if wrote {
+        let _ = try {
+            let fd = std.sys.Fs.open(full, std.sys.OpenHow.Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 384u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        full
+    } else {
+        ""
+    }
 }
 
 pub fn filter_bytes(
     raw: [u8],
     opts: FilterOptions,
 ) -> FilterResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
-    // Instant kill switch: exact raw bytes, zero alteration
-    if is_bcomp_off() {
+    let env_boundary = std.sys.Env.var("BCOMP_BOUNDARY") ?? ""
+    // Instant kill switch OR non-tool-result pipeline boundary OR explicit verbatim:
+    // pass exact raw bytes through with zero alteration.
+    if is_bcomp_off() || opts.verbatim || !should_compress_at_boundary(opts.boundary, opts.stdout_is_tty, env_boundary) {
         let len = raw.len()
         let tok = est_tokens(len)
         return FilterResult {
@@ -2401,6 +2665,20 @@ pub fn filter_bytes(
     }
 }
 
+// Append-only prompt-cache preservation contract:
+// Filtering operates strictly on newly incoming tool outputs appended at the tail of `turns`,
+// never mutating prior turns in place (preserving byte-exact prompt cache prefixes).
+pub fn append_filtered_tool_turn(
+    mut turns: Vec<str>,
+    incoming_raw: [u8],
+    opts: FilterOptions,
+) -> FilterResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let res = filter_bytes(incoming_raw, opts)
+    let text = bytes_to_lossy_str(res.output.view_of())
+    turns.push(move text)
+    res
+}
+
 // ============================================================================
 // Transparent Wrapper Mode (`bcomp run -- <cmd> [args...]`)
 // ============================================================================
@@ -2439,8 +2717,15 @@ pub fn run_wrapped_command(
         std.sys.arg(mut cmd, opts.args[i])
     }
 
-    // BCOMP_OFF=1 immediate passthrough: inherit stdio directly, exact exit code
-    if is_bcomp_off() {
+    let stdout_is_tty = std.sys.Stdio.is_tty(1i32)
+    let env_boundary = std.sys.Env.var("BCOMP_BOUNDARY") ?? ""
+    let compress_here = !is_bcomp_off()
+        && !opts.verbatim
+        && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
+
+    // BCOMP_OFF=1, --verbatim, or piped downstream (not at final LLM tool-result boundary):
+    // inherit stdio directly so pipes to `jq`, `git apply`, Python, etc. are NEVER mangled.
+    if !compress_here {
         cmd.stdout = std.sys.Stream.Inherit
         cmd.stderr = std.sys.Stream.Inherit
         let out_res = try {
@@ -2488,6 +2773,9 @@ pub fn run_wrapped_command(
         save_raw_dir: opts.save_raw_dir.clone(),
         cmd_hint: move hint,
         save_raw: true,
+        boundary: FilterBoundary.ToolResult,
+        stdout_is_tty: stdout_is_tty,
+        verbatim: opts.verbatim,
     }
     let filtered = filter_bytes(raw_buf.view_of(), fopts)
     try {

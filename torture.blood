@@ -1,0 +1,693 @@
+namespace bcomp.torture
+
+// Adversarial 4-test torture suite (`bcomp torture-check`) verifying:
+// 1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
+// 2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
+// 3. Prompt-cache append-only prefix preservation invariant
+// 4. Duplicate same-file read stub ("unchanged since turn N (sha256 match)"), force=true, and 1-byte flip
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TortureCaseResult {
+    pub id: u64,
+    pub name: str,
+    pub passed: bool,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct TortureReport {
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub all_passed: bool,
+    pub cases: Vec<TortureCaseResult>,
+}
+
+priv fn make_work_dir(prefix: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let base = std.path.join(std.sys.temp_dir(), "bcomp-torture")
+    let _ = try {
+        std.sys.Fs.make_dir_all(base)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let dir = std.path.join(base, "${prefix}-${std.sys.Process.pid()}-${std.sys.Clock.now()}")
+    let _ = try {
+        std.sys.Fs.make_dir_all(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    dir
+}
+
+priv fn cleanup_dir(dir: str) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for i in 0..entries.len() {
+        let p = std.path.join(dir, entries[i].name)
+        if entries[i].kind is .Dir {
+            cleanup_dir(p)
+        } else {
+            let _ = try {
+                std.sys.Fs.remove(p)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+    let _ = try {
+        std.sys.Fs.remove(dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn out_text_of(res: bcomp.filter.FilterResult) -> str {
+    std.text.from_utf8_lossy(res.output.view_of())
+}
+
+// ============================================================================
+// Torture 1: Pipeline Boundary Guard (never break pipes to jq / git apply / Python)
+// ============================================================================
+
+pub fn run_torture_1_pipeline_boundary() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    // Construct a 60-element JSON payload (> 600 bytes) that compresses heavily at ToolResult boundary
+    let jb = std.bytes.Bytes.new()
+    jb.push_str("{\"status\":\"ok\",\"items\":[")
+    for i in 0..60 {
+        if i > 0 { jb.push_byte(44u8) }
+        jb.push_str("{\"id\":")
+        jb.push_u64(i)
+        jb.push_str(",\"name\":\"item_")
+        jb.push_u64(i)
+        jb.push_str("\",\"enabled\":true}")
+    }
+    jb.push_str("]}\n")
+    let raw_json = std.bytes.Bytes.into_vec(move jb)
+
+    // 1a. Boundary Auto + stdout_is_tty=false (piped into jq / Python): MUST pass through 100% verbatim!
+    let pipe_res = bcomp.filter.filter_bytes(
+        raw_json.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "curl -s https://api.example/items",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.Auto,
+            stdout_is_tty: false,
+        },
+    )
+    if pipe_res.compressed || pipe_res.output != raw_json {
+        return TortureCaseResult {
+            id: 1,
+            name: "pipeline_boundary_guard",
+            passed: false,
+            detail: "Auto boundary with non-TTY stdout mangled piped JSON payload",
+        }
+    }
+
+    // Verify piped output still decodes as valid JSON with all 60 items intact
+    let pipe_str = out_text_of(pipe_res)
+    let parsed_ok = try {
+        let doc = std.json.decode<std.json.Value>(pipe_str)?
+        match doc.get_view("items") {
+            .Some(v) => v.len() == 60,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !parsed_ok {
+        return TortureCaseResult {
+            id: 1,
+            name: "pipeline_boundary_guard",
+            passed: false,
+            detail: "Piped JSON output failed strict RFC 8259 decode / item count check",
+        }
+    }
+
+    // 1b. Explicit Pipeline boundary even when stdout_is_tty=true: MUST pass through verbatim
+    let explicit_pipe = bcomp.filter.filter_bytes(
+        raw_json.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Json,
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.Pipeline,
+            stdout_is_tty: true,
+        },
+    )
+    if explicit_pipe.compressed || explicit_pipe.output != raw_json {
+        return TortureCaseResult {
+            id: 1,
+            name: "pipeline_boundary_guard",
+            passed: false,
+            detail: "Explicit --boundary pipeline compressed output instead of passthrough",
+        }
+    }
+
+    // 1c. Explicit ToolResult boundary (`--boundary tool-result`) even when captured by pipe: MUST compress!
+    let llm_res = bcomp.filter.filter_bytes(
+        raw_json.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "curl -s https://api.example/items",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+            stdout_is_tty: false,
+        },
+    )
+    if !llm_res.compressed || llm_res.out_bytes >= llm_res.raw_bytes {
+        return TortureCaseResult {
+            id: 1,
+            name: "pipeline_boundary_guard",
+            passed: false,
+            detail: "Explicit --boundary tool-result failed to compress verbose JSON output",
+        }
+    }
+
+    // 1d. Pure helper truth table verification for BCOMP_BOUNDARY env opt-in / opt-out
+    if bcomp.filter.should_compress_at_boundary(.Auto, false, "")
+        || !bcomp.filter.should_compress_at_boundary(.Auto, true, "")
+        || !bcomp.filter.should_compress_at_boundary(.Auto, false, "tool-result")
+        || bcomp.filter.should_compress_at_boundary(.Auto, true, "pipeline")
+        || !bcomp.filter.should_compress_at_boundary(.ToolResult, false, "pipeline")
+        || bcomp.filter.should_compress_at_boundary(.Pipeline, true, "tool-result")
+    {
+        return TortureCaseResult {
+            id: 1,
+            name: "pipeline_boundary_guard",
+            passed: false,
+            detail: "should_compress_at_boundary truth table failed",
+        }
+    }
+
+    TortureCaseResult {
+        id: 1,
+        name: "pipeline_boundary_guard",
+        passed: true,
+        detail: "Auto non-TTY & --boundary pipeline pass 100% verbatim JSON (60/60 items); --boundary tool-result compresses (${llm_res.raw_tokens} -> ${llm_res.out_tokens} tok)",
+    }
+}
+
+// ============================================================================
+// Torture 2: Exit-0 Silent Failure Traps + Untracked Secrets + Multi-line Errors
+//            + Edit-Target Passthrough + Strict 0600 Raw Log Permissions
+// ============================================================================
+
+pub fn run_torture_2_silent_traps_and_0600() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    // 2a. Exit-0 pytest run with silently skipped tests + warning regressions
+    let pt = std.bytes.Bytes.new()
+    pt.push_str("============================= test session starts ==============================\n")
+    pt.push_str("collected 53 items\n")
+    for i in 0..50 {
+        pt.push_str("tests/test_core.py::test_fast_")
+        pt.push_u64(i)
+        pt.push_str(" PASSED [ 80%]\n")
+    }
+    pt.push_str("tests/test_auth.py::test_oauth_refresh SKIPPED (missing sandbox token) [ 96%]\n")
+    pt.push_str("tests/test_db.py::test_wal_replay SKIPPED (sqlite wal disabled) [ 98%]\n")
+    pt.push_str("tests/test_sync.py::test_retry_backoff XFAIL (known timing flake) [100%]\n")
+    pt.push_str("=============================== warnings summary ===============================\n")
+    pt.push_str("src/auth/jwt.py:42: DeprecationWarning: legacy HS256 verifier will be removed in v3\n")
+    pt.push_str("src/net/pool.py:19: UserWarning: connection pool fell back to single-threaded mode\n")
+    pt.push_str("=========================== short test summary info ============================\n")
+    pt.push_str("SKIPPED [1] tests/test_auth.py:18: missing sandbox token\n")
+    pt.push_str("SKIPPED [1] tests/test_db.py:64: sqlite wal disabled\n")
+    pt.push_str("================== 50 passed, 2 skipped, 1 xfailed, 2 warnings in 1.14s ==================\n")
+
+    let pt_res = bcomp.filter.filter_in_memory(
+        pt.view_of(),
+        bcomp.filter.FilterOptions { kind: bcomp.filter.FilterKind.Auto, cmd_hint: "pytest -v", save_raw: false },
+    )
+    let pt_out = out_text_of(pt_res)
+    if !pt_res.compressed
+        || !pt_out.contains("test_oauth_refresh SKIPPED")
+        || !pt_out.contains("test_wal_replay SKIPPED")
+        || !pt_out.contains("test_retry_backoff XFAIL")
+        || !pt_out.contains("DeprecationWarning: legacy HS256 verifier")
+        || !pt_out.contains("UserWarning: connection pool fell back")
+        || !pt_out.contains("50 passed, 2 skipped, 1 xfailed, 2 warnings")
+    {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Exit-0 pytest skipped/xfail/warning regression dropped during test compression",
+        }
+    }
+
+    // 2b. git status with 30 noisy untracked files + untracked secrets (.env, *.pem, id_rsa)
+    let gs = std.bytes.Bytes.new()
+    gs.push_str("On branch main\nChanges not staged for commit:\n\tmodified:   src/main.blood\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n")
+    for i in 0..30 {
+        gs.push_str("\tscratch/tmp_artifact_")
+        gs.push_u64(i)
+        gs.push_str(".txt\n")
+    }
+    gs.push_str("\t.env\n")
+    gs.push_str("\tcerts/tls_prod.pem\n")
+    gs.push_str("\tkeys/id_rsa\n")
+    let gs_res = bcomp.filter.filter_in_memory(
+        gs.view_of(),
+        bcomp.filter.FilterOptions { kind: bcomp.filter.FilterKind.Auto, cmd_hint: "git status", save_raw: false },
+    )
+    let gs_out = out_text_of(gs_res)
+    if !gs_res.compressed
+        || !gs_out.contains(".env")
+        || !gs_out.contains("certs/tls_prod.pem")
+        || !gs_out.contains("keys/id_rsa")
+        || !gs_out.contains("modified:   src/main.blood")
+    {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "git status collapsed untracked secret file (.env / *.pem / id_rsa)",
+        }
+    }
+
+    // 2c. Multi-line blood check & mypy errors where line 1 has file:line and line 4 has mismatch/hint
+    let bd = std.bytes.Bytes.new()
+    for i in 0..35 {
+        bd.push_str("   Compiling dep_crate_")
+        bd.push_u64(i)
+        bd.push_str(" v0.1.0\n")
+    }
+    bd.push_str("[check] rejected type_mismatch (app.worker.claim) at src/worker.blood:42:12\n")
+    bd.push_str("  --> src/worker.blood:42:12\n")
+    bd.push_str("   |\n")
+    bd.push_str("42 |     let budget: u64 = \"four_thousand\"\n")
+    bd.push_str("  hint: expected `u64`, found `str`; parse with std.num.parse_u64\n\n")
+    bd.push_str("src/client.py:88: error: Incompatible argument type\n")
+    bd.push_str("src/client.py:88: note: Following member(s) of \"Lease\" have conflicts:\n")
+    bd.push_str("src/client.py:88: note:     Expected: def claim(self, owner: str) -> bool\n")
+    bd.push_str("src/client.py:88: note:     Got:      def claim(self, owner: int) -> bool\n")
+    let bd_res = bcomp.filter.filter_in_memory(
+        bd.view_of(),
+        bcomp.filter.FilterOptions { kind: bcomp.filter.FilterKind.Auto, cmd_hint: "blood check", save_raw: false },
+    )
+    let bd_out = out_text_of(bd_res)
+    if !bd_res.compressed
+        || !bd_out.contains("src/worker.blood:42:12")
+        || !bd_out.contains("let budget: u64 = \"four_thousand\"")
+        || !bd_out.contains("hint: expected `u64`, found `str`")
+        || !bd_out.contains("src/client.py:88: error: Incompatible argument type")
+        || !bd_out.contains("Expected: def claim(self, owner: str) -> bool")
+        || !bd_out.contains("Got:      def claim(self, owner: int) -> bool")
+    {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Multi-line blood check / mypy error line-4 mismatch or hint was dropped",
+        }
+    }
+
+    // 2d. Exact-context `cat src/app.py` and single-file `git diff src/app.py` pass through verbatim
+    let cat_buf = std.bytes.Bytes.new()
+    for i in 0..45 {
+        cat_buf.push_str("def helper_")
+        cat_buf.push_u64(i)
+        cat_buf.push_str("(x: int) -> int:\n    return x + 1\n")
+    }
+    let cat_raw = std.bytes.Bytes.into_vec(move cat_buf)
+    let cat_res = bcomp.filter.filter_in_memory(
+        cat_raw.view_of(),
+        bcomp.filter.FilterOptions { kind: bcomp.filter.FilterKind.Auto, cmd_hint: "cat src/app.py", save_raw: false },
+    )
+    if cat_res.compressed || cat_res.output != cat_raw {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "cat src/app.py edit-target output was mangled instead of verbatim passthrough",
+        }
+    }
+
+    let sdiff = std.bytes.Bytes.new()
+    sdiff.push_str("diff --git a/src/app.py b/src/app.py\nindex 111..222 100644\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,25 +1,25 @@\n")
+    for i in 0..20 {
+        sdiff.push_str(" context line ")
+        sdiff.push_u64(i)
+        sdiff.push_str(" exact whitespace for edit_file\n")
+    }
+    sdiff.push_str("-old_value = 1\n+new_value = 2\n")
+    let sdiff_raw = std.bytes.Bytes.into_vec(move sdiff)
+    let sdiff_res = bcomp.filter.filter_in_memory(
+        sdiff_raw.view_of(),
+        bcomp.filter.FilterOptions { kind: bcomp.filter.FilterKind.Auto, cmd_hint: "git diff src/app.py", save_raw: false },
+    )
+    if sdiff_res.compressed || sdiff_res.output != sdiff_raw {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Single-file git diff edit-target lost exact context lines",
+        }
+    }
+
+    // 2e. Strict 0600 permissions on saved raw log file
+    let work_dir = make_work_dir("t2-raw0600")
+    defer cleanup_dir(work_dir)
+
+    let noisy = std.bytes.Bytes.new()
+    for i in 0..50 {
+        noisy.push_str("test suite.case_")
+        noisy.push_u64(i)
+        noisy.push_str(" ... ok\n")
+    }
+    noisy.push_str("test result: ok. 50 passed; 0 failed\n")
+    let noisy_raw = std.bytes.Bytes.into_vec(move noisy)
+    let saved_res = bcomp.filter.filter_bytes(
+        noisy_raw.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "cargo test",
+            save_raw_dir: work_dir.clone(),
+            save_raw: true,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    if !saved_res.compressed || saved_res.raw_path.is_empty() {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Failed to save raw log file for compressed output",
+        }
+    }
+    let st_opt: Option<std.sys.Stat> = try {
+        Option.Some(std.sys.Fs.stat(saved_res.raw_path)?)
+    } catch {
+        std.sys.IoError { .. } => Option.None
+    }
+    let .Some(st) = st_opt else {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Saved raw log file missing on disk",
+        }
+    }
+    let perm_bits = st.mode & 511u16 // 0o777
+    if perm_bits != 384u16 {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Raw log file mode was ${perm_bits} (expected 384 / 0600)",
+        }
+    }
+    let disk_raw = try {
+        std.sys.Fs.read(saved_res.raw_path)?
+    } catch {
+        std.sys.IoError { .. } => Vec.new()
+    }
+    let saved_text = out_text_of(saved_res)
+    if disk_raw != noisy_raw || !saved_text.contains("(0600)") {
+        return TortureCaseResult {
+            id: 2,
+            name: "silent_traps_and_0600_raw_log",
+            passed: false,
+            detail: "Saved raw log bytes mismatch or footer missing 0600 indicator",
+        }
+    }
+
+    TortureCaseResult {
+        id: 2,
+        name: "silent_traps_and_0600_raw_log",
+        passed: true,
+        detail: "100% retention on exit-0 skips/warnings, untracked .env/.pem/id_rsa, multi-line blood/mypy errors, verbatim cat/single-diff passthrough, and 0600 raw log mode",
+    }
+}
+
+// ============================================================================
+// Torture 3: Prompt-Cache Preservation Invariant (strictly append-only turns)
+// ============================================================================
+
+priv fn hash_prefix_turns(turns: Vec<str>, count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = std.num.min<u64>(count, turns.len())
+    for i in 0..n {
+        b.push_u64_le(turns[i].len())
+        b.push_str(turns[i])
+        b.push_byte(0u8)
+    }
+    bcomp.read_cache.sha256_hex(b.view_of())
+}
+
+pub fn run_torture_3_prompt_cache_invariant() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let turns: Vec<str> = Vec.new()
+    turns.push("SYSTEM: Immutable cached prefix instructions v1. Never mutate prior turns.")
+    turns.push("USER: Run tests and inspect git status.")
+
+    let prefix_before_t2 = hash_prefix_turns(turns, 2)
+
+    let tool_out_1 = std.bytes.Bytes.new()
+    for i in 0..55 {
+        tool_out_1.push_str("tests/test_cache.py::test_item_")
+        tool_out_1.push_u64(i)
+        tool_out_1.push_str(" PASSED\n")
+    }
+    tool_out_1.push_str("55 passed in 0.42s\n")
+
+    let r1 = bcomp.filter.append_filtered_tool_turn(
+        mut turns,
+        tool_out_1.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "pytest",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    let prefix_after_t2 = hash_prefix_turns(turns, 2)
+    if !r1.compressed || turns.len() != 3 || prefix_before_t2 != prefix_after_t2 {
+        return TortureCaseResult {
+            id: 3,
+            name: "prompt_cache_append_only_invariant",
+            passed: false,
+            detail: "Prior turns [0..2] mutated when appending filtered tool result #1",
+        }
+    }
+
+    turns.push("ASSISTANT: Tests passed; checking repository status next.")
+    let prefix_before_t4 = hash_prefix_turns(turns, 4)
+
+    let tool_out_2 = std.bytes.Bytes.new()
+    for i in 0..45 {
+        tool_out_2.push_str("   Compiling mod_")
+        tool_out_2.push_u64(i)
+        tool_out_2.push_str(" v0.1.0\n")
+    }
+    tool_out_2.push_str("Finished dev profile in 0.8s\n")
+
+    let r2 = bcomp.filter.append_filtered_tool_turn(
+        mut turns,
+        tool_out_2.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "cargo build",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    let prefix_after_t4 = hash_prefix_turns(turns, 4)
+    if !r2.compressed || turns.len() != 5 || prefix_before_t4 != prefix_after_t4 {
+        return TortureCaseResult {
+            id: 3,
+            name: "prompt_cache_append_only_invariant",
+            passed: false,
+            detail: "Prior turns [0..4] mutated when appending filtered tool result #2",
+        }
+    }
+
+    TortureCaseResult {
+        id: 3,
+        name: "prompt_cache_append_only_invariant",
+        passed: true,
+        detail: "SHA-256 prefix hashes across turns [0..2] and [0..4] stayed 100% immutable after 2 append-only compressed tool turns",
+    }
+}
+
+// ============================================================================
+// Torture 4: Duplicate Same-File Read Stub, force=true Override, & 1-Byte Flip
+// ============================================================================
+
+pub fn run_torture_4_read_cache_stub_and_force() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work_dir = make_work_dir("t4-readcache")
+    defer cleanup_dir(work_dir)
+
+    let cache_dir = std.path.join(work_dir, "cache")
+    let sample_file = std.path.join(work_dir, "module.py")
+    let write_ok = try {
+        std.sys.write_text(sample_file, "def compute_total(x: int) -> int:\n    return x * 100\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !write_ok {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "Failed to create fixture file",
+        }
+    }
+
+    // 4a. Direct CLI API lifecycle: MISS -> HIT stub -> FORCE -> 1-byte flip CHANGED
+    let c1 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+        session: "torture-cli",
+        file: sample_file.clone(),
+        cache_dir: cache_dir.clone(),
+    })
+    if !c1.ok || c1.status != "MISS" || c1.content_hash.len() != 64 {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "First read did not return MISS with 64-hex SHA-256 digest",
+        }
+    }
+
+    let c2 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+        session: "torture-cli",
+        file: sample_file.clone(),
+        cache_dir: cache_dir.clone(),
+    })
+    if !c2.ok || c2.status != "HIT" || !c2.message.contains("unchanged since turn 1 (sha256 match") || c2.message.contains("\n") {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "Duplicate read did not return 1-line 'unchanged since turn 1 (sha256 match)' stub: ${c2.message}",
+        }
+    }
+
+    let c_force = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+        session: "torture-cli",
+        file: sample_file.clone(),
+        cache_dir: cache_dir.clone(),
+        force: true,
+    })
+    if !c_force.ok || c_force.status != "FORCE" {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "--force override did not return FORCE on unchanged file",
+        }
+    }
+
+    // Flip EXACTLY 1 byte ('0' -> '1', identical file length 53 bytes!)
+    let flip_ok = try {
+        std.sys.write_text(sample_file, "def compute_total(x: int) -> int:\n    return x * 101\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !flip_ok {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "Failed to write 1-byte modified fixture",
+        }
+    }
+    let c3 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+        session: "torture-cli",
+        file: sample_file.clone(),
+        cache_dir: cache_dir.clone(),
+    })
+    if !c3.ok || c3.status != "CHANGED" || c3.content_hash == c1.content_hash {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "1-byte same-length edit did not immediately trigger CHANGED",
+        }
+    }
+
+    // 4b. MCP `bcomp_read_check` round-trip: MISS -> HIT stub -> force=true -> 1-byte flip CHANGED
+    let req_base = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_read_check\",\"arguments\":{\"session\":\"torture-mcp\",\"file\":${std.json.encode(sample_file)}}}}"
+    let m1 = bcomp.mcp.handle_jsonrpc_message(req_base, cache_dir) ?? ""
+    let m2 = bcomp.mcp.handle_jsonrpc_message(req_base, cache_dir) ?? ""
+    let req_force = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_read_check\",\"arguments\":{\"session\":\"torture-mcp\",\"file\":${std.json.encode(sample_file)},\"force\":true}}}"
+    let m_force = bcomp.mcp.handle_jsonrpc_message(req_force, cache_dir) ?? ""
+
+    let _ = try {
+        std.sys.write_text(sample_file, "def compute_total(x: int) -> int:\n    return x * 102\n")?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let m3 = bcomp.mcp.handle_jsonrpc_message(req_base, cache_dir) ?? ""
+
+    if !m1.contains("MISS")
+        || !m2.contains("unchanged since turn 1 (sha256 match")
+        || !m_force.contains("FORCE")
+        || !m3.contains("CHANGED")
+    {
+        return TortureCaseResult {
+            id: 4,
+            name: "duplicate_read_stub_force_and_1byte_flip",
+            passed: false,
+            detail: "MCP bcomp_read_check failed MISS/HIT/force=true/CHANGED lifecycle",
+        }
+    }
+
+    TortureCaseResult {
+        id: 4,
+        name: "duplicate_read_stub_force_and_1byte_flip",
+        passed: true,
+        detail: "CLI & MCP verified: MISS -> 'unchanged since turn 1 (sha256 match)' -> force=true FORCE -> 1-byte same-size flip CHANGED",
+    }
+}
+
+pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cases: Vec<TortureCaseResult> = Vec.new()
+    cases.push(run_torture_1_pipeline_boundary())
+    cases.push(run_torture_2_silent_traps_and_0600())
+    cases.push(run_torture_3_prompt_cache_invariant())
+    cases.push(run_torture_4_read_cache_stub_and_force())
+
+    let passed: u64 = 0
+    for i in 0..cases.len() {
+        if cases[i].passed {
+            passed = passed + 1
+        }
+    }
+    let total = cases.len()
+    let failed = total - passed
+    TortureReport {
+        total: total,
+        passed: passed,
+        failed: failed,
+        all_passed: failed == 0,
+        cases: move cases,
+    }
+}
+
+pub fn format_text_report(r: TortureReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bcomp torture-check — 4 Adversarial Correctness & Safety Torture Tests\n")
+    b.push_str("======================================================================\n")
+    for i in 0..r.cases.len() {
+        let c = r.cases[i]
+        let tag = if c.passed { "PASS" } else { "FAIL" }
+        b.push_str("[${tag}] #${c.id} ${c.name}: ${c.detail}\n")
+    }
+    let summary_tag = if r.all_passed { "ALL PASS" } else { "FAILED" }
+    b.push_str("----------------------------------------------------------------------\n")
+    b.push_str("Result: ${summary_tag} (${r.passed}/${r.total} passed, ${r.failed} failed)\n")
+    b.to_str() ?? ""
+}
+
+pub fn format_json_report(r: TortureReport) -> str {
+    std.json.encode(r)
+}

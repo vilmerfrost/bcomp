@@ -1,0 +1,74 @@
+namespace bcomp.torture_tests
+
+test "torture_1_pipeline_boundary_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_1_pipeline_boundary()
+        assert(r.passed)
+    }
+}
+
+test "torture_2_silent_traps_and_0600_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_2_silent_traps_and_0600()
+        assert(r.passed)
+    }
+}
+
+test "torture_3_prompt_cache_invariant_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_3_prompt_cache_invariant()
+        assert(r.passed)
+    }
+}
+
+test "torture_4_read_cache_stub_and_force_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_4_read_cache_stub_and_force()
+        assert(r.passed)
+    }
+}
+
+test "torture_suite_all_4_pass_and_cli_parses_flags" {
+    provide { std.sys.Host } {
+        let report = bcomp.torture.run_all_torture_checks()
+        assert(report.all_passed)
+        assert(report.total == 4)
+        assert(report.passed == 4)
+        assert(report.failed == 0)
+    }
+
+    let tc_args: Vec<str> = Vec.new()
+    tc_args.push("torture-check")
+    tc_args.push("--json")
+    match bcomp.parse_cli_args(tc_args) {
+        .TortureCheck { as_json } => assert(as_json),
+        _ => assert(false),
+    }
+
+    let f_args: Vec<str> = Vec.new()
+    f_args.push("filter")
+    f_args.push("--boundary")
+    f_args.push("tool-result")
+    f_args.push("--verbatim")
+    match bcomp.parse_cli_args(f_args) {
+        .Filter { opts } => {
+            assert(opts.boundary is .ToolResult)
+            assert(opts.verbatim)
+        },
+        _ => assert(false),
+    }
+
+    let rc_args: Vec<str> = Vec.new()
+    rc_args.push("read-check")
+    rc_args.push("--session")
+    rc_args.push("s1")
+    rc_args.push("--file")
+    rc_args.push("a.py")
+    rc_args.push("--force")
+    match bcomp.parse_cli_args(rc_args) {
+        .ReadCheck { opts } => {
+            assert(opts.force)
+        },
+        _ => assert(false),
+    }
+}
