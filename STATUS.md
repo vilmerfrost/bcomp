@@ -1,7 +1,7 @@
 # bcomp Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Round-2 Production Hardening & Torture Suite Complete** — Slice 0 -> Slice 3 + native `<1 ms` Claude hook (`bcomp hook`), Codex `exec` unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite verified
+- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and `12/12` adversarial torture suite verified
 
 ## Milestones
 
@@ -12,7 +12,58 @@
 | **Slice 1:** `bcomp filter` `<1 ms` shell/test/diff/build/json output compressor + `bcomp run --` + `bcomp filter-bench` | Done | Pure-Blood compressors (`filter.blood`, `filter_bench.blood`, `filter_tests.blood`); `0` lint findings, `19/19` tests passing, `22/22` adversarial failure cases (`0` dropped errors), sub-millisecond `p50`/`p95` latency on 83.8k replayed shell calls |
 | **Slice 2:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + duplicate-read blocker + MCP | Done | Pure-Blood symbol/dependency graph, split `.idx`/`.det` binary cache (`pack.blood`), per-session read cache (`read_cache.blood`), and stdio JSON-RPC 2.0 MCP server (`mcp.blood`); `0` lint findings, `26/26` tests passing, `~10.8 ms` warm pack on a ~3k-file repo (`-96.3%` tokens) |
 | **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + read-only Turn-0 profiler (`bcomp turn0-plan`) + 3-stream replay benchmark (`bcomp bench`) | Done | Pure-Blood JIT rule engine (`rules.blood`), Turn-0 slimmer profiler (`turn0.blood`), 3-stream historical replay benchmark (`bench.blood`), MCP `bcomp_rules_match`, and unit suite (`rules_tests.blood`); `0` lint findings, `39/39` tests passing, `4/4` Round-1 torture checks passing, `<1 ms` rule match & `0` prefix-cache busts |
-| **Round-2 Hardening:** Native `<1 ms` Claude Code hook (`bcomp hook`), Codex `exec` wrapper unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite | Done | Pure-Blood fail-open hook (`hook.blood`), Codex `exec` envelope unwrapping + single-pass `>1 MB` log streaming + secret redaction + `bcomp gc` (`filter.blood`), and Round-2 torture suite (`torture.blood`, `torture_tests.blood`); `0` lint findings, `44/44` tests passing, **`8/8` torture checks passing** (`16.1 ms` on 10 MB log bomb, `-99.9%`), Codex `exec` compression jumped **`-27.4%` -> `-51.6%`** |
+| **Round-2 Hardening:** Native `<1 ms` Claude Code hook (`bcomp hook`), Codex `exec` wrapper unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite | Done | Pure-Blood fail-open hook (`hook.blood`), Codex `exec` envelope unwrapping + single-pass `>1 MB` log streaming + secret redaction + `bcomp gc` (`filter.blood`), and Round-2 torture suite (`torture.blood`, `torture_tests.blood`); `0` lint findings, `44/44` tests passing, `8/8` torture checks passing (`16.1 ms` on 10 MB log bomb, `-99.9%`), Codex `exec` compression jumped `-27.4%` -> `-51.6%` |
+| **Slice 4:** Antigravity (P0) + Factory Droid + Muse 5-provider support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and `12/12` torture suite | Done | 5-provider multi-account discovery & streaming parsers (`audit.blood`, `filter_bench.blood`, `bench.blood`), lossless-signal `snapshot`/`search`/`mcp` compressors (`filter.blood`, `mcp.blood`), read-only `bcomp turn0-export` (`turn0.blood`, `main.blood`), and Round-3 torture suite (`torture.blood`); `0` lint findings, **`51/51` tests passing**, **`12/12` torture checks passing**, `8.46 GB` scanned at **`710–1,276 MB/s`** (`71 MB` RSS, `0` malformed lines), **`98.0M` filter tokens saved** (`-47.3%`) across 238.7k calls |
+
+---
+
+## Slice 4 Summary (Antigravity [P0] + Droid + Muse, Giant MCP/Snapshot/Search Compressor, Read-Only `bcomp turn0-export`)
+
+### Implemented
+- **P0 — Antigravity + Factory Droid + Muse 5-Provider Streaming Support (`audit.blood`, `filter_bench.blood`, `bench.blood`, `main.blood`):**
+  - Generic multi-account provider auto-discovery (zero hardcoded private names or home paths) plus repeatable `--claude-dir`, `--codex-dir`, `--antigravity-dir`, `--droid-dir`, and `--muse-dir` flags across `bcomp audit`, `bcomp filter-bench`, and `bcomp bench`:
+    - **Antigravity (P0):** auto-discovers `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain` (`transcript.jsonl`), skips sibling `transcript_full.jsonl` and `chunks/`/`scratch/` to eliminate double-counting, parses `PLANNER_RESPONSE` (`input_tokens` + `cache_read_tokens` + `output_tokens` + FIFO `tool_calls`), `GENERIC` tool outputs, `CHECKPOINT` compactions, `ERROR_MESSAGE` context-limit stops, and unwraps `Created At:`/`Completed At:` envelopes.
+    - **Factory Droid:** auto-discovers `~/.factory/sessions/**/*.jsonl`, parses `session_start`, `message` (`assistant`/`user` `tool_use`/`tool_result` + usage), and compaction records.
+    - **Muse:** auto-discovers `~/.local/share/muse/sessions`, `~/.muse/sessions`, and provider subdirs; parses both native `runtime.session` (`model_completed`, `assistant_tool_calls_committed`, `task` `output`/`tool_output_ref`) + `tool_batch.effect.started` AND clean generic Muse JSONL schemas.
+    - **Claude & Codex:** auto-discovers multi-account `~/.claude*/projects`, `~/.codex*/sessions`, and `~/.t3/userdata/providers/codex/*/sessions`.
+  - Maintained `>700 MB/s` streaming throughput and low RSS: `8,460.0 MB` across `4,593` sessions in `11.9 s` cold (**`710.5 MB/s`**) / `6.63 s` warm (**`1,276.0 MB/s`**) with **`71.0 MB` peak RSS** and **`0` malformed lines**.
+  - Updated `bcomp mcp` (`bcomp_filter` schema enum + optional `save_raw`/`raw_dir`) and `bcomp run --` to support `snapshot`, `search`, and `mcp` modes smoothly for Antigravity, Codex, Droid, and Muse.
+- **Giant MCP / Snapshot / Search / Thread-Read Compressor (`filter.blood`):**
+  - Added `--kind snapshot`, `--kind search`, `--kind mcp`, and automatic classification in `--kind auto`:
+    - **`snapshot`:** supports both raw accessibility/DOM trees and JSON-wrapped `preview_snapshot` objects (`accessibilityTree` + `visibleText` + `url` + `title` + `consoleEntries`/`networkEntries`), collapsing repetitive static/boilerplate container nodes while preserving **100%** of interactive controls (`button`, `link`, `input`, `textbox`, `select`, `ref=...`), headings, `- /url:` targets, and alerts/errors.
+    - **`search`:** parses ripgrep/grep and sectioned `code_search` outputs, groups cleanly by file, strips context noise, caps per-file overflow with exact `(+N more matches in <file> at lines: ...)`, and preserves **100%** of unique file paths, line numbers, and error lines.
+    - **`mcp`:** compacts large JSON-RPC / `t3_thread_read` / MCP payloads recursively while preserving metadata, status, head/tail messages, **100%** of errors, and **100%** of buried links (`https://`, `http://`, `file://`, `thread://`, `conversation://`), always writing redacted `0600` raw escape logs when saved.
+- **One-Click Read-Only `bcomp turn0-export` (`turn0.blood`, `main.blood`):**
+  - CLI: `bcomp turn0-export --out-dir PATH [--repo PATH] [--claude-dir PATH] [--codex-dir PATH] [--json]`.
+  - Strictly read-only on all live config files; writes ONLY into `--out-dir`:
+    - `<out-dir>/rules.toml` (auto-generated, secret-redacted JIT rules directly loadable by `bcomp rules match` and `bcomp hook`),
+    - `<out-dir>/slim_preview.md` (side-by-side token table + Immutable Core Turn-0 preview + JIT rule trigger table),
+    - `<out-dir>/export_report.json` (before/after tokens, exported rule count, and live self-verified round-trip load status via `bcomp.rules.load_rules`).
+- **Round-3 Adversarial Torture Suite (`bcomp torture-check --round3|--all` — `12/12 PASS`):**
+  - **#9 `multi_provider_ag_droid_muse_audit` (`PASS`):** Antigravity (`0` `transcript_full`/`chunks` double-count, exact turns/tokens/compactions/dup-read HIT), Droid, and Muse verified across `audit`, `filter-bench`, and `bench`.
+  - **#10 `giant_snapshot_search_zero_drop` (`PASS`):** Snapshot (`7,808 -> 153 tok`, **`-98.0%`**) kept 100% interactive refs/headings/alerts; Search (`2,050 -> 313 tok`, **`-84.7%`**) kept 5/5 files, all line numbers, exact overflow line, and errors.
+  - **#11 `giant_mcp_thread_read_and_0600_raw` (`PASS`):** Giant `t3_thread_read` (`2,243 -> 322 tok`, **`-85.6%`**) preserved metadata, head/tail, buried error, 3/3 links, redacted `0600` raw log, and MCP `bcomp_filter` round-trip.
+  - **#12 `turn0_export_roundtrip_and_readonly` (`PASS`):** Exported `rules.toml`, `slim_preview.md`, and `export_report.json` with `0` live config mutations (SHA-256 verified), verified round-trip firing via both `bcomp rules match` and `bcomp hook`.
+
+### Live 14-Day 5-Provider Replay Benchmarks (Anonymized Aggregate, 100% Read-Only)
+- **Audit (`./bcomp audit --days 14`):** `4,593` sessions (`8,460.0 MB`), **`0` malformed lines**, `11.9 s` cold (`710.5 MB/s`) / `6.63 s` warm (`1,276.0 MB/s`), `71.0 MB` peak RSS:
+  - **Claude:** `2,368` sessions (`6,129.7 MB`, `102,205` turns, `97.1%` cache hit, `20.33B` ctx in, `5,664` dup reads = `10.69M` wasted tok)
+  - **Codex:** `374` sessions (`1,683.7 MB`, `47,249` turns, `99.1%` cache hit, `6.11B` ctx in)
+  - **Antigravity (P0):** `634` sessions (`300.4 MB`, `51,876` turns, Turn-0 `p50=19,096 tok`, `96.8%` cache hit, `10.32B` ctx in, `97` compactions, `6,769` dup reads = `5.43M` wasted tok)
+  - **Muse:** `1,217` sessions (`346.0 MB`, `3,225` turns, Turn-0 `p50=40,169 tok`, `92.1%` cache hit, `354.3M` ctx in)
+  - **Factory Droid:** `0` sessions in last 14 days (`1` historical session verified on all-time scan)
+- **Filter-Bench (`./bcomp filter-bench --days 14`):** `238,739` calls (`124,182` compressed, `114,557` passthrough) in `29.3 s`:
+  - **Overall:** `207,213,488 -> 109,173,718 tok` (**`98,039,770` tokens saved**, **`-47.3%`** overall; **`-59.6%`** on `>600B` outputs).
+  - **By Provider:** Claude `-46.8%` (`134,104` calls), Codex `-52.3%` (`42,434` calls), **Antigravity `-42.7%` (`60,915` calls, `29.24M -> 16.76M tok`)**, **Muse `-86.2%` (`1,286` calls, `1.61M -> 222K tok`)**.
+  - **By Category:** `json` `-65.1%`, `generic` `-51.3%`, **`mcp` `-48.6%` (`14.56M -> 7.49M tok`)**, **`search` `-45.2%` (`38.34M -> 21.01M tok`)**, `test` `-35.1%`, `git` `-27.4%`, **`snapshot` `-23.4%` (`943K -> 722K tok`; `-98.0%` on synthetic DOM trees)**, `build` `-6.3%`.
+  - **Latency (`µs` per call, `n=238,739`):** `p50 = 37.5 µs`, `p95 = 327.6 µs`, `mean = 84.3 µs`; **`22/22` error-retention cases (`0` dropped errors)**.
+- **End-to-End 3-Stream Bench (`./bcomp bench --days 14`):** `4,593` sessions (`204,625` turns, `37.12B` observed ctx in, `97.3%` cache hit, **`0` prefix-cache busts**):
+  - **Combined raw tokens saved:** **`99,867,829 tok`** (Claude `69.28M`, Codex `16.81M`, **Antigravity `12.48M`**, **Muse `1.30M`**).
+  - **Projected context-window saved:** **`4,350,792,618 tok`** (**`-11.7%`** of 37.1B observed context input; Antigravity `654.9M`, Muse `56.1M`).
+  - **Projected billed-equivalent input saved:** **`524,960,307 tok`** (`1.0x` fresh + `0.1x` cached replay).
+  - **Overall per-op latency (`n=479,761`):** `p50 = 56.9 µs`, `p95 = 427.1 µs`.
+- **Live `bcomp turn0-export` Smoke Test (into temp dir, 0 live configs touched):** `10,028 -> 2,305 tok` (**`-77.0%`**), `64/64` exported rules round-trip verified via `bcomp rules match` (`287.5 µs`).
+- **Verification:** `blood check` (`ok`), `blood lint` (`0` findings), `blood test` (`51/51` passed), `blood build --release -o ./bcomp` (`ok`), `./bcomp torture-check --all` (**`12/12 PASS`**).
 
 ---
 

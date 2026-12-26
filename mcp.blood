@@ -51,7 +51,7 @@ priv fn make_tool_result_json(text: str, is_error: bool) -> str {
 priv fn tools_list_result_json() -> str {
     let pack_tool = "{\"name\":\"bcomp_pack\",\"description\":\"Compile a hard-budgeted task capsule for a repository: ranked file outlines (signatures + line ranges), 1-hop callers/callees, covering tests, and recent git commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target repository (read-only)\"},\"task\":{\"type\":\"string\",\"description\":\"Task description or search keywords\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional explicit file paths to prioritize (array or comma-separated)\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum output tokens (default 4000)\",\"default\":4000},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"repo\",\"task\"]}}"
     let read_tool = "{\"name\":\"bcomp_read_check\",\"description\":\"Per-session duplicate-read blocker. Returns MISS on first read, a 1-line HIT stub ('unchanged since turn N (sha256 match)') on duplicate unchanged reads, FORCE when force=true, or CHANGED if modified on disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"description\":\"Session identifier\"},\"file\":{\"type\":\"string\",\"description\":\"Path to file to check\"},\"range\":{\"type\":\"string\",\"description\":\"Optional 1-indexed inclusive line range L1:L2\"},\"force\":{\"type\":\"boolean\",\"description\":\"Force verbatim re-read even if sha256 matches\",\"default\":false},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"session\",\"file\"]}}"
-    let filter_tool = "{\"name\":\"bcomp_filter\",\"description\":\"Compress noisy shell, test, git diff, build, or JSON tool output while preserving 100% of errors, failures, stack traces, and diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw tool output text to compress\"},\"kind\":{\"type\":\"string\",\"enum\":[\"auto\",\"test\",\"git\",\"build\",\"json\",\"generic\"],\"description\":\"Output category (default auto)\",\"default\":\"auto\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional command hint for auto-classification\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"Target non-error line cap (default 80)\",\"default\":80}},\"required\":[\"input\"]}}"
+    let filter_tool = "{\"name\":\"bcomp_filter\",\"description\":\"Compress noisy shell, test, git diff, build, JSON, browser snapshot, code search, or giant MCP/thread payloads while preserving 100% of errors, interactive refs, links, and diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw tool output text to compress\"},\"kind\":{\"type\":\"string\",\"enum\":[\"auto\",\"test\",\"git\",\"build\",\"json\",\"snapshot\",\"search\",\"mcp\",\"generic\"],\"description\":\"Output category (default auto)\",\"default\":\"auto\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional command or tool hint for auto-classification\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"Target non-error line cap (default 80)\",\"default\":80},\"save_raw\":{\"type\":\"boolean\",\"description\":\"Save redacted 0600 raw log escape hatch when compressed (default false)\",\"default\":false},\"raw_dir\":{\"type\":\"string\",\"description\":\"Optional directory for redacted 0600 raw escape logs\"}},\"required\":[\"input\"]}}"
     let rules_tool = "{\"name\":\"bcomp_rules_match\",\"description\":\"Just-In-Time rule injector (<1 ms). Matches only declarative rules whose globs/commands trigger for the upcoming action, enforces strict token budget, deduplicates per session, and honors BCOMP_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rules\":{\"type\":\"string\",\"description\":\"Path to TOML/Markdown rules file or directory\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional file paths to match against rule globs\"},\"file\":{\"type\":\"string\",\"description\":\"Optional single file path alias\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional shell command trigger to match\"},\"session\":{\"type\":\"string\",\"description\":\"Optional session ID for per-session rule deduplication\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum injected tokens (default 800)\",\"default\":800},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"rules\"]}}"
     "{\"tools\":[${pack_tool},${read_tool},${filter_tool},${rules_tool}]}"
 }
@@ -182,6 +182,8 @@ priv fn handle_tool_call(
         let kind_str = get_opt_str(args_val, "kind")
         let cmd_hint = get_opt_str(args_val, "cmd")
         let max_lines = get_opt_u64(args_val, "max_lines", bcomp.filter.DEFAULT_MAX_LINES)
+        let save_raw_req = get_opt_bool(args_val, "save_raw", false)
+        let raw_dir = get_opt_str(args_val, "raw_dir")
         let kind = if kind_str.is_empty() {
             bcomp.filter.FilterKind.Auto
         } else {
@@ -191,15 +193,30 @@ priv fn handle_tool_call(
             k
         }
         let eff_max = if max_lines == 0 { bcomp.filter.DEFAULT_MAX_LINES } else { max_lines }
-        let res = bcomp.filter.filter_in_memory(
-            std.bytes.of_str(input).view_of(),
-            bcomp.filter.FilterOptions {
-                kind: kind,
-                max_lines: eff_max,
-                cmd_hint: move cmd_hint,
-                save_raw: false,
-            },
-        )
+        let want_save_raw = save_raw_req || !raw_dir.is_empty()
+        let res = if want_save_raw {
+            bcomp.filter.filter_bytes(
+                std.bytes.of_str(input).view_of(),
+                bcomp.filter.FilterOptions {
+                    kind: kind,
+                    max_lines: eff_max,
+                    save_raw_dir: move raw_dir,
+                    cmd_hint: move cmd_hint,
+                    save_raw: true,
+                    boundary: bcomp.filter.FilterBoundary.ToolResult,
+                },
+            )
+        } else {
+            bcomp.filter.filter_in_memory(
+                std.bytes.of_str(input).view_of(),
+                bcomp.filter.FilterOptions {
+                    kind: kind,
+                    max_lines: eff_max,
+                    cmd_hint: move cmd_hint,
+                    save_raw: false,
+                },
+            )
+        }
         let out_text = std.text.from_utf8_lossy(res.output.view_of())
         return json_response_ok(id_json, make_tool_result_json(out_text, false))
     }

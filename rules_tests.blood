@@ -606,4 +606,75 @@ test "cli_parse_slice3_subcommands" {
         .Error { .. } => {},
         _ => assert(false),
     }
+
+    let a_exp: Vec<str> = Vec.new()
+    a_exp.push("turn0-export")
+    a_exp.push("--out-dir")
+    a_exp.push("/tmp/turn0-out")
+    a_exp.push("--repo")
+    a_exp.push("/tmp/repo")
+    a_exp.push("--json")
+    match bcomp.parse_cli_args(a_exp) {
+        .Turn0Export { opts } => {
+            assert(opts.out_dir == "/tmp/turn0-out")
+            assert(opts.repo_dir == "/tmp/repo")
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+}
+
+test "turn0_export_writes_artifacts_and_roundtrips_with_rules_match" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-t0-exp-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let claude_dir = std.path.join(tmp.path(), "claude")
+        let codex_dir = std.path.join(tmp.path(), "codex")
+        let out_dir = std.path.join(tmp.path(), "out")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(claude_dir)?
+        std.sys.Fs.make_dir_all(codex_dir)?
+
+        let orig_claude = "# Core Safety Rules\nAlways preserve access controls.\n\n## Blood Build & Test\nRun `blood check` and `blood test` after every `.blood` file change.\n\n## Python Testing\nRun `pytest` and `mypy` on `.py` modules.\n"
+        let claude_md = std.path.join(claude_dir, "CLAUDE.md")
+        std.sys.write_text(claude_md, orig_claude)?
+
+        let rep = bcomp.turn0.export_turn0(bcomp.turn0.Turn0ExportOptions {
+            out_dir: out_dir.clone(),
+            repo_dir: repo_dir.clone(),
+            claude_dir: claude_dir.clone(),
+            codex_dir: codex_dir.clone(),
+        })
+        assert(rep.ok)
+        assert(rep.read_only_on_live_configs)
+        assert(rep.roundtrip_verified)
+        assert(rep.exported_rule_count >= 2)
+        assert(rep.roundtrip_rules_loaded == rep.exported_rule_count)
+        assert(rep.after_tokens < rep.before_tokens)
+        assert(std.sys.Fs.exists(rep.rules_toml_path)?)
+        assert(std.sys.Fs.exists(rep.slim_preview_path)?)
+        assert(std.sys.Fs.exists(rep.export_report_path)?)
+
+        // Live config untouched
+        assert(std.text.from_utf8_lossy(std.sys.Fs.read(claude_md)?.view_of()) == orig_claude)
+
+        // Exported rules.toml matches .blood files cleanly via bcomp rules match
+        let bf: Vec<str> = Vec.new()
+        bf.push("src/filter.blood")
+        let m = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rep.rules_toml_path.clone(),
+            files: move bf,
+            cmd: "blood test",
+            budget: 800,
+        })
+        assert(m.ok)
+        assert(m.injected_count >= 1)
+        assert(m.rendered.contains("blood check"))
+
+        let dec = std.json.decode<bcomp.turn0.Turn0ExportReport>(std.text.from_utf8_lossy(std.sys.Fs.read(rep.export_report_path)?.view_of()))?
+        assert(dec.roundtrip_verified)
+        assert(dec.exported_rule_count == rep.exported_rule_count)
+    }
 }

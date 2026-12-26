@@ -533,6 +533,12 @@ test "cli_arg_parsing_filter_run_and_filter_bench" {
 
     let bargs: Vec<str> = Vec.new()
     bargs.push("filter-bench")
+    bargs.push("--antigravity-dir")
+    bargs.push("/tmp/ag")
+    bargs.push("--droid-dir")
+    bargs.push("/tmp/dr")
+    bargs.push("--muse-dir")
+    bargs.push("/tmp/mu")
     bargs.push("--days")
     bargs.push("14")
     bargs.push("--limit")
@@ -540,10 +546,93 @@ test "cli_arg_parsing_filter_run_and_filter_bench" {
     bargs.push("--json")
     match bcomp.parse_cli_args(bargs) {
         .FilterBench { opts } => {
+            assert(opts.antigravity_dirs.len() == 1)
+            assert(opts.droid_dirs.len() == 1)
+            assert(opts.muse_dirs.len() == 1)
             assert(opts.days == 14)
             assert(opts.limit == 25)
             assert(opts.as_json)
         },
         _ => assert(false),
     }
+}
+
+test "snapshot_search_and_mcp_filter_modes_and_auto_detection" {
+    let empty: Vec<str> = Vec.new()
+    assert(classify_output("preview_snapshot", empty, "") is .Snapshot)
+    assert(classify_output("rg -n foo src/", empty, "") is .Search)
+    assert(classify_output("t3:t3_thread_read", empty, "") is .Mcp)
+
+    // Snapshot compression preserves 100% interactive controls, headings, alerts, and refs
+    let sb = std.bytes.Bytes.new()
+    sb.push_str("URL: https://demo.local/settings\n")
+    sb.push_str("- heading \"API Keys\" [level=1] [ref=h1]\n")
+    for i in 0..80 {
+        sb.push_str("  - generic [ref=w")
+        sb.push_u64(i)
+        sb.push_str("]:\n    - paragraph: Static boilerplate description row ")
+        sb.push_u64(i)
+        sb.push_byte(10u8)
+    }
+    sb.push_str("  - textbox \"Key Name\" [ref=e10]\n")
+    sb.push_str("  - button \"Create Key\" [ref=e11]\n")
+    sb.push_str("  - link \"Docs\" [ref=e12]\n")
+    sb.push_str("  - alert \"Rate limit warning\"\n")
+    let sr = filter_in_memory(sb.view_of(), FilterOptions { kind: FilterKind.Auto, save_raw: false })
+    assert(sr.kind is .Snapshot)
+    assert(sr.compressed)
+    let stxt = out_str(sr)
+    assert(stxt.contains("heading \"API Keys\""))
+    assert(stxt.contains("textbox \"Key Name\" [ref=e10]"))
+    assert(stxt.contains("button \"Create Key\" [ref=e11]"))
+    assert(stxt.contains("link \"Docs\" [ref=e12]"))
+    assert(stxt.contains("alert \"Rate limit warning\""))
+
+    // Search compression groups by file, caps overflow with exact (+N more matches in <file>) + line numbers
+    let gb = std.bytes.Bytes.new()
+    for i in 0..25 {
+        gb.push_str("src/router.blood:")
+        gb.push_u64(10 + i)
+        gb.push_str(":    route_match_handler(req_id=")
+        gb.push_u64(i)
+        gb.push_str(", extra_padding_context_info_here=true)\n")
+    }
+    gb.push_str("src/auth.blood:99:pub fn route_match_handler() -> bool\n")
+    let gr = filter_in_memory(gb.view_of(), FilterOptions { kind: FilterKind.Auto, save_raw: false })
+    assert(gr.kind is .Search)
+    assert(gr.compressed)
+    let gtxt = out_str(gr)
+    assert(gtxt.contains("src/router.blood"))
+    assert(gtxt.contains("src/auth.blood"))
+    assert(gtxt.contains("more matches in src/router.blood"))
+    assert(gtxt.contains("34"))
+    assert(gtxt.contains("99"))
+
+    // MCP JSON-RPC payload auto-detects as Mcp and keeps metadata, error, links, head & tail
+    let mb = std.bytes.Bytes.new()
+    mb.push_str("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"threadId\":\"t-77\",\"status\":\"ok\",\"messages\":[")
+    for i in 0..35 {
+        if i > 0 { mb.push_str(",") }
+        if i == 0 {
+            mb.push_str("{\"role\":\"user\",\"text\":\"FIRST_MSG\"}")
+        } else if i == 17 {
+            mb.push_str("{\"role\":\"tool\",\"error\":\"MID_ERR_99\",\"text\":\"see https://example.test/log/17\"}")
+        } else if i == 34 {
+            mb.push_str("{\"role\":\"assistant\",\"text\":\"LAST_MSG\"}")
+        } else {
+            mb.push_str("{\"role\":\"tool\",\"text\":\"routine trace heartbeat payload chunk ")
+            mb.push_u64(i)
+            mb.push_str(" padding text\"}")
+        }
+    }
+    mb.push_str("]}}")
+    let mr = filter_in_memory(mb.view_of(), FilterOptions { kind: FilterKind.Auto, save_raw: false })
+    assert(mr.kind is .Mcp)
+    assert(mr.compressed)
+    let mtxt = out_str(mr)
+    assert(mtxt.contains("t-77"))
+    assert(mtxt.contains("FIRST_MSG"))
+    assert(mtxt.contains("LAST_MSG"))
+    assert(mtxt.contains("MID_ERR_99"))
+    assert(mtxt.contains("https://example.test/log/17"))
 }

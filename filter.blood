@@ -13,6 +13,9 @@ pub enum FilterKind {
     Git,
     Build,
     Json,
+    Snapshot,
+    Search,
+    Mcp,
     Generic,
 }
 
@@ -23,6 +26,9 @@ pub fn filter_kind_name(k: FilterKind) -> str {
         .Git => "git",
         .Build => "build",
         .Json => "json",
+        .Snapshot => "snapshot",
+        .Search => "search",
+        .Mcp => "mcp",
         .Generic => "generic",
     }
 }
@@ -38,6 +44,12 @@ pub fn parse_filter_kind(s: str) -> Option<FilterKind> {
         .Some(.Build)
     } else if s == "json" || s == "jsonl" {
         .Some(.Json)
+    } else if s == "snapshot" || s == "dom" || s == "a11y" {
+        .Some(.Snapshot)
+    } else if s == "search" || s == "grep" || s == "rg" {
+        .Some(.Search)
+    } else if s == "mcp" || s == "thread" || s == "rpc" {
+        .Some(.Mcp)
     } else if s == "generic" {
         .Some(.Generic)
     } else {
@@ -880,6 +892,42 @@ priv fn classify_from_cmd(cmd: str) -> Option<FilterKind> {
         return .Some(.Build)
     }
 
+    if str_contains_ci(cmd, "preview_snapshot")
+        || str_contains_ci(cmd, "browser_snapshot")
+        || str_contains_ci(cmd, "get_accessibility_tree")
+        || str_contains_ci(cmd, "get_browser_state")
+        || str_contains_ci(cmd, "a11y_tree")
+        || str_contains_ci(cmd, "dom_snapshot")
+    {
+        return .Some(.Snapshot)
+    }
+
+    if str_contains_ci(cmd, "code_search")
+        || str_contains_ci(cmd, "ripgrep")
+        || str_contains_ci(cmd, "git grep")
+        || str_starts_with_ci(trim_ascii_str(cmd), "rg ")
+        || str_starts_with_ci(trim_ascii_str(cmd), "grep ")
+        || str_starts_with_ci(trim_ascii_str(cmd), "egrep ")
+        || str_starts_with_ci(trim_ascii_str(cmd), "fgrep ")
+        || str_contains_ci(cmd, " | grep ")
+        || str_contains_ci(cmd, " | rg ")
+    {
+        return .Some(.Search)
+    }
+
+    if str_contains_ci(cmd, "t3_thread_read")
+        || str_contains_ci(cmd, "t3_thread_list")
+        || str_contains_ci(cmd, "t3_project_")
+        || str_contains_ci(cmd, "t3_environment_")
+        || str_contains_ci(cmd, "call_mcp_tool")
+        || str_contains_ci(cmd, "mcp_t3-code")
+        || str_contains_ci(cmd, "orchestrator_capabilities")
+        || str_contains_ci(cmd, "mcp:")
+        || str_contains_ci(cmd, "t3:")
+    {
+        return .Some(.Mcp)
+    }
+
     if str_contains_ci(cmd, "jq ") || str_contains_ci(cmd, "| jq") {
         return .Some(.Json)
     }
@@ -887,10 +935,108 @@ priv fn classify_from_cmd(cmd: str) -> Option<FilterKind> {
     .None
 }
 
+priv fn looks_like_mcp_payload(clean_text: str) -> bool {
+    let head = if clean_text.len() > 4096 {
+        clean_text[0..clean_text.floor_char_boundary(4096)]
+    } else {
+        clean_text
+    }
+    if head.contains("\"jsonrpc\"")
+        || head.contains("\"threadId\"")
+        || head.contains("\"thread_id\"")
+        || head.contains("\"conversationId\"")
+        || head.contains("\"tool_calls\"")
+        || head.contains("\"isError\"")
+        || head.contains("\"inputSchema\"")
+        || (head.contains("\"messages\":[") && (head.contains("\"role\"") || head.contains("\"content\"")))
+        || (head.contains("\"messages\": [") && (head.contains("\"role\"") || head.contains("\"content\"")))
+        || (head.contains("\"tools\":[") && head.contains("\"name\""))
+        || (head.contains("\"tools\": [") && head.contains("\"name\""))
+        || (head.contains("\"result\":{") && (head.contains("\"content\"") || head.contains("\"messages\"") || head.contains("\"items\"")))
+        || (head.contains("\"result\": {") && (head.contains("\"content\"") || head.contains("\"messages\"") || head.contains("\"items\"")))
+    {
+        return true
+    }
+    false
+}
+
+priv fn is_snapshot_node_line(t: str) -> bool {
+    t.contains("[ref=")
+        || t.contains(" ref=")
+        || t.starts_with("- generic")
+        || t.starts_with("- button ")
+        || t.starts_with("- link ")
+        || t.starts_with("- textbox")
+        || t.starts_with("- heading ")
+        || t.starts_with("- listitem")
+        || t.starts_with("- paragraph")
+        || t.starts_with("- region")
+        || t.starts_with("- navigation")
+        || t.starts_with("- combobox")
+        || t.starts_with("- checkbox")
+        || t.starts_with("- radio")
+        || t.starts_with("- tab ")
+        || t.starts_with("- menuitem")
+        || t.starts_with("- alert")
+        || t.starts_with("- dialog")
+        || t.starts_with("RootWebArea")
+        || t.starts_with("WebArea")
+        || t.starts_with("AXWindow")
+        || t.starts_with("AXGroup")
+        || t.starts_with("AXButton")
+        || t.starts_with("AXStaticText")
+}
+
+priv fn is_search_match_line(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.len() < 5 {
+        return false
+    }
+    if t.starts_with("http://") || t.starts_with("https://") || t.starts_with("error") || t.starts_with("warning") {
+        return false
+    }
+    // Look for `path:digits:` where path has no spaces and has a '.' or '/'
+    let colon1: Option<u64> = .None
+    let has_path_hint = false
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return false
+        }
+        if b == 46u8 || b == 47u8 {
+            has_path_hint = true
+        }
+        if b == 58u8 {
+            colon1 = .Some(i)
+            break
+        }
+    }
+    let .Some(c1) = colon1 else { return false }
+    if c1 < 2 || !has_path_hint || c1 + 2 >= t.len() {
+        return false
+    }
+    if !is_ascii_digit(t.byte(c1 + 1)) {
+        return false
+    }
+    let j = c1 + 1
+    while j < t.len() && is_ascii_digit(t.byte(j)) {
+        j = j + 1
+    }
+    j < t.len() && t.byte(j) == 58u8
+}
+
 pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) -> FilterKind {
     let from_cmd = classify_from_cmd(cmd_hint)
-    // If output is clearly JSON/JSONL (e.g. `bcomp audit --json`, `gh ... --json`, `curl ...`), prefer Json
+    // If output is clearly JSON/JSONL, check MCP/JSON-RPC structure before generic Json
     if looks_like_json_text(clean_text) || looks_like_jsonl_lines(clean_lines) {
+        if from_cmd is .Some(.Mcp) {
+            return .Mcp
+        }
+        if looks_like_mcp_payload(clean_text) {
+            if from_cmd is .None || from_cmd is .Some(.Json) {
+                return .Mcp
+            }
+        }
         if from_cmd is .None {
             return .Json
         }
@@ -908,6 +1054,9 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
     let git_score: u64 = 0
     let test_score: u64 = 0
     let build_score: u64 = 0
+    let snapshot_score: u64 = 0
+    let search_score: u64 = 0
+    let mcp_score: u64 = 0
 
     for i in 0..n {
         if scanned >= 45 {
@@ -919,6 +1068,33 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
             continue
         }
         scanned = scanned + 1
+
+        // Strong snapshot / DOM / accessibility tree signals
+        if is_snapshot_node_line(t) {
+            snapshot_score = snapshot_score + 2
+        }
+
+        // Strong search / ripgrep / code_search signals
+        if is_search_match_line(line)
+            && !str_contains_ci(t, ": error:")
+            && !str_contains_ci(t, ": warning:")
+            && !str_contains_ci(t, ": note:")
+        {
+            search_score = search_score + 2
+        } else if t.starts_with("## ") && (t.contains("/") || t.contains(".")) {
+            search_score = search_score + 1
+        }
+
+        // Strong MCP / thread dump signals
+        if t.starts_with("thread://")
+            || t.starts_with("conversation://")
+            || t.starts_with("Thread ID:")
+            || t.starts_with("MCP Tool:")
+            || t.starts_with("tool_call:")
+            || t.starts_with("tool_result:")
+        {
+            mcp_score = mcp_score + 2
+        }
 
         // Strong git signals
         if t.starts_with("diff --git ")
@@ -991,6 +1167,12 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
         }
     }
 
+    if snapshot_score >= 6 && snapshot_score >= git_score && snapshot_score >= test_score && snapshot_score >= build_score {
+        return .Snapshot
+    }
+    if mcp_score >= 4 && mcp_score >= git_score && mcp_score >= test_score && mcp_score >= build_score {
+        return .Mcp
+    }
     if git_score >= 3 && git_score >= test_score && git_score >= build_score {
         return .Git
     }
@@ -999,6 +1181,9 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
     }
     if build_score >= 3 {
         return .Build
+    }
+    if search_score >= 6 {
+        return .Search
     }
     .Generic
 }
@@ -2413,6 +2598,954 @@ priv fn compress_generic(lines: Vec<str>, max_lines: u64) -> str {
 }
 
 // ============================================================================
+// Mode 6: `snapshot` Compressor (Browser DOM / Accessibility Trees)
+// ============================================================================
+
+priv fn is_snapshot_interactive_or_heading(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t.is_empty() {
+        return false
+    }
+    if is_critical_error_line(line) {
+        return true
+    }
+    let lo = to_ascii_lower_str(t)
+    // Preserve 100% of page/root metadata, headings, alerts, dialogs, forms, and interactive controls
+    if lo.starts_with("url:")
+        || lo.starts_with("title:")
+        || lo.starts_with("page:")
+        || lo.starts_with("rootwebarea")
+        || lo.starts_with("webarea")
+        || lo.starts_with("document")
+        || lo.starts_with("- heading")
+        || lo.starts_with("heading ")
+        || lo.starts_with("<h1")
+        || lo.starts_with("<h2")
+        || lo.starts_with("<h3")
+        || lo.starts_with("<h4")
+        || lo.starts_with("- alert")
+        || lo.starts_with("alert ")
+        || lo.starts_with("- status")
+        || lo.starts_with("- dialog")
+        || lo.starts_with("- banner")
+        || lo.starts_with("- form")
+        || lo.starts_with("- main")
+        || lo.starts_with("- navigation")
+        || lo.starts_with("- button")
+        || lo.starts_with("button ")
+        || lo.starts_with("<button")
+        || lo.starts_with("- link")
+        || lo.starts_with("link ")
+        || lo.starts_with("<a ")
+        || lo.starts_with("- input")
+        || lo.starts_with("input ")
+        || lo.starts_with("<input")
+        || lo.starts_with("- textbox")
+        || lo.starts_with("textbox")
+        || lo.starts_with("- textarea")
+        || lo.starts_with("<textarea")
+        || lo.starts_with("- searchbox")
+        || lo.starts_with("- combobox")
+        || lo.starts_with("- select")
+        || lo.starts_with("select ")
+        || lo.starts_with("<select")
+        || lo.starts_with("- option")
+        || lo.starts_with("- listbox")
+        || lo.starts_with("- checkbox")
+        || lo.starts_with("- radio")
+        || lo.starts_with("- switch")
+        || lo.starts_with("- slider")
+        || lo.starts_with("- spinbutton")
+        || lo.starts_with("- tab ")
+        || lo.starts_with("- tab[")
+        || lo.starts_with("- menuitem")
+        || lo.starts_with("axbutton")
+        || lo.starts_with("axlink")
+        || lo.starts_with("axtextfield")
+        || lo.starts_with("axtextarea")
+        || lo.starts_with("axcheckbox")
+        || lo.starts_with("axradiobutton")
+        || lo.starts_with("axpopupbutton")
+        || lo.starts_with("axcombobox")
+        || lo.starts_with("axmenuitem")
+        || lo.starts_with("axtab")
+        || lo.starts_with("axheading")
+        || lo.contains("role=\"button\"")
+        || lo.contains("role=\"link\"")
+        || lo.contains("role=\"textbox\"")
+        || lo.contains("role=\"alert\"")
+        || lo.contains("role=\"heading\"")
+        || lo.contains("role=\"combobox\"")
+        || lo.contains("role=\"checkbox\"")
+        || lo.contains("role=\"tab\"")
+        || lo.contains("role=\"dialog\"")
+        || lo.contains("href=")
+    {
+        return true
+    }
+    // Preserve 100% of explicit element refs (`ref=...`) except bare unlabeled anonymous wrappers (`- generic [ref=e1]:` or `- generic [ref=e1] [box=...]:`)
+    if lo.starts_with("- /url:") {
+        return true
+    }
+    if lo.contains("ref=") {
+        let is_bare_wrapper = (lo.starts_with("- generic ")
+            || lo.starts_with("- group ")
+            || lo.starts_with("- none ")
+            || lo.starts_with("- presentation ")
+            || lo.starts_with("- paragraph ")
+            || lo.starts_with("- listitem ")
+            || lo.starts_with("- list ")
+            || lo.starts_with("- div "))
+            && (lo.ends_with(":") || lo.ends_with("]"))
+            && !lo.contains("\"")
+            && !lo.contains("clickable")
+            && !lo.contains("focusable")
+            && !lo.contains("editable")
+        if !is_bare_wrapper {
+            return true
+        }
+    }
+    false
+}
+
+priv fn compress_snapshot_lines(lines: Vec<str>) -> str {
+    let n = lines.len()
+    let out = std.bytes.Bytes.new()
+    let collapsed_run: u64 = 0
+    let total_collapsed: u64 = 0
+    let kept_count: u64 = 0
+
+    // Keep first 2 non-empty metadata/root lines if they establish page context
+    let head_meta_kept: u64 = 0
+
+    for i in 0..n {
+        let line = lines[i]
+        let t = trim_ascii_str(line)
+        if t.is_empty() {
+            continue
+        }
+        let is_must = is_snapshot_interactive_or_heading(line)
+        let is_head_meta = i < 3 && head_meta_kept < 2 && !t.starts_with("- generic") && !t.starts_with("- text:")
+        if is_must || is_head_meta {
+            if is_head_meta {
+                head_meta_kept = head_meta_kept + 1
+            }
+            if collapsed_run > 0 {
+                out.push_str("  ... [collapsed ")
+                out.push_u64(collapsed_run)
+                out.push_str(" static/boilerplate DOM nodes]\n")
+                collapsed_run = 0
+            }
+            out.push_str(line)
+            out.push_byte(10u8)
+            kept_count = kept_count + 1
+        } else {
+            collapsed_run = collapsed_run + 1
+            total_collapsed = total_collapsed + 1
+        }
+    }
+
+    if collapsed_run > 0 {
+        out.push_str("  ... [collapsed ")
+        out.push_u64(collapsed_run)
+        out.push_str(" static/boilerplate DOM nodes]\n")
+    }
+
+    if total_collapsed > 0 {
+        let hdr = std.bytes.Bytes.with_capacity(out.len() + 96)
+        hdr.push_str("[snapshot: kept ")
+        hdr.push_u64(kept_count)
+        hdr.push_str(" interactive/heading/ref/error nodes, collapsed ")
+        hdr.push_u64(total_collapsed)
+        hdr.push_str(" static/boilerplate nodes]\n")
+        hdr.push_bytes(out.view_of())
+        return hdr.to_str() ?? ""
+    }
+    out.to_str() ?? ""
+}
+
+priv fn try_compress_json_snapshot(json_line: str) -> Option<str> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(json_line))
+    let k = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(k is .Object) {
+        return .None
+    }
+    let tree_str = (cur.opt_str("accessibilityTree") ?? Option.None) ?? ""
+    if tree_str.is_empty() {
+        tree_str = (cur.opt_str("snapshot") ?? Option.None) ?? ""
+    }
+    if tree_str.is_empty() {
+        tree_str = (cur.opt_str("tree") ?? Option.None) ?? ""
+    }
+    let vis_text = (cur.opt_str("visibleText") ?? Option.None) ?? ""
+    if tree_str.is_empty() && vis_text.is_empty() {
+        return .None
+    }
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let url = (cur.opt_str("url") ?? Option.None) ?? ""
+    let title = (cur.opt_str("title") ?? Option.None) ?? ""
+    if !url.is_empty() {
+        out.push_str("URL: ")
+        out.push_str(url)
+        out.push_byte(10u8)
+    }
+    if !title.is_empty() {
+        out.push_str("Title: ")
+        out.push_str(title)
+        out.push_byte(10u8)
+    }
+
+    // Preserve any console/network/error entries in full
+    if (cur.opt_field("error") ?? Option.None) is .Some(ec) {
+        let raw_opt: Option<[u8]> = try { Option.Some(ec.raw()?) } catch { std.json.Bad { .. } => Option.None }
+        if raw_opt is .Some(raw) {
+            if raw.len() > 2 && !slice_eq_ascii(raw, 0, raw.len(), "null") {
+                out.push_str("Error: ")
+                out.push_str(bytes_to_lossy_str(raw))
+                out.push_byte(10u8)
+            }
+        }
+    }
+    if (cur.opt_field("consoleEntries") ?? Option.None) is .Some(cc) {
+        let raw_opt: Option<[u8]> = try { Option.Some(cc.raw()?) } catch { std.json.Bad { .. } => Option.None }
+        if raw_opt is .Some(raw) {
+            if raw.len() > 2 {
+                out.push_str("consoleEntries: ")
+                out.push_str(if raw.len() > 600 { trim_ascii_str(summarize_json_array(cc)) } else { bytes_to_lossy_str(raw) })
+                out.push_byte(10u8)
+            }
+        }
+    }
+    if (cur.opt_field("networkEntries") ?? Option.None) is .Some(nc) {
+        let raw_opt: Option<[u8]> = try { Option.Some(nc.raw()?) } catch { std.json.Bad { .. } => Option.None }
+        if raw_opt is .Some(raw) {
+            if raw.len() > 2 {
+                out.push_str("networkEntries: ")
+                out.push_str(if raw.len() > 600 { trim_ascii_str(summarize_json_array(nc)) } else { bytes_to_lossy_str(raw) })
+                out.push_byte(10u8)
+            }
+        }
+    }
+
+    if !tree_str.is_empty() {
+        let tree_lines = split_lines_fast(tree_str)
+        out.push_str(compress_snapshot_lines(tree_lines))
+    }
+
+    if !vis_text.is_empty() {
+        let vlines = split_lines_fast(vis_text)
+        let kept_v: u64 = 0
+        let err_v: Vec<str> = Vec.new()
+        let head_v: Vec<str> = Vec.new()
+        for i in 0..vlines.len() {
+            let vl = trim_ascii_str(vlines[i])
+            if vl.is_empty() { continue }
+            if is_critical_error_line(vl) {
+                err_v.push(move vl)
+            } else if head_v.len() < 4 {
+                head_v.push(safe_truncate_str(vl, 120))
+            }
+            kept_v = kept_v + 1
+        }
+        if !head_v.is_empty() || !err_v.is_empty() {
+            out.push_str("[visibleText: ")
+            out.push_u64(vis_text.len())
+            out.push_str("B, ")
+            out.push_u64(kept_v)
+            out.push_str(" lines]\n")
+            for i in 0..head_v.len() {
+                out.push_str("  ")
+                out.push_str(head_v[i])
+                out.push_byte(10u8)
+            }
+            for i in 0..err_v.len() {
+                out.push_str("  ! ")
+                out.push_str(err_v[i])
+                out.push_byte(10u8)
+            }
+        }
+    }
+    .Some(out.to_str() ?? "")
+}
+
+priv fn compress_snapshot(lines: Vec<str>, _max_lines: u64) -> str {
+    // Handle JSON-wrapped browser snapshots (e.g. `preview_snapshot` emitting optional `[Image: ...]` + JSON `{url, title, accessibilityTree, visibleText}`)
+    let n = lines.len()
+    let has_json_snap = for i in 0..n {
+        let t = trim_ascii_str(lines[i])
+        if t.len() > 200 && t.byte(0) == 123u8 && t.byte(t.len() - 1) == 125u8 {
+            if t.contains("\"accessibilityTree\"") || t.contains("\"visibleText\"") || t.contains("\"snapshot\"") {
+                break true
+            }
+        }
+    } else {
+        false
+    }
+    if has_json_snap {
+        let out = std.bytes.Bytes.new()
+        for i in 0..n {
+            let t = trim_ascii_str(lines[i])
+            if t.is_empty() { continue }
+            if t.len() > 200 && t.byte(0) == 123u8 && t.byte(t.len() - 1) == 125u8 {
+                match try_compress_json_snapshot(t) {
+                    .Some(comp) => out.push_str(comp),
+                    .None => {
+                        out.push_str(lines[i])
+                        out.push_byte(10u8)
+                    },
+                }
+            } else {
+                out.push_str(lines[i])
+                out.push_byte(10u8)
+            }
+        }
+        return out.to_str() ?? ""
+    }
+    compress_snapshot_lines(lines)
+}
+
+// ============================================================================
+// Mode 7: `search` Compressor (`code_search` / ripgrep / grep outputs)
+// ============================================================================
+
+priv struct SearchMatchItem {
+    line_num: str,
+    text: str,
+    is_error: bool,
+}
+
+priv struct SearchParsedLine {
+    matched: bool,
+    file: str,
+    line_num: str,
+    text: str,
+}
+
+priv fn parse_grep_match_line(line: str) -> SearchParsedLine {
+    let n = line.len()
+    if n < 5 {
+        return SearchParsedLine { matched: false, file: "", line_num: "", text: "" }
+    }
+    let c1: Option<u64> = .None
+    let has_path_hint = false
+    for i in 0..n {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return SearchParsedLine { matched: false, file: "", line_num: "", text: "" }
+        }
+        if b == 46u8 || b == 47u8 {
+            has_path_hint = true
+        }
+        if b == 58u8 {
+            c1 = .Some(i)
+            break
+        }
+    }
+    let .Some(colon1) = c1 else {
+        return SearchParsedLine { matched: false, file: "", line_num: "", text: "" }
+    }
+    if colon1 < 2 || !has_path_hint || colon1 + 2 >= n || !is_ascii_digit(line.byte(colon1 + 1)) {
+        return SearchParsedLine { matched: false, file: "", line_num: "", text: "" }
+    }
+    let j = colon1 + 1
+    while j < n && is_ascii_digit(line.byte(j)) {
+        j = j + 1
+    }
+    if j >= n || line.byte(j) != 58u8 {
+        return SearchParsedLine { matched: false, file: "", line_num: "", text: "" }
+    }
+    let file = line[0..colon1].clone()
+    let line_num = line[colon1 + 1..j].clone()
+    // Optional `:col:` right after line number
+    let text_start = j + 1
+    if text_start < n && is_ascii_digit(line.byte(text_start)) {
+        let k = text_start
+        while k < n && is_ascii_digit(line.byte(k)) {
+            k = k + 1
+        }
+        if k < n && line.byte(k) == 58u8 {
+            text_start = k + 1
+        }
+    }
+    let text = if text_start < n { line[text_start..n].clone() } else { "" }
+    SearchParsedLine { matched: true, file: move file, line_num: move line_num, text: move text }
+}
+
+priv fn is_grep_context_line(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    if t == "--" {
+        return true
+    }
+    let n = line.len()
+    if n < 5 {
+        return false
+    }
+    // `path/file.ext-123-context`
+    let d1: Option<u64> = .None
+    let has_path = false
+    for i in 0..n {
+        let b = line.byte(i)
+        if b == 32u8 || b == 9u8 {
+            return false
+        }
+        if b == 46u8 || b == 47u8 {
+            has_path = true
+        }
+        if b == 45u8 && i + 2 < n && is_ascii_digit(line.byte(i + 1)) {
+            d1 = .Some(i)
+            break
+        }
+    }
+    let .Some(dash1) = d1 else { return false }
+    if !has_path {
+        return false
+    }
+    let j = dash1 + 1
+    while j < n && is_ascii_digit(line.byte(j)) {
+        j = j + 1
+    }
+    j < n && line.byte(j) == 45u8
+}
+
+priv fn parse_sectioned_line_num(line: str) -> Option<(str, str)> {
+    let t = trim_ascii_str(line)
+    if t.len() < 3 {
+        return .None
+    }
+    let start: u64 = if t.byte(0) == 76u8 && t.len() >= 4 && is_ascii_digit(t.byte(1)) { 1u64 } else { 0u64 }
+    if !is_ascii_digit(t.byte(start)) {
+        return .None
+    }
+    let j = start
+    while j < t.len() && is_ascii_digit(t.byte(j)) {
+        j = j + 1
+    }
+    if j < t.len() && (t.byte(j) == 58u8 || t.byte(j) == 124u8) {
+        let lnum = t[start..j].clone()
+        let rest = if j + 1 < t.len() { t[j + 1..t.len()].clone() } else { "" }
+        return .Some((move lnum, move rest))
+    }
+    .None
+}
+
+priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
+    let n = lines.len()
+    let file_order: Vec<str> = Vec.new()
+    let file_matches: Map<str, Vec<SearchMatchItem>> = Map.new()
+    let error_lines: Vec<str> = Vec.new()
+    let header_lines: Vec<str> = Vec.new()
+    let context_stripped: u64 = 0
+    let cur_file: str = ""
+    let total_matches: u64 = 0
+
+    for i in 0..n {
+        let line = lines[i]
+        let t = trim_ascii_str(line)
+        if t.is_empty() {
+            continue
+        }
+        let parsed = parse_grep_match_line(line)
+        if parsed.matched {
+            let is_err = is_critical_error_line(line)
+            let item = SearchMatchItem {
+                line_num: move parsed.line_num,
+                text: safe_truncate_str(trim_ascii_str(parsed.text), 140),
+                is_error: is_err,
+            }
+            if file_matches.lookup(parsed.file) is .Some(existing) {
+                existing.push(move item)
+                file_matches.insert(parsed.file.clone(), move existing)
+            } else {
+                file_order.push(parsed.file.clone())
+                let fresh: Vec<SearchMatchItem> = Vec.new()
+                fresh.push(move item)
+                file_matches.insert(move parsed.file, move fresh)
+            }
+            total_matches = total_matches + 1
+            continue
+        }
+
+        // Sectioned `code_search` file header (e.g. `## src/app.py` or `File: src/app.py`)
+        if (t.starts_with("## ") || t.starts_with("File: ")) && (t.contains("/") || t.contains(".")) {
+            let prefix_len: u64 = if t.starts_with("## ") { 3u64 } else { 6u64 }
+            let fpath = t[prefix_len..t.len()].trim()
+            if !fpath.is_empty() {
+                cur_file = move fpath
+                if !(file_matches.lookup(cur_file) is .Some(_)) {
+                    file_order.push(cur_file.clone())
+                    let empty_v: Vec<SearchMatchItem> = Vec.new()
+                    file_matches.insert(cur_file.clone(), move empty_v)
+                }
+                continue
+            }
+        }
+
+        if !cur_file.is_empty() {
+            if parse_sectioned_line_num(line) is .Some((lnum, rest)) {
+                let is_err = is_critical_error_line(line)
+                let item = SearchMatchItem {
+                    line_num: move lnum,
+                    text: safe_truncate_str(trim_ascii_str(rest), 140),
+                    is_error: is_err,
+                }
+                if file_matches.lookup(cur_file) is .Some(existing) {
+                    existing.push(move item)
+                    file_matches.insert(cur_file.clone(), move existing)
+                }
+                total_matches = total_matches + 1
+                continue
+            }
+        }
+
+        if is_critical_error_line(line) {
+            error_lines.push(line.clone())
+            continue
+        }
+
+        if is_grep_context_line(line) {
+            context_stripped = context_stripped + 1
+            continue
+        }
+
+        if header_lines.len() < 4 {
+            header_lines.push(safe_truncate_str(line, 180))
+        } else {
+            context_stripped = context_stripped + 1
+        }
+    }
+
+    if file_order.is_empty() {
+        return compress_generic(lines, max_lines)
+    }
+
+    let num_files = file_order.len()
+    let per_file_cap: u64 = if num_files >= 20 {
+        3u64
+    } else if num_files >= 8 {
+        4u64
+    } else {
+        6u64
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[search: ")
+    out.push_u64(total_matches)
+    out.push_str(" matches across ")
+    out.push_u64(num_files)
+    out.push_str(" files")
+    if context_stripped > 0 {
+        out.push_str(" | stripped ")
+        out.push_u64(context_stripped)
+        out.push_str(" context lines")
+    }
+    out.push_str("]\n")
+
+    for h in 0..header_lines.len() {
+        out.push_str(header_lines[h])
+        out.push_byte(10u8)
+    }
+
+    for fi in 0..num_files {
+        let fpath = file_order[fi]
+        let items = file_matches.lookup(fpath) ?? Vec.new()
+        let mcount = items.len()
+        out.push_str(fpath)
+        out.push_str(" (")
+        out.push_u64(mcount)
+        out.push_str(if mcount == 1 { " match):\n" } else { " matches):\n" })
+
+        let shown: u64 = 0
+        let overflow_lines: Vec<str> = Vec.new()
+        let seen_text_in_file: Set<str> = Set.new()
+
+        for mi in 0..mcount {
+            let it = items[mi]
+            let is_dup_text = seen_text_in_file.contains(it.text)
+            if it.is_error || (shown < per_file_cap && !is_dup_text) {
+                seen_text_in_file.insert(it.text.clone())
+                out.push_str("  :")
+                out.push_str(it.line_num)
+                out.push_str(": ")
+                out.push_str(it.text)
+                out.push_byte(10u8)
+                shown = shown + 1
+            } else {
+                overflow_lines.push(it.line_num.clone())
+            }
+        }
+
+        if !overflow_lines.is_empty() {
+            out.push_str("  (+")
+            out.push_u64(overflow_lines.len())
+            out.push_str(" more matches in ")
+            out.push_str(fpath)
+            out.push_str(" at lines: ")
+            let list_lim = if overflow_lines.len() > 250 { 250u64 } else { overflow_lines.len() }
+            for oi in 0..list_lim {
+                if oi > 0 { out.push_str(", ") }
+                out.push_str(overflow_lines[oi])
+            }
+            if overflow_lines.len() > list_lim {
+                out.push_str(", ... +")
+                out.push_u64(overflow_lines.len() - list_lim)
+            }
+            out.push_str(")\n")
+        }
+    }
+
+    for ei in 0..error_lines.len() {
+        out.push_str(error_lines[ei])
+        out.push_byte(10u8)
+    }
+
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Mode 8: `mcp` Compressor (JSON-RPC / `t3_thread_read` / Giant MCP Payloads)
+// ============================================================================
+
+priv fn is_mcp_metadata_key(key: str) -> bool {
+    is_json_important_key(key)
+        || key == "jsonrpc"
+        || key == "id"
+        || key == "method"
+        || key == "isError"
+        || key == "threadId"
+        || key == "thread_id"
+        || key == "conversationId"
+        || key == "projectId"
+        || key == "title"
+        || key == "link"
+        || key == "url"
+        || key == "prUrl"
+        || key == "htmlUrl"
+        || key == "branch"
+        || key == "state"
+        || key == "workState"
+        || key == "count"
+        || key == "total"
+        || key == "hasMore"
+        || key == "nextCursor"
+        || key == "model"
+        || key == "role"
+        || key == "name"
+        || key == "type"
+}
+
+priv fn collect_links_from_str(s: str, mut seen: Set<str>, mut links: Vec<str>, cap: u64) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n && links.len() < cap {
+        let is_link = (s.byte(i) == 104u8 && (str_starts_with_ci(s[i..n], "https://") || str_starts_with_ci(s[i..n], "http://")))
+            || (s.byte(i) == 102u8 && str_starts_with_ci(s[i..n], "file://"))
+            || (s.byte(i) == 116u8 && str_starts_with_ci(s[i..n], "thread://"))
+            || (s.byte(i) == 99u8 && str_starts_with_ci(s[i..n], "conversation://"))
+        if is_link {
+            let j = i
+            while j < n {
+                let b = s.byte(j)
+                if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 34u8 || b == 39u8 || b == 41u8 || b == 93u8 || b == 125u8 || b == 60u8 || b == 62u8 || b == 92u8 || b == 44u8 {
+                    break
+                }
+                j = j + 1
+            }
+            if j > i + 8 {
+                let url = s[i..j].clone()
+                if !seen.contains(url) {
+                    seen.insert(url.clone())
+                    links.push(move url)
+                }
+            }
+            i = j
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+priv fn compact_mcp_item(el: std.json.Cursor, is_err: bool) -> str {
+    let raw_slice = try { el.raw()? } catch { std.json.Bad { .. } => return "" }
+    let raw_s = bytes_to_lossy_str(raw_slice)
+    let limit = if is_err { 420u64 } else { 220u64 }
+    if raw_s.len() <= limit {
+        return raw_s
+    }
+    let ek = el.kind() ?? std.json.Kind.Null
+    if !(ek is .Object) {
+        return safe_truncate_str(raw_s, limit)
+    }
+    // Extract concise summary of object fields: role/type/name/id/status/link/error + truncated text/content
+    let b = std.bytes.Bytes.new()
+    b.push_str("{")
+    let obj = el
+    let first = true
+    let shown: u64 = 0
+    while true {
+        let nf: Option<std.json.Field> = obj.next_field() ?? Option.None
+        let .Some(f) = nf else { break }
+        let kname = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        let rval = try { f.value.raw()? } catch { std.json.Bad { .. } => continue }
+        let important = is_mcp_metadata_key(kname) || kname == "text" || kname == "content" || kname == "output"
+        if !important && shown >= 5 {
+            continue
+        }
+        if !first { b.push_str(", ") }
+        first = false
+        b.push_str("\"")
+        b.push_str(kname)
+        b.push_str("\": ")
+        let vstr = bytes_to_lossy_str(rval)
+        let vcap = if is_err || kname == "link" || kname == "url" || kname == "error" { 260u64 } else { 120u64 }
+        b.push_str(safe_truncate_str(vstr, vcap))
+        shown = shown + 1
+    }
+    b.push_str("}")
+    b.to_str() ?? safe_truncate_str(raw_s, limit)
+}
+
+priv fn summarize_mcp_array(key_label: str, cur: std.json.Cursor, mut seen_links: Set<str>, mut links: Vec<str>) -> str {
+    let arr = cur
+    let count: u64 = 0
+    let head_items: Vec<str> = Vec.new()
+    let err_items: Vec<str> = Vec.new()
+    let tail_prev: str = ""
+    let tail_last: str = ""
+
+    while true {
+        let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+        let .Some(el) = ne else { break }
+        let raw_slice = try { el.raw()? } catch { std.json.Bad { .. } => continue }
+        let raw_s = bytes_to_lossy_str(raw_slice)
+        collect_links_from_str(raw_s, mut seen_links, mut links, 40)
+        let is_err = json_raw_has_error_signal(raw_slice)
+        if count < 2 {
+            head_items.push(compact_mcp_item(el, is_err))
+        } else if is_err {
+            err_items.push(compact_mcp_item(el, true))
+        }
+        tail_prev = tail_last.clone()
+        tail_last = compact_mcp_item(el, is_err)
+        count = count + 1
+    }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("[mcp ")
+    out.push_str(key_label)
+    out.push_str(": ")
+    out.push_u64(count)
+    out.push_str(" items]\n")
+    for i in 0..head_items.len() {
+        out.push_str("    [")
+        out.push_u64(i)
+        out.push_str("] ")
+        out.push_str(head_items[i])
+        out.push_byte(10u8)
+    }
+    if !err_items.is_empty() {
+        out.push_str("    [preserved ")
+        out.push_u64(err_items.len())
+        out.push_str(" error/status items]:\n")
+        for i in 0..err_items.len() {
+            out.push_str("    ! ")
+            out.push_str(err_items[i])
+            out.push_byte(10u8)
+        }
+    }
+    if count > 4 {
+        let kept_tail: u64 = 2
+        let omitted = if count > 2 + kept_tail + err_items.len() {
+            count - 2 - kept_tail - err_items.len()
+        } else {
+            0u64
+        }
+        if omitted > 0 {
+            out.push_str("    ... (")
+            out.push_u64(omitted)
+            out.push_str(" middle items omitted)\n")
+        }
+        out.push_str("    [")
+        out.push_u64(count - 2)
+        out.push_str("] ")
+        out.push_str(tail_prev)
+        out.push_byte(10u8)
+        out.push_str("    [")
+        out.push_u64(count - 1)
+        out.push_str("] ")
+        out.push_str(tail_last)
+        out.push_byte(10u8)
+    } else if count == 4 {
+        out.push_str("    [2] ")
+        out.push_str(tail_prev)
+        out.push_byte(10u8)
+        out.push_str("    [3] ")
+        out.push_str(tail_last)
+        out.push_byte(10u8)
+    } else if count == 3 {
+        out.push_str("    [2] ")
+        out.push_str(tail_last)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}
+
+priv fn compact_mcp_object(
+    cur: std.json.Cursor,
+    depth: u64,
+    max_lines: u64,
+    mut seen_links: Set<str>,
+    mut links: Vec<str>,
+) -> Option<str> {
+    let rk = try { cur.kind()? } catch { std.json.Bad { .. } => return .None }
+    if !(rk is .Object) {
+        return .None
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\n")
+    let obj = cur
+    let shown: u64 = 0
+    let omitted: u64 = 0
+
+    while true {
+        let nf = try { obj.next_field()? } catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = nf else { break }
+        let kname = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        let important = is_mcp_metadata_key(kname)
+        let fk = f.value.kind() ?? std.json.Kind.Null
+        let raw_val = try { f.value.raw()? } catch { std.json.Bad { .. } => continue }
+        let raw_v_str = bytes_to_lossy_str(raw_val)
+        collect_links_from_str(raw_v_str, mut seen_links, mut links, 40)
+        let has_err = important || json_raw_has_error_signal(raw_val)
+
+        if !has_err && shown >= max_lines {
+            omitted = omitted + 1
+            continue
+        }
+
+        out.push_str("  \"")
+        out.push_str(kname)
+        out.push_str("\": ")
+
+        if fk is .Array && raw_val.len() > 300 {
+            let arr_sum = summarize_mcp_array(kname, f.value, mut seen_links, mut links)
+            out.push_str(trim_ascii_str(arr_sum))
+            out.push_byte(10u8)
+        } else if fk is .Object && depth < 2 && raw_val.len() > 360 {
+            match compact_mcp_object(f.value, depth + 1, max_lines, mut seen_links, mut links) {
+                .Some(nested) => {
+                    out.push_str(trim_ascii_str(nested))
+                    out.push_byte(10u8)
+                },
+                .None => {
+                    out.push_str(safe_truncate_str(raw_v_str, 260))
+                    out.push_byte(10u8)
+                },
+            }
+        } else if raw_val.len() > 420 && (!important || (raw_val.len() > 1400 && !json_raw_has_error_signal(raw_val))) {
+            let cap = if important { 320u64 } else { 200u64 }
+            out.push_str(safe_truncate_str(raw_v_str, cap))
+            out.push_str(" (")
+            out.push_u64(raw_val.len())
+            out.push_str(" bytes)\n")
+        } else {
+            out.push_str(raw_v_str)
+            out.push_byte(10u8)
+        }
+        shown = shown + 1
+    }
+
+    if omitted > 0 {
+        out.push_str("  ... (")
+        out.push_u64(omitted)
+        out.push_str(" more keys omitted)\n")
+    }
+    out.push_str("}\n")
+    .Some(out.to_str() ?? "")
+}
+
+priv fn compress_mcp(clean_text: str, lines: Vec<str>, max_lines: u64) -> str {
+    let trimmed = trim_ascii_str(clean_text)
+    if looks_like_json_text(trimmed) {
+        let root = std.json.Cursor.new(std.bytes.of_str(trimmed))
+        let rk = root.kind() ?? std.json.Kind.Null
+        let seen_links: Set<str> = Set.new()
+        let links: Vec<str> = Vec.new()
+        let body_opt: Option<str> = match rk {
+            .Object => compact_mcp_object(root, 0, max_lines, mut seen_links, mut links),
+            .Array => .Some(summarize_mcp_array("items", root, mut seen_links, mut links)),
+            _ => .None,
+        }
+        if body_opt is .Some(body) {
+            // Check if any discovered links were omitted from compacted body; append them so 0 links are ever dropped!
+            let missing_links: Vec<str> = Vec.new()
+            for li in 0..links.len() {
+                if !body.contains(links[li]) {
+                    missing_links.push(links[li].clone())
+                }
+            }
+            if missing_links.is_empty() {
+                return body
+            }
+            let out = std.bytes.Bytes.with_capacity(body.len() + 256)
+            out.push_str(body)
+            out.push_str("[preserved links]:\n")
+            for mi in 0..missing_links.len() {
+                out.push_str("  ")
+                out.push_str(missing_links[mi])
+                out.push_byte(10u8)
+            }
+            return out.to_str() ?? body
+        }
+    }
+    if looks_like_jsonl_lines(lines) {
+        return compress_jsonl(lines)
+    }
+
+    // Text/Markdown MCP or thread transcript dump: preserve head, tail, errors, and 100% of links
+    let n = lines.len()
+    let keep = Vec.filled(n, false)
+    let head_lim = if n < 8 { n } else { 8u64 }
+    for i in 0..head_lim { keep[i] = true }
+    let tail_start = if n > 10 { n - 10 } else { 0u64 }
+    for i in tail_start..n { keep[i] = true }
+    for i in 0..n {
+        let l = lines[i]
+        if is_critical_error_line(l)
+            || l.contains("https://")
+            || l.contains("http://")
+            || l.contains("file://")
+            || l.contains("thread://")
+            || l.contains("conversation://")
+        {
+            keep[i] = true
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let omitted: u64 = 0
+    for i in 0..n {
+        if keep[i] {
+            if omitted > 0 {
+                out.push_str("... (")
+                out.push_u64(omitted)
+                out.push_str(" lines omitted)\n")
+                omitted = 0
+            }
+            out.push_str(compact_long_generic_line(lines[i]))
+            out.push_byte(10u8)
+        } else {
+            omitted = omitted + 1
+        }
+    }
+    if omitted > 0 {
+        out.push_str("... (")
+        out.push_u64(omitted)
+        out.push_str(" lines omitted)\n")
+    }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
 // Main In-Memory & Disk-Backed Filter Entry Points
 // ============================================================================
 
@@ -2489,6 +3622,9 @@ pub fn detect_codex_exec_envelope(data: [u8]) -> CodexEnvelope {
     let pos: u64 = 0
     let lines_checked: u64 = 0
     let saw_meta = false
+    let saw_ag_created = false
+    let saw_ag_completed = false
+    let ag_after_completed_pos: u64 = 0
     let exit_line: str = ""
     let status_line: str = ""
 
@@ -2517,8 +3653,8 @@ pub fn detect_codex_exec_envelope(data: [u8]) -> CodexEnvelope {
             continue
         }
 
-        if slice_eq_ascii(data, a, b, "Output:") {
-            if saw_meta {
+        if slice_eq_ascii(data, a, b, "Output:") || slice_eq_ascii(data, a, b, "Command output:") {
+            if saw_meta || (saw_ag_created && saw_ag_completed) {
                 let header = if !exit_line.is_empty() {
                     move exit_line
                 } else {
@@ -2533,12 +3669,20 @@ pub fn detect_codex_exec_envelope(data: [u8]) -> CodexEnvelope {
             break
         }
 
-        if slice_starts_with_ascii(data, a, b, "Process exited with code ")
+        if slice_starts_with_ascii(data, a, b, "Created At:") {
+            saw_ag_created = true
+        } else if slice_starts_with_ascii(data, a, b, "Completed At:") && saw_ag_created {
+            saw_ag_completed = true
+            ag_after_completed_pos = next_pos
+        } else if slice_starts_with_ascii(data, a, b, "Process exited with code ")
             || slice_starts_with_ascii(data, a, b, "Exit code:")
             || slice_starts_with_ascii(data, a, b, "Command exited with code ")
         {
             saw_meta = true
             exit_line = bytes_to_lossy_str(data[a..b])
+            if saw_ag_created && saw_ag_completed {
+                ag_after_completed_pos = next_pos
+            }
         } else if slice_starts_with_ascii(data, a, b, "Chunk ID:")
             || slice_starts_with_ascii(data, a, b, "Wall time:")
             || slice_starts_with_ascii(data, a, b, "Wall time ")
@@ -2558,11 +3702,27 @@ pub fn detect_codex_exec_envelope(data: [u8]) -> CodexEnvelope {
                 status_line = bytes_to_lossy_str(data[a..b])
             }
         } else {
+            // Antigravity tool output right after `Created At:` + `Completed At:` (e.g. MCP JSON / search output)
+            if saw_ag_created && saw_ag_completed && ag_after_completed_pos > 0 && ag_after_completed_pos < n {
+                return CodexEnvelope {
+                    unwrapped: true,
+                    status_header: move exit_line,
+                    body_start_byte: ag_after_completed_pos,
+                }
+            }
             break
         }
 
         pos = next_pos
         lines_checked = lines_checked + 1
+    }
+
+    if saw_ag_created && saw_ag_completed && ag_after_completed_pos > 0 && ag_after_completed_pos < n {
+        return CodexEnvelope {
+            unwrapped: true,
+            status_header: move exit_line,
+            body_start_byte: ag_after_completed_pos,
+        }
     }
 
     CodexEnvelope {
@@ -3507,7 +4667,11 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     let lines = split_lines_fast(clean_str)
     let kind = if opts.kind is .Auto {
         if env.unwrapped && (looks_like_json_text(clean_str) || looks_like_jsonl_lines(lines)) {
-            FilterKind.Json
+            if looks_like_mcp_payload(clean_str) {
+                FilterKind.Mcp
+            } else {
+                FilterKind.Json
+            }
         } else {
             classify_output(eff_cmd_hint, lines, clean_str)
         }
@@ -3535,6 +4699,9 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         .Git => compress_git(lines, max_lines, eff_cmd_hint),
         .Build => compress_build(lines, max_lines),
         .Json => compress_json(clean_str, lines, max_lines),
+        .Snapshot => compress_snapshot(lines, max_lines),
+        .Search => compress_search(lines, max_lines),
+        .Mcp => compress_mcp(clean_str, lines, max_lines),
         .Generic => compress_generic(lines, max_lines),
         .Auto => compress_generic(lines, max_lines),
     }

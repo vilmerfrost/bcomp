@@ -55,6 +55,32 @@ test "torture_8_secret_redaction_and_raw_gc_passes" {
     }
 }
 
+test "torture_9_multi_provider_ag_droid_muse_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_9_multi_provider_ag_droid_muse()
+        assert(r.passed)
+    }
+}
+
+test "torture_10_snapshot_and_search_zero_drop_passes" {
+    let r = bcomp.torture.run_torture_10_snapshot_and_search_zero_drop()
+    assert(r.passed)
+}
+
+test "torture_11_giant_mcp_thread_read_and_0600_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_11_giant_mcp_thread_read_and_0600()
+        assert(r.passed)
+    }
+}
+
+test "torture_12_turn0_export_roundtrip_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_12_turn0_export_roundtrip()
+        assert(r.passed)
+    }
+}
+
 test "codex_exec_envelope_unwrapping_and_redaction_preserves_normal_errors" {
     // Codex JS-REPL JSON envelope unwraps and classifies as Json
     let jb = std.bytes.Bytes.new()
@@ -100,6 +126,19 @@ test "torture_suite_all_8_pass_and_cli_parses_flags" {
         assert(bcomp.torture.run_torture_6_binary_and_invalid_utf8().passed)
         assert(bcomp.torture.run_torture_7_hook_fail_open_adversarial().passed)
         assert(bcomp.torture.run_torture_8_secret_redaction_and_raw_gc().passed)
+        let r3 = bcomp.torture.run_round3_torture_checks()
+        assert(r3.all_passed && r3.total == 4 && r3.passed == 4)
+    }
+
+    let tc_r3: Vec<str> = Vec.new()
+    tc_r3.push("torture-check")
+    tc_r3.push("--round3")
+    match bcomp.parse_cli_args(tc_r3) {
+        .TortureCheck { mode, as_json } => {
+            assert(mode is .Round3)
+            assert(!as_json)
+        },
+        _ => assert(false),
     }
 
     let tc_args: Vec<str> = Vec.new()
