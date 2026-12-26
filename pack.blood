@@ -1,0 +1,3123 @@
+namespace bcomp.pack
+
+// Fast read-only repo symbol/dependency graph, binary incremental cache,
+// and hard-budgeted task capsule compiler (`bcomp pack`).
+
+pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
+pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
+pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
+pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
+pub const PACK_CACHE_VERSION: u32 = 4u32
+
+pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
+pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB
+pub const MAX_SIG_CHARS: u64 = 150
+pub const MAX_COMMITS_CACHED: u64 = 200
+
+pub const LANG_OTHER: u8 = 0u8
+pub const LANG_PYTHON: u8 = 1u8
+pub const LANG_BLOOD: u8 = 2u8
+pub const LANG_TSJS: u8 = 3u8
+pub const LANG_MARKDOWN: u8 = 4u8
+pub const LANG_TOML: u8 = 5u8
+
+pub struct PackOptions {
+    pub repo: str = ".",
+    pub task: str = "",
+    pub files: Vec<str> = Vec.new(),
+    pub budget: u64 = DEFAULT_BUDGET_TOKENS,
+    pub cache_dir: str = "",
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SymbolOutline {
+    pub line_start: u32,
+    pub line_end: u32,
+    pub kind: str,
+    pub name: str,
+    pub signature: str,
+}
+
+pub struct IndexedFile {
+    pub rel_path: str,
+    pub lang: u8,
+    pub mtime_ns: i64,
+    pub size_bytes: u64,
+    pub line_count: u64,
+    pub content_hash: u64,
+    pub is_test: bool,
+    pub namespace_name: str,
+    pub sym_index_text: str,
+    pub detail_offset: u32,
+    pub detail_len: u32,
+    pub detail_loaded: bool,
+    pub symbols: Vec<SymbolOutline>,
+    pub imports: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CommitSummary {
+    pub hash: str,
+    pub subject: str,
+    pub files: Vec<str>,
+}
+
+priv struct DirStamp {
+    rel_dir: str,
+    mtime_ns: i64,
+}
+
+priv struct RepoCache {
+    head_sha: str,
+    dirs: Vec<DirStamp>,
+    files: Vec<IndexedFile>,
+    callees: Vec<Vec<u64>>,
+    callers: Vec<Vec<u64>>,
+    commits: Vec<CommitSummary>,
+    detail_path: str,
+}
+
+priv struct IgnoreRule {
+    base_dir: str,
+    pattern: str,
+    dir_only: bool,
+    anchored: bool,
+    has_slash: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PackedFileInfo {
+    pub path: str,
+    pub lines: u64,
+    pub full_tokens: u64,
+    pub score: u64,
+    pub symbols_included: u64,
+    pub symbols_total: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PackedCommit {
+    pub hash: str,
+    pub subject: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PackResult {
+    pub ok: bool = true,
+    pub error: str = "",
+    pub repo_name: str = "",
+    pub task: str = "",
+    pub budget_tokens: u64 = 0,
+    pub output_tokens: u64 = 0,
+    pub full_target_tokens: u64 = 0,
+    pub savings_pct: f64 = 0.0,
+    pub indexed_files: u64 = 0,
+    pub reparsed_files: u64 = 0,
+    pub cache_status: str = "cold",
+    pub elapsed_ms: f64 = 0.0,
+    pub target_files: Vec<PackedFileInfo>,
+    pub callers_callees: Vec<str>,
+    pub covering_tests: Vec<str>,
+    pub recent_commits: Vec<PackedCommit>,
+    pub capsule: str = "",
+}
+
+@derive(Copy)
+priv struct ScoredIdx {
+    idx: u64,
+    score: u64,
+}
+
+// ============================================================================
+// Low-level ASCII, string, and binary codec helpers
+// ============================================================================
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn to_lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        b.push_byte(to_ascii_lower_byte(s.byte(i)))
+    }
+    b.to_str() ?? s.clone()
+}
+
+priv fn eq_ci_lower(s: str, lower_needle: str) -> bool {
+    if s.len() != lower_needle.len() {
+        return false
+    }
+    for i in 0..s.len() {
+        if to_ascii_lower_byte(s.byte(i)) != lower_needle.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn contains_ci_lower(hay: str, lower_needle: str) -> bool {
+    let hn = hay.len()
+    let nn = lower_needle.len()
+    if nn == 0 {
+        return true
+    }
+    if nn > hn {
+        return false
+    }
+    let first = lower_needle.byte(0)
+    let limit = hn - nn + 1
+    let i: u64 = 0
+    while i < limit {
+        if to_ascii_lower_byte(hay.byte(i)) == first {
+            let ok = for j in 1..nn {
+                if to_ascii_lower_byte(hay.byte(i + j)) != lower_needle.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                return true
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn is_ident_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || b == 95u8
+}
+
+priv fn is_space_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 13u8
+}
+
+priv fn count_indent(line: str) -> u64 {
+    let col: u64 = 0
+    for i in 0..line.len() {
+        let ch = line.byte(i)
+        if ch == 32u8 {
+            col = col + 1
+        } else if ch == 9u8 {
+            col = col + 4
+        } else {
+            break
+        }
+    }
+    col
+}
+
+priv fn collapse_ws_bounded(s: str, max_len: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(std.num.min<u64>(s.len(), max_len + 4))
+    let prev_space = true
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        let ws = ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
+        if ws {
+            if !prev_space && b.len() < max_len {
+                b.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            if b.len() >= max_len {
+                b.push_str("...")
+                break
+            }
+            b.push_byte(ch)
+            prev_space = false
+        }
+    }
+    let raw = b.to_str() ?? ""
+    raw.trim()
+}
+
+priv fn basename_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == 47u8 {
+            return path[i..path.len()].clone()
+        }
+        i = i - 1
+    }
+    path.clone()
+}
+
+priv fn dirname_of(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == 47u8 {
+            if i == 1 {
+                return ""
+            }
+            return path[0..i - 1].clone()
+        }
+        i = i - 1
+    }
+    ""
+}
+
+priv fn strip_ext(path: str) -> str {
+    let base_start: u64 = 0
+    let i = path.len()
+    while i > 0 {
+        if path.byte(i - 1) == 47u8 {
+            base_start = i
+            break
+        }
+        i = i - 1
+    }
+    let j = path.len()
+    while j > base_start {
+        if path.byte(j - 1) == 46u8 {
+            return path[0..j - 1].clone()
+        }
+        j = j - 1
+    }
+    path.clone()
+}
+
+priv fn file_stem_lower(rel_path: str) -> str {
+    let base = basename_of(rel_path)
+    to_lower_ascii(strip_ext(base))
+}
+
+priv fn detect_lang(rel_path: str) -> u8 {
+    let lower = to_lower_ascii(rel_path)
+    if lower.ends_with(".py") {
+        LANG_PYTHON
+    } else if lower.ends_with(".blood") {
+        LANG_BLOOD
+    } else if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
+        LANG_TSJS
+    } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        LANG_MARKDOWN
+    } else if lower.ends_with(".toml") {
+        LANG_TOML
+    } else {
+        LANG_OTHER
+    }
+}
+
+priv fn is_test_path(rel_path: str) -> bool {
+    let lower = to_lower_ascii(rel_path)
+    if lower.starts_with("tests/") || lower.starts_with("test/") || lower.contains("/tests/") || lower.contains("/test/") || lower.contains("__tests__/") {
+        return true
+    }
+    let base = basename_of(lower)
+    if base.starts_with("test_") || base.ends_with("_test.py") || base.ends_with("_tests.py") || base.ends_with("_test.blood") || base.ends_with("_tests.blood") || base.ends_with(".test.ts") || base.ends_with(".spec.ts") || base.ends_with(".test.tsx") || base.ends_with(".spec.tsx") || base.ends_with(".test.js") || base.ends_with(".spec.js") || base.ends_with(".test.jsx") || base.ends_with(".spec.jsx") {
+        return true
+    }
+    false
+}
+
+priv fn is_binary_bytes(data: [u8]) -> bool {
+    let limit = std.num.min<u64>(data.len, 512)
+    for i in 0..limit {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn push_unique_str(mut vec: Vec<str>, val: str) {
+    if val.is_empty() {
+        return
+    }
+    for i in 0..vec.len() {
+        if vec[i] == val {
+            return
+        }
+    }
+    vec.push(val.clone())
+}
+
+priv fn push_unique_u64(mut vec: Vec<u64>, val: u64) {
+    for i in 0..vec.len() {
+        if vec[i] == val {
+            return
+        }
+    }
+    vec.push(val)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > data.len { return .None }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32() << 8u32
+    let b2 = data[pos + 2].to_u32() << 16u32
+    let b3 = data[pos + 3].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+priv fn read_u64_le(data: [u8], pos: u64) -> Option<u64> {
+    if pos + 8 > data.len { return .None }
+    let .Some(lo) = read_u32_le(data, pos) else { return .None }
+    let .Some(hi) = read_u32_le(data, pos + 4) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32u64))
+}
+
+priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn read_len_str(data: [u8], mut pos: u64) -> Option<str> {
+    let .Some(n32) = read_u32_le(data, pos) else { return .None }
+    let n = n32.to_u64()
+    pos = pos + 4
+    if pos + n > data.len { return .None }
+    let s = try {
+        std.text.from_utf8_slice(data[pos..pos + n])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    pos = pos + n
+    .Some(move s)
+}
+
+priv fn format_f64_1(v: f64) -> str {
+    let scaled = ((v * 10.0) + 0.5).to_i64()
+    let whole = scaled / 10
+    let frac = scaled % 10
+    let abs_frac = if frac < 0 { -frac } else { frac }
+    "${whole}.${abs_frac}"
+}
+
+priv fn format_u64_commas(n: u64) -> str {
+    let s = std.text.show(n)
+    if s.len() <= 3 {
+        return s
+    }
+    let b = std.bytes.Bytes.with_capacity(s.len() + s.len() / 3)
+    let rem = s.len() % 3
+    for i in 0..s.len() {
+        if i > 0 && (i % 3 == rem) {
+            b.push_byte(44u8)
+        }
+        b.push_byte(s.byte(i))
+    }
+    b.to_str() ?? s
+}
+
+// ============================================================================
+// Simple linear-time glob matching + .gitignore support
+// ============================================================================
+
+priv fn glob_match(pat: str, text: str) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi: u64 = std.u64.MAX
+    let star_ti: u64 = 0
+    let pn = pat.len()
+    let tn = text.len()
+    while ti < tn {
+        if pi < pn && (pat.byte(pi) == 63u8 || pat.byte(pi) == text.byte(ti)) {
+            pi = pi + 1
+            ti = ti + 1
+        } else if pi < pn && pat.byte(pi) == 42u8 {
+            star_pi = pi
+            star_ti = ti
+            pi = pi + 1
+        } else if star_pi != std.u64.MAX {
+            pi = star_pi + 1
+            star_ti = star_ti + 1
+            ti = star_ti
+        } else {
+            return false
+        }
+    }
+    while pi < pn && pat.byte(pi) == 42u8 {
+        pi = pi + 1
+    }
+    pi == pn
+}
+
+priv fn is_default_skip_dir(name: str) -> bool {
+    name == ".git" || name == ".blood" || name == "node_modules" || name == "__pycache__" || name == ".venv" || name == "venv" || name == ".pytest_cache" || name == ".mypy_cache" || name == ".ruff_cache" || name == ".tox" || name == "target" || name == "dist" || name == "build" || name == ".next" || name == ".turbo" || name == ".cache" || name == "vendor" || name == ".idea" || name == ".vscode" || name == ".hg" || name == ".svn" || name == ".candidate" || name == ".handoff"
+}
+
+priv fn load_gitignore_rules(abs_dir: str, rel_dir: str, mut rules: Vec<IgnoreRule>) needs { std.sys.Fs } {
+    let gi_path = std.path.join(abs_dir, ".gitignore")
+    if !(std.sys.Fs.exists(gi_path) ?? false) {
+        return
+    }
+    let text = try {
+        std.sys.Fs.read_text(gi_path)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return
+    }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i].trim()
+        if raw.is_empty() || raw.starts_with("#") || raw.starts_with("!") {
+            continue
+        }
+        let anchored = raw.starts_with("/")
+        let dir_only = raw.ends_with("/")
+        let p = raw
+        if anchored {
+            p = p[1..p.len()].clone()
+        }
+        if dir_only && !p.is_empty() {
+            p = p[0..p.len() - 1].clone()
+        }
+        if p.starts_with("**/") {
+            p = p[3..p.len()].clone()
+            anchored = false
+        }
+        if p.is_empty() {
+            continue
+        }
+        let has_slash = p.contains("/")
+        rules.push(IgnoreRule {
+            base_dir: rel_dir.clone(),
+            pattern: move p,
+            dir_only: dir_only,
+            anchored: anchored,
+            has_slash: has_slash,
+        })
+    }
+}
+
+priv fn is_ignored(rel_path: str, name: str, is_dir: bool, rules: Vec<IgnoreRule>) -> bool {
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.dir_only && !is_dir {
+            continue
+        }
+        if r.base_dir.is_empty() {
+            if r.anchored || r.has_slash {
+                if glob_match(r.pattern, rel_path) {
+                    return true
+                }
+            } else if glob_match(r.pattern, name) || glob_match(r.pattern, rel_path) {
+                return true
+            }
+        } else {
+            let prefix_len = r.base_dir.len() + 1
+            if rel_path.len() <= prefix_len || !rel_path.starts_with(r.base_dir) || rel_path.byte(r.base_dir.len()) != 47u8 {
+                continue
+            }
+            let sub_view: view str = rel_path[prefix_len..rel_path.len()]
+            if r.anchored || r.has_slash {
+                if glob_match(r.pattern, sub_view) {
+                    return true
+                }
+            } else if glob_match(r.pattern, name) || glob_match(r.pattern, sub_view) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Symbol Outline & Local Import Extractors (.py, .blood, .ts/.js, .md, .toml)
+// ============================================================================
+
+priv fn extract_first_ident(s: str, start: u64) -> str {
+    let i = start
+    while i < s.len() && is_space_byte(s.byte(i)) {
+        i = i + 1
+    }
+    let begin = i
+    while i < s.len() && is_ident_byte(s.byte(i)) {
+        i = i + 1
+    }
+    if i > begin { s[begin..i].clone() } else { "" }
+}
+
+priv fn resolve_py_relative_import(rel_path: str, module_spec: str) -> str {
+    let dots: u64 = 0
+    while dots < module_spec.len() && module_spec.byte(dots) == 46u8 {
+        dots = dots + 1
+    }
+    let dir = dirname_of(rel_path)
+    let up = if dots > 1 { dots - 1 } else { 0 }
+    let k: u64 = 0
+    while k < up && !dir.is_empty() {
+        dir = dirname_of(dir)
+        k = k + 1
+    }
+    let tail_raw = module_spec[dots..module_spec.len()].clone()
+    let tail = tail_raw.replace(".", "/")
+    if tail.is_empty() {
+        dir
+    } else if dir.is_empty() {
+        tail
+    } else {
+        "${dir}/${tail}"
+    }
+}
+
+priv fn collect_multiline_until(lines: Vec<str>, start_idx: u64, stop_char: u8, max_extra_lines: u64) -> (str, u64) {
+    let b = std.bytes.Bytes.new()
+    let end_idx = start_idx
+    let limit = std.num.min<u64>(lines.len(), start_idx + 1 + max_extra_lines)
+    let paren_depth: i64 = 0
+    let idx = start_idx
+    while idx < limit {
+        let ln = lines[idx].trim()
+        if idx > start_idx {
+            b.push_byte(32u8)
+        }
+        let stopped = for j in 0..ln.len() {
+            let ch = ln.byte(j)
+            if ch == 40u8 {
+                paren_depth = paren_depth + 1
+            } else if ch == 41u8 && paren_depth > 0 {
+                paren_depth = paren_depth - 1
+            }
+            if ch == stop_char && paren_depth == 0 {
+                if stop_char == 58u8 {
+                    b.push_byte(ch)
+                }
+                break true
+            }
+            b.push_byte(ch)
+        } else {
+            false
+        }
+        end_idx = idx
+        if stopped {
+            break
+        }
+        idx = idx + 1
+    }
+    let raw = b.to_str() ?? ""
+    (collapse_ws_bounded(raw, MAX_SIG_CHARS), end_idx)
+}
+
+priv fn find_python_block_end(lines: Vec<str>, sig_end_idx: u64, base_indent: u64) -> u64 {
+    let last_body = sig_end_idx
+    let i = sig_end_idx + 1
+    while i < lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i = i + 1
+            continue
+        }
+        let ind = count_indent(lines[i])
+        if ind <= base_indent {
+            break
+        }
+        last_body = i
+        i = i + 1
+    }
+    last_body
+}
+
+pub fn extract_python_outline(rel_path: str, text: str) -> (Vec<SymbolOutline>, Vec<str>) {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+    let lines = text.lines()
+    let in_triple = false
+    let triple_quote: u8 = 0u8
+    let current_class: str = ""
+    let current_class_indent: u64 = 0
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i = i + 1
+            continue
+        }
+
+        // Track triple-quoted docstrings/strings cleanly
+        if in_triple {
+            let marker = if triple_quote == 34u8 { "\"\"\"" } else { "'''" }
+            if trimmed.contains(marker) {
+                in_triple = false
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("\"\"\"") || trimmed.starts_with("'''") {
+            let q = trimmed.byte(0)
+            let marker = if q == 34u8 { "\"\"\"" } else { "'''" }
+            let rest = trimmed[3..trimmed.len()]
+            if !rest.contains(marker) {
+                in_triple = true
+                triple_quote = q
+            }
+            i = i + 1
+            continue
+        }
+
+        let indent = count_indent(raw_line)
+        if !current_class.is_empty() && indent <= current_class_indent {
+            current_class = ""
+        }
+
+        // Imports
+        if trimmed.starts_with("from ") {
+            let after_from = trimmed[5..trimmed.len()].trim()
+            let imp_pos = try { after_from.find(" import ")? } catch { std.NotFound => std.u64.MAX }
+            if imp_pos != std.u64.MAX {
+                let mod_part = after_from[0..imp_pos].trim()
+                let names_part = after_from[imp_pos + 8..after_from.len()].trim()
+                if mod_part.starts_with(".") {
+                    let base = resolve_py_relative_import(rel_path, mod_part)
+                    if !base.is_empty() {
+                        push_unique_str(mut imports, base)
+                    }
+                    // Also record relative submodule names like `from . import foo`
+                    let pieces = names_part.split(",")
+                    for p in 0..pieces.len() {
+                        let nm = extract_first_ident(pieces[p].trim(), 0)
+                        if !nm.is_empty() {
+                            if base.is_empty() {
+                                push_unique_str(mut imports, nm)
+                            } else {
+                                push_unique_str(mut imports, "${base}/${nm}")
+                            }
+                        }
+                    }
+                } else if !mod_part.is_empty() {
+                    push_unique_str(mut imports, mod_part)
+                    let pieces = names_part.split(",")
+                    for p in 0..pieces.len() {
+                        let nm = extract_first_ident(pieces[p].trim(), 0)
+                        if !nm.is_empty() {
+                            push_unique_str(mut imports, "${mod_part}.${nm}")
+                        }
+                    }
+                }
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("import ") {
+            let rest = trimmed[7..trimmed.len()].trim()
+            let pieces = rest.split(",")
+            for p in 0..pieces.len() {
+                let seg = pieces[p].trim()
+                let sp = try { seg.find(" ")? } catch { std.NotFound => seg.len() }
+                let mod_name = seg[0..sp].trim()
+                if !mod_name.is_empty() {
+                    push_unique_str(mut imports, mod_name)
+                }
+            }
+            i = i + 1
+            continue
+        }
+
+        // Class definitions
+        if trimmed.starts_with("class ") && indent <= 4 {
+            let name = extract_first_ident(trimmed, 6)
+            if !name.is_empty() {
+                let (sig, sig_end) = collect_multiline_until(lines, i, 58u8, 4)
+                let body_end = find_python_block_end(lines, sig_end, indent)
+                symbols.push(SymbolOutline {
+                    line_start: (i + 1).to_u32(),
+                    line_end: (body_end + 1).to_u32(),
+                    kind: "class",
+                    name: name.clone(),
+                    signature: move sig,
+                })
+                current_class = move name
+                current_class_indent = indent
+                i = sig_end + 1
+                continue
+            }
+        }
+
+        // Function / method definitions
+        let is_async_def = trimmed.starts_with("async def ")
+        let is_def = trimmed.starts_with("def ")
+        if (is_def || is_async_def) && indent <= 8 {
+            let offset: u64 = if is_async_def { 10 } else { 4 }
+            let raw_name = extract_first_ident(trimmed, offset)
+            if !raw_name.is_empty() {
+                let (sig, sig_end) = collect_multiline_until(lines, i, 58u8, 6)
+                let body_end = find_python_block_end(lines, sig_end, indent)
+                let full_name = if !current_class.is_empty() && indent > current_class_indent {
+                    "${current_class}.${raw_name}"
+                } else {
+                    move raw_name
+                }
+                let kind = if !current_class.is_empty() && indent > current_class_indent { "method" } else { "fn" }
+                symbols.push(SymbolOutline {
+                    line_start: (i + 1).to_u32(),
+                    line_end: (body_end + 1).to_u32(),
+                    kind: kind,
+                    name: move full_name,
+                    signature: move sig,
+                })
+                i = sig_end + 1
+                continue
+            }
+        }
+
+        i = i + 1
+    }
+
+    (move symbols, move imports)
+}
+
+priv fn count_braces_delta(line: str) -> (i64, bool) {
+    let delta: i64 = 0
+    let saw_open = false
+    let in_str = false
+    let quote: u8 = 0u8
+    let escaped = false
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = line.byte(i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if ch == 92u8 {
+                escaped = true
+            } else if ch == quote {
+                in_str = false
+            }
+            i = i + 1
+            continue
+        }
+        if ch == 47u8 && i + 1 < n && line.byte(i + 1) == 47u8 {
+            break
+        }
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            in_str = true
+            quote = ch
+        } else if ch == 123u8 {
+            delta = delta + 1
+            saw_open = true
+        } else if ch == 125u8 {
+            delta = delta - 1
+        }
+        i = i + 1
+    }
+    (delta, saw_open)
+}
+
+priv fn find_brace_block_end(lines: Vec<str>, start_idx: u64) -> u64 {
+    let depth: i64 = 0
+    let opened = false
+    let i = start_idx
+    while i < lines.len() {
+        let (delta, saw_open) = count_braces_delta(lines[i])
+        if saw_open {
+            opened = true
+        }
+        depth = depth + delta
+        if opened && depth <= 0 {
+            return i
+        }
+        if !opened && lines[i].trim().ends_with(";") {
+            return i
+        }
+        i = i + 1
+    }
+    if lines.is_empty() { 0 } else { lines.len() - 1 }
+}
+
+priv fn strip_blood_modifiers(trimmed: str) -> str {
+    let s = trimmed.clone()
+    let changed = true
+    while changed {
+        changed = false
+        if s.starts_with("pub ") {
+            s = s[4..s.len()].trim()
+            changed = true
+        } else if s.starts_with("priv ") {
+            s = s[5..s.len()].trim()
+            changed = true
+        } else if s.starts_with("linear ") {
+            s = s[7..s.len()].trim()
+            changed = true
+        } else if s.starts_with("shareable ") {
+            s = s[10..s.len()].trim()
+            changed = true
+        } else if s.starts_with("extern ") {
+            s = s[7..s.len()].trim()
+            changed = true
+        } else if s.starts_with("async ") {
+            s = s[6..s.len()].trim()
+            changed = true
+        }
+    }
+    s
+}
+
+priv fn scan_blood_namespace_refs(line: str, own_ns: str, mut refs: Vec<str>) {
+    // Strip // comment
+    let code_end = line.len()
+    let k: u64 = 0
+    let in_str = false
+    while k < line.len() {
+        let ch = line.byte(k)
+        if ch == 34u8 {
+            in_str = !in_str
+        } else if !in_str && ch == 47u8 && k + 1 < line.len() && line.byte(k + 1) == 47u8 {
+            code_end = k
+            break
+        }
+        k = k + 1
+    }
+    let i: u64 = 0
+    while i < code_end {
+        if is_ident_start_byte(line.byte(i)) {
+            let start = i
+            let dots: u64 = 0
+            let second_dot: u64 = 0
+            let first_dot: u64 = 0
+            while i < code_end && (is_ident_byte(line.byte(i)) || line.byte(i) == 46u8) {
+                if line.byte(i) == 46u8 {
+                    dots = dots + 1
+                    if dots == 1 {
+                        first_dot = i
+                    } else if dots == 2 {
+                        second_dot = i
+                    }
+                }
+                i = i + 1
+            }
+            if dots >= 2 && second_dot > first_dot + 1 {
+                let prefix2 = line[start..second_dot]
+                if !prefix2.starts_with("std.") && !prefix2.starts_with("self.") && prefix2 != own_ns {
+                    let owned_ref = prefix2.clone()
+                    push_unique_str(mut refs, owned_ref)
+                }
+            }
+        } else {
+            i = i + 1
+        }
+    }
+}
+
+pub fn extract_blood_outline(text: str) -> (str, Vec<SymbolOutline>, Vec<str>) {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+    let ns_name: str = ""
+    let lines = text.lines()
+    let brace_depth: i64 = 0
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("@") {
+            i = i + 1
+            continue
+        }
+
+        if ns_name.is_empty() && trimmed.starts_with("namespace ") {
+            let rest = trimmed[10..trimmed.len()].trim()
+            if rest.ends_with(";") {
+                rest = rest[0..rest.len() - 1].trim()
+            }
+            ns_name = move rest
+            i = i + 1
+            continue
+        }
+
+        scan_blood_namespace_refs(raw, ns_name, mut imports)
+
+        if brace_depth == 0 {
+            let core = strip_blood_modifiers(trimmed)
+            let kind: str = ""
+            let name_off: u64 = 0
+            if core.starts_with("fn ") {
+                kind = "fn"
+                name_off = 3
+            } else if core.starts_with("struct ") {
+                kind = "struct"
+                name_off = 7
+            } else if core.starts_with("enum ") {
+                kind = "enum"
+                name_off = 5
+            } else if core.starts_with("trait ") {
+                kind = "trait"
+                name_off = 6
+            } else if core.starts_with("service ") {
+                kind = "service"
+                name_off = 8
+            } else if core.starts_with("impl ") {
+                kind = "impl"
+                name_off = 5
+            } else if core.starts_with("type ") {
+                kind = "type"
+                name_off = 5
+            } else if core.starts_with("const ") {
+                kind = "const"
+                name_off = 6
+            }
+
+            if !kind.is_empty() {
+                let name = extract_first_ident(core, name_off)
+                if !name.is_empty() {
+                    let is_single = kind == "const" || kind == "type"
+                    let (sig, sig_end) = if is_single {
+                        (collapse_ws_bounded(trimmed, MAX_SIG_CHARS), i)
+                    } else {
+                        collect_multiline_until(lines, i, 123u8, 6)
+                    }
+                    let block_end = if is_single { i } else { find_brace_block_end(lines, i) }
+                    symbols.push(SymbolOutline {
+                        line_start: (i + 1).to_u32(),
+                        line_end: (block_end + 1).to_u32(),
+                        kind: move kind,
+                        name: move name,
+                        signature: move sig,
+                    })
+                    let _ = sig_end
+                }
+            }
+        }
+
+        let (delta, _) = count_braces_delta(raw)
+        brace_depth = brace_depth + delta
+        if brace_depth < 0 {
+            brace_depth = 0
+        }
+        i = i + 1
+    }
+
+    (move ns_name, move symbols, move imports)
+}
+
+priv fn extract_quoted_spec(line: str, after_pos: u64) -> str {
+    let i = after_pos
+    while i < line.len() {
+        let ch = line.byte(i)
+        if ch == 34u8 || ch == 39u8 {
+            let q = ch
+            let start = i + 1
+            let j = start
+            while j < line.len() && line.byte(j) != q {
+                j = j + 1
+            }
+            if j > start {
+                return line[start..j].clone()
+            }
+            return ""
+        }
+        i = i + 1
+    }
+    ""
+}
+
+priv fn strip_ts_modifiers(trimmed: str) -> str {
+    let s = trimmed.clone()
+    let changed = true
+    while changed {
+        changed = false
+        if s.starts_with("export ") {
+            s = s[7..s.len()].trim()
+            changed = true
+        } else if s.starts_with("default ") {
+            s = s[8..s.len()].trim()
+            changed = true
+        } else if s.starts_with("declare ") {
+            s = s[8..s.len()].trim()
+            changed = true
+        } else if s.starts_with("abstract ") {
+            s = s[9..s.len()].trim()
+            changed = true
+        } else if s.starts_with("async ") {
+            s = s[6..s.len()].trim()
+            changed = true
+        }
+    }
+    s
+}
+
+pub fn extract_tsjs_outline(text: str) -> (Vec<SymbolOutline>, Vec<str>) {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+    let lines = text.lines()
+    let brace_depth: i64 = 0
+    let in_block_comment = false
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            i = i + 1
+            continue
+        }
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("//") {
+            i = i + 1
+            continue
+        }
+
+        // Local imports / re-exports / requires
+        let from_idx = try { trimmed.find(" from ")? } catch { std.NotFound => std.u64.MAX }
+        if from_idx != std.u64.MAX && (trimmed.starts_with("import ") || trimmed.starts_with("export ")) {
+            let spec = extract_quoted_spec(trimmed, from_idx + 6)
+            if spec.starts_with(".") {
+                push_unique_str(mut imports, spec)
+            }
+        } else if trimmed.starts_with("import \"") || trimmed.starts_with("import '") {
+            let spec = extract_quoted_spec(trimmed, 6)
+            if spec.starts_with(".") {
+                push_unique_str(mut imports, spec)
+            }
+        } else {
+            let req_idx = try { trimmed.find("require(")? } catch { std.NotFound => std.u64.MAX }
+            if req_idx != std.u64.MAX {
+                let spec = extract_quoted_spec(trimmed, req_idx + 8)
+                if spec.starts_with(".") {
+                    push_unique_str(mut imports, spec)
+                }
+            }
+        }
+
+        if brace_depth == 0 {
+            let core = strip_ts_modifiers(trimmed)
+            let kind: str = ""
+            let name_off: u64 = 0
+            let is_single = false
+            if core.starts_with("function ") {
+                kind = "fn"
+                name_off = 9
+            } else if core.starts_with("class ") {
+                kind = "class"
+                name_off = 6
+            } else if core.starts_with("interface ") {
+                kind = "interface"
+                name_off = 10
+            } else if core.starts_with("enum ") {
+                kind = "enum"
+                name_off = 5
+            } else if core.starts_with("type ") {
+                kind = "type"
+                name_off = 5
+                is_single = true
+            } else if (core.starts_with("const ") || core.starts_with("let ")) && (trimmed.contains("=>") || trimmed.starts_with("export ")) {
+                kind = "const"
+                name_off = if core.starts_with("const ") { 6 } else { 4 }
+                is_single = !trimmed.contains("{")
+            }
+
+            if !kind.is_empty() {
+                let name = extract_first_ident(core, name_off)
+                if !name.is_empty() {
+                    let (sig, _) = if is_single {
+                        (collapse_ws_bounded(trimmed, MAX_SIG_CHARS), i)
+                    } else {
+                        collect_multiline_until(lines, i, 123u8, 4)
+                    }
+                    let block_end = if is_single { i } else { find_brace_block_end(lines, i) }
+                    symbols.push(SymbolOutline {
+                        line_start: (i + 1).to_u32(),
+                        line_end: (block_end + 1).to_u32(),
+                        kind: move kind,
+                        name: move name,
+                        signature: move sig,
+                    })
+                }
+            }
+        }
+
+        let (delta, _) = count_braces_delta(raw)
+        brace_depth = brace_depth + delta
+        if brace_depth < 0 {
+            brace_depth = 0
+        }
+        i = i + 1
+    }
+
+    (move symbols, move imports)
+}
+
+pub fn extract_markdown_outline(text: str) -> Vec<SymbolOutline> {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let lines = text.lines()
+    let in_fence = false
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence
+            continue
+        }
+        if in_fence {
+            continue
+        }
+        if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+            let level: u64 = 0
+            while level < trimmed.len() && trimmed.byte(level) == 35u8 {
+                level = level + 1
+            }
+            let title = trimmed[level..trimmed.len()].trim()
+            if !title.is_empty() {
+                symbols.push(SymbolOutline {
+                    line_start: (i + 1).to_u32(),
+                    line_end: (i + 1).to_u32(),
+                    kind: "heading",
+                    name: collapse_ws_bounded(title, 80),
+                    signature: collapse_ws_bounded(trimmed, MAX_SIG_CHARS),
+                })
+            }
+        }
+    }
+    symbols
+}
+
+pub fn extract_toml_outline(text: str) -> Vec<SymbolOutline> {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let trimmed = lines[i].trim()
+        if trimmed.starts_with("[") && trimmed.ends_with("]") && trimmed.len() >= 3 {
+            let inner = trimmed.replace("[", "").replace("]", "").trim()
+            if !inner.is_empty() {
+                symbols.push(SymbolOutline {
+                    line_start: (i + 1).to_u32(),
+                    line_end: (i + 1).to_u32(),
+                    kind: "section",
+                    name: move inner,
+                    signature: collapse_ws_bounded(trimmed, MAX_SIG_CHARS),
+                })
+            }
+        }
+    }
+    symbols
+}
+
+priv fn count_lines_fast(data: [u8]) -> u64 {
+    if data.len == 0 {
+        return 0
+    }
+    let count: u64 = 1
+    for i in 0..data.len {
+        if data[i] == 10u8 {
+            count = count + 1
+        }
+    }
+    if data[data.len - 1] == 10u8 {
+        count - 1
+    } else {
+        count
+    }
+}
+
+priv fn build_sym_index_text(symbols: Vec<SymbolOutline>) -> str {
+    if symbols.is_empty() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(symbols.len() * 18)
+    for i in 0..symbols.len() {
+        if i > 0 {
+            b.push_byte(32u8)
+        }
+        b.push_str(symbols[i].name)
+    }
+    b.to_str() ?? ""
+}
+
+priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u64, raw: [u8]) -> IndexedFile {
+    let content_hash = std.hash.xxh64(raw, 0x243f6a8885a308d3u64)
+    let line_count = count_lines_fast(raw)
+    let text = std.text.from_utf8_lossy(raw)
+    let ns_name: str = ""
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+
+    if lang == LANG_PYTHON {
+        let (s, imps) = extract_python_outline(rel_path, text)
+        symbols = move s
+        imports = move imps
+    } else if lang == LANG_BLOOD {
+        let (ns, s, imps) = extract_blood_outline(text)
+        ns_name = move ns
+        symbols = move s
+        imports = move imps
+    } else if lang == LANG_TSJS {
+        let (s, imps) = extract_tsjs_outline(text)
+        symbols = move s
+        imports = move imps
+    } else if lang == LANG_MARKDOWN {
+        symbols = extract_markdown_outline(text)
+    } else if lang == LANG_TOML {
+        symbols = extract_toml_outline(text)
+    }
+
+    let sym_idx = build_sym_index_text(symbols)
+    IndexedFile {
+        rel_path: rel_path.clone(),
+        lang: lang,
+        mtime_ns: mtime_ns,
+        size_bytes: size_bytes,
+        line_count: line_count,
+        content_hash: content_hash,
+        is_test: is_test_path(rel_path),
+        namespace_name: move ns_name,
+        sym_index_text: move sym_idx,
+        detail_offset: 0u32,
+        detail_len: 0u32,
+        detail_loaded: true,
+        symbols: move symbols,
+        imports: move imports,
+    }
+}
+
+// ============================================================================
+// Binary Cache Load / Save v3 (2-section lazy-symbol layout for <15 ms warm)
+// ============================================================================
+
+priv fn repo_cache_paths(cache_dir: str, repo_abs: str) -> (str, str) {
+    let h = std.hash.xxh64(std.bytes.of_str(repo_abs).view_of(), 0x9e3779b97f4a7c15u64)
+    let dir = std.path.join(cache_dir, "repos")
+    let tag = bcomp.read_cache.hex_u64(h)
+    (std.path.join(dir, "repo_${tag}.idx"), std.path.join(dir, "repo_${tag}.det"))
+}
+
+priv fn encode_file_detail(symbols: Vec<SymbolOutline>, imports: Vec<str>, mut out: std.bytes.Bytes) {
+    out.push_u32_le(symbols.len().to_u32())
+    for s in 0..symbols.len() {
+        let sym = symbols[s]
+        out.push_u32_le(sym.line_start)
+        out.push_u32_le(sym.line_end)
+        push_len_str(mut out, sym.kind)
+        push_len_str(mut out, sym.name)
+        push_len_str(mut out, sym.signature)
+    }
+    out.push_u32_le(imports.len().to_u32())
+    for m in 0..imports.len() {
+        push_len_str(mut out, imports[m])
+    }
+}
+
+priv fn decode_file_detail_slice(slice: [u8]) -> (Vec<SymbolOutline>, Vec<str>) {
+    if slice.len < 4 {
+        return (Vec.new(), Vec.new())
+    }
+    let pos: u64 = 0
+    let .Some(sym_count32) = read_u32_le(slice, pos) else { return (Vec.new(), Vec.new()) }
+    pos = pos + 4
+    let sym_count = sym_count32.to_u64()
+    let symbols: Vec<SymbolOutline> = Vec.with_capacity(sym_count)
+    for _ in 0..sym_count {
+        let .Some(ls) = read_u32_le(slice, pos) else { return (Vec.new(), Vec.new()) }
+        let .Some(le) = read_u32_le(slice, pos + 4) else { return (Vec.new(), Vec.new()) }
+        pos = pos + 8
+        let .Some(kind) = read_len_str(slice, mut pos) else { return (Vec.new(), Vec.new()) }
+        let .Some(name) = read_len_str(slice, mut pos) else { return (Vec.new(), Vec.new()) }
+        let .Some(sig) = read_len_str(slice, mut pos) else { return (Vec.new(), Vec.new()) }
+        symbols.push(SymbolOutline {
+            line_start: ls,
+            line_end: le,
+            kind: move kind,
+            name: move name,
+            signature: move sig,
+        })
+    }
+    let .Some(imp_count32) = read_u32_le(slice, pos) else { return (move symbols, Vec.new()) }
+    pos = pos + 4
+    let imp_count = imp_count32.to_u64()
+    let imports: Vec<str> = Vec.with_capacity(imp_count)
+    for _ in 0..imp_count {
+        let .Some(imp) = read_len_str(slice, mut pos) else { return (move symbols, move imports) }
+        imports.push(move imp)
+    }
+    (move symbols, move imports)
+}
+
+priv fn decode_file_detail(blob: [u8], offset: u32, length: u32) -> (Vec<SymbolOutline>, Vec<str>) {
+    let off = offset.to_u64()
+    let len = length.to_u64()
+    if len == 0 || off + len > blob.len {
+        return (Vec.new(), Vec.new())
+    }
+    decode_file_detail_slice(blob[off..off + len])
+}
+
+priv fn read_detail_range_fd(fd: std.os.Fd, offset: u32, length: u32) -> Vec<SymbolOutline> needs { std.sys.Fs } {
+    let len = length.to_u64()
+    if len == 0 {
+        return Vec.new()
+    }
+    let raw = try {
+        std.sys.Fs.read_exact_at(fd, offset.to_u64(), len)?
+    } catch {
+        std.sys.IoError { .. } => return Vec.new()
+    }
+    let (syms, _) = decode_file_detail_slice(raw.view_of())
+    syms
+}
+
+priv fn load_target_symbols_batch(
+    det_path: str,
+    files: Vec<IndexedFile>,
+    target_indices: Vec<u64>,
+) -> Vec<Vec<SymbolOutline>> needs { std.sys.Fs } {
+    let out: Vec<Vec<SymbolOutline>> = Vec.with_capacity(target_indices.len())
+    let need_det = for t in 0..target_indices.len() {
+        if !files[target_indices[t]].detail_loaded {
+            break true
+        }
+    } else {
+        false
+    }
+    if !need_det || det_path.is_empty() {
+        for _ in 0..target_indices.len() {
+            out.push(Vec.new())
+        }
+        return out
+    }
+    let fd_res = try {
+        let fd = std.sys.Fs.open(det_path, std.sys.OpenHow.Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        for t in 0..target_indices.len() {
+            let f = files[target_indices[t]]
+            if f.detail_loaded {
+                out.push(Vec.new())
+            } else {
+                out.push(read_detail_range_fd(fd, f.detail_offset, f.detail_len))
+            }
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !fd_res {
+        while out.len() < target_indices.len() {
+            out.push(Vec.new())
+        }
+    }
+    out
+}
+
+priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(idx_path) ?? false) || !(std.sys.Fs.exists(det_path) ?? false) {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read(idx_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let data = raw.view_of()
+    if data.len < 12 {
+        return .None
+    }
+    if data[0] != PACK_MAGIC_0 || data[1] != PACK_MAGIC_1 || data[2] != PACK_MAGIC_2 || data[3] != PACK_MAGIC_3 {
+        return .None
+    }
+    let .Some(ver) = read_u32_le(data, 4) else { return .None }
+    if ver != PACK_CACHE_VERSION {
+        return .None
+    }
+
+    let pos: u64 = 8
+    let .Some(head_sha) = read_len_str(data, mut pos) else { return .None }
+
+    // Dirs
+    let .Some(dir_count32) = read_u32_le(data, pos) else { return .None }
+    pos = pos + 4
+    let dir_count = dir_count32.to_u64()
+    let dirs: Vec<DirStamp> = Vec.with_capacity(dir_count)
+    for _ in 0..dir_count {
+        let .Some(rel_dir) = read_len_str(data, mut pos) else { return .None }
+        let .Some(mt_u) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        dirs.push(DirStamp { rel_dir: move rel_dir, mtime_ns: mt_u.to_i64() })
+    }
+
+    // Files (compact headers only — symbols/imports live in .det and are pread lazily!)
+    let .Some(file_count32) = read_u32_le(data, pos) else { return .None }
+    pos = pos + 4
+    let file_count = file_count32.to_u64()
+    let files: Vec<IndexedFile> = Vec.with_capacity(file_count)
+    for _ in 0..file_count {
+        let .Some(rel_path) = read_len_str(data, mut pos) else { return .None }
+        if pos + 2 > data.len { return .None }
+        let lang = data[pos]
+        let is_test = data[pos + 1] != 0u8
+        pos = pos + 2
+        let .Some(mt_u) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        let .Some(size_bytes) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        let .Some(line_count) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        let .Some(content_hash) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        let .Some(ns_name) = read_len_str(data, mut pos) else { return .None }
+        let .Some(sym_idx) = read_len_str(data, mut pos) else { return .None }
+        let .Some(det_off) = read_u32_le(data, pos) else { return .None }
+        let .Some(det_len) = read_u32_le(data, pos + 4) else { return .None }
+        pos = pos + 8
+
+        files.push(IndexedFile {
+            rel_path: move rel_path,
+            lang: lang,
+            mtime_ns: mt_u.to_i64(),
+            size_bytes: size_bytes,
+            line_count: line_count,
+            content_hash: content_hash,
+            is_test: is_test,
+            namespace_name: move ns_name,
+            sym_index_text: move sym_idx,
+            detail_offset: det_off,
+            detail_len: det_len,
+            detail_loaded: false,
+            symbols: Vec.new(),
+            imports: Vec.new(),
+        })
+    }
+
+    // Adjacency lists (callees & callers)
+    let callees: Vec<Vec<u64>> = Vec.with_capacity(file_count)
+    for _ in 0..file_count {
+        let .Some(ec32) = read_u32_le(data, pos) else { return .None }
+        pos = pos + 4
+        let ec = ec32.to_u64()
+        let edges: Vec<u64> = Vec.with_capacity(ec)
+        for _ in 0..ec {
+            let .Some(t32) = read_u32_le(data, pos) else { return .None }
+            pos = pos + 4
+            edges.push(t32.to_u64())
+        }
+        callees.push(move edges)
+    }
+
+    let callers: Vec<Vec<u64>> = Vec.with_capacity(file_count)
+    for _ in 0..file_count {
+        let .Some(ec32) = read_u32_le(data, pos) else { return .None }
+        pos = pos + 4
+        let ec = ec32.to_u64()
+        let edges: Vec<u64> = Vec.with_capacity(ec)
+        for _ in 0..ec {
+            let .Some(t32) = read_u32_le(data, pos) else { return .None }
+            pos = pos + 4
+            edges.push(t32.to_u64())
+        }
+        callers.push(move edges)
+    }
+
+    // Commits
+    let .Some(commit_count32) = read_u32_le(data, pos) else { return .None }
+    pos = pos + 4
+    let commit_count = commit_count32.to_u64()
+    let commits: Vec<CommitSummary> = Vec.with_capacity(commit_count)
+    for _ in 0..commit_count {
+        let .Some(hash) = read_len_str(data, mut pos) else { return .None }
+        let .Some(subject) = read_len_str(data, mut pos) else { return .None }
+        let .Some(cf_count32) = read_u32_le(data, pos) else { return .None }
+        pos = pos + 4
+        let cf_count = cf_count32.to_u64()
+        let cfiles: Vec<str> = Vec.with_capacity(cf_count)
+        for _ in 0..cf_count {
+            let .Some(cf) = read_len_str(data, mut pos) else { return .None }
+            cfiles.push(move cf)
+        }
+        commits.push(CommitSummary {
+            hash: move hash,
+            subject: move subject,
+            files: move cfiles,
+        })
+    }
+
+    .Some(RepoCache {
+        head_sha: move head_sha,
+        dirs: move dirs,
+        files: move files,
+        callees: move callees,
+        callers: move callers,
+        commits: move commits,
+        detail_path: det_path.clone(),
+    })
+}
+
+priv fn write_file_atomic(path: str, payload: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
+    let tmp_path = "${path}.tmp.${std.time.wall_ns().to_u64()}"
+    let wrote_tmp = try {
+        std.sys.Fs.write(tmp_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote_tmp {
+        let renamed = try {
+            std.sys.Fs.rename(tmp_path, path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !renamed {
+            let _ = try {
+                std.sys.Fs.write(path, payload)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+    let parent_dir = std.path.parent(idx_path) ?? "."
+    if !parent_dir.is_empty() && parent_dir != "." {
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return
+        }
+    }
+
+    // Build .det detail blob first so every file has exact (offset, len)
+    let blob = std.bytes.Bytes.with_capacity(4096 + cache.files.len() * 192)
+    let offsets: Vec<u32> = Vec.with_capacity(cache.files.len())
+    let lengths: Vec<u32> = Vec.with_capacity(cache.files.len())
+
+    for i in 0..cache.files.len() {
+        let f = cache.files[i]
+        let start = blob.len().to_u32()
+        if f.detail_loaded {
+            encode_file_detail(f.symbols, f.imports, mut blob)
+        } else {
+            let off = f.detail_offset.to_u64()
+            let len = f.detail_len.to_u64()
+            if len > 0 && off + len <= old_blob.len {
+                blob.push_bytes(old_blob[off..off + len])
+            }
+        }
+        let end = blob.len().to_u32()
+        offsets.push(start)
+        lengths.push(end - start)
+    }
+
+    let b = std.bytes.Bytes.with_capacity(4096 + cache.files.len() * 96)
+    b.push_byte(PACK_MAGIC_0)
+    b.push_byte(PACK_MAGIC_1)
+    b.push_byte(PACK_MAGIC_2)
+    b.push_byte(PACK_MAGIC_3)
+    b.push_u32_le(PACK_CACHE_VERSION)
+    push_len_str(mut b, cache.head_sha)
+
+    b.push_u32_le(cache.dirs.len().to_u32())
+    for i in 0..cache.dirs.len() {
+        push_len_str(mut b, cache.dirs[i].rel_dir)
+        b.push_u64_le(cache.dirs[i].mtime_ns.to_u64())
+    }
+
+    b.push_u32_le(cache.files.len().to_u32())
+    for i in 0..cache.files.len() {
+        let f = cache.files[i]
+        push_len_str(mut b, f.rel_path)
+        b.push_byte(f.lang)
+        b.push_byte(if f.is_test { 1u8 } else { 0u8 })
+        b.push_u64_le(f.mtime_ns.to_u64())
+        b.push_u64_le(f.size_bytes)
+        b.push_u64_le(f.line_count)
+        b.push_u64_le(f.content_hash)
+        push_len_str(mut b, f.namespace_name)
+        push_len_str(mut b, f.sym_index_text)
+        b.push_u32_le(offsets[i])
+        b.push_u32_le(lengths[i])
+    }
+
+    for i in 0..cache.callees.len() {
+        let es = cache.callees[i]
+        b.push_u32_le(es.len().to_u32())
+        for k in 0..es.len() {
+            b.push_u32_le(es[k].to_u32())
+        }
+    }
+    for i in 0..cache.callers.len() {
+        let es = cache.callers[i]
+        b.push_u32_le(es.len().to_u32())
+        for k in 0..es.len() {
+            b.push_u32_le(es[k].to_u32())
+        }
+    }
+
+    b.push_u32_le(cache.commits.len().to_u32())
+    for i in 0..cache.commits.len() {
+        let c = cache.commits[i]
+        push_len_str(mut b, c.hash)
+        push_len_str(mut b, c.subject)
+        b.push_u32_le(c.files.len().to_u32())
+        for k in 0..c.files.len() {
+            push_len_str(mut b, c.files[k])
+        }
+    }
+
+    write_file_atomic(det_path, std.bytes.Bytes.into_vec(move blob))
+    write_file_atomic(idx_path, std.bytes.Bytes.into_vec(move b))
+}
+
+// ============================================================================
+// Read-only Git HEAD resolution & commit index
+// ============================================================================
+
+priv fn resolve_git_dir(repo_root: str) -> str needs { std.sys.Fs } {
+    let dot_git = std.path.join(repo_root, ".git")
+    let st = try {
+        std.sys.Fs.stat(dot_git)?
+    } catch {
+        std.sys.IoError { .. } => return ""
+    }
+    if st.kind is .Dir {
+        return dot_git
+    }
+    // Worktree .git file: "gitdir: /path/to/gitdir"
+    let txt = try {
+        std.sys.Fs.read_text(dot_git)?
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => return ""
+    }
+    let first = txt.trim()
+    if first.starts_with("gitdir:") {
+        let target = first[7..first.len()].trim()
+        if target.starts_with("/") {
+            return target
+        }
+        return std.path.normalize(std.path.join(repo_root, target))
+    }
+    ""
+}
+
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        Option.Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => Option.None
+    }
+}
+
+priv fn read_git_head_sha(repo_root: str) -> str needs { std.sys.Fs } {
+    let git_dir = resolve_git_dir(repo_root)
+    if git_dir.is_empty() {
+        return ""
+    }
+    let head_path = std.path.join(git_dir, "HEAD")
+    let .Some(head_txt) = read_text_opt(head_path) else {
+        return ""
+    }
+    let line = head_txt.trim()
+    if !line.starts_with("ref:") {
+        return line
+    }
+    let ref_name = line[4..line.len()].trim()
+    let ref_path = std.path.join(git_dir, ref_name)
+    if std.sys.Fs.exists(ref_path) ?? false {
+        match read_text_opt(ref_path) {
+            .Some(sha) => {
+                let t = sha.trim()
+                if !t.is_empty() {
+                    return t
+                }
+            },
+            .None => {},
+        }
+    }
+    // Check commondir for worktrees
+    let commondir_path = std.path.join(git_dir, "commondir")
+    let common_git = if std.sys.Fs.exists(commondir_path) ?? false {
+        match read_text_opt(commondir_path) {
+            .Some(rel) => {
+                let t = rel.trim()
+                if t.is_empty() {
+                    git_dir.clone()
+                } else if t.starts_with("/") {
+                    t
+                } else {
+                    std.path.normalize(std.path.join(git_dir, t))
+                }
+            },
+            .None => git_dir.clone(),
+        }
+    } else {
+        git_dir.clone()
+    }
+
+    let common_ref = std.path.join(common_git, ref_name)
+    if std.sys.Fs.exists(common_ref) ?? false {
+        match read_text_opt(common_ref) {
+            .Some(sha) => {
+                let t = sha.trim()
+                if !t.is_empty() {
+                    return t
+                }
+            },
+            .None => {},
+        }
+    }
+
+    let packed_path = std.path.join(common_git, "packed-refs")
+    if std.sys.Fs.exists(packed_path) ?? false {
+        match read_text_opt(packed_path) {
+            .Some(packed) => {
+                let plines = packed.lines()
+                let suffix = " ${ref_name}"
+                for i in 0..plines.len() {
+                    let pl = plines[i].trim()
+                    if !pl.starts_with("#") && !pl.starts_with("^") && pl.ends_with(suffix) {
+                        let sp = try { pl.find(" ")? } catch { std.NotFound => 0 }
+                        if sp > 0 {
+                            return pl[0..sp].clone()
+                        }
+                    }
+                }
+            },
+            .None => {},
+        }
+    }
+    ref_name
+}
+
+priv fn fetch_recent_git_commits(repo_root: str) -> Vec<CommitSummary> needs { std.sys.Process } {
+    let commits: Vec<CommitSummary> = Vec.new()
+    let argv: Vec<str> = Vec.new()
+    argv.push("git")
+    argv.push("-C")
+    argv.push(repo_root.clone())
+    argv.push("log")
+    argv.push("-n")
+    argv.push(std.text.show(MAX_COMMITS_CACHED))
+    argv.push("--name-only")
+    argv.push("--format====%h\t%s")
+
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    let res = try {
+        std.sys.run_bytes(cmd, 0)?
+    } catch {
+        std.sys.IoError { .. } => return commits
+    }
+    let text = std.text.from_utf8_lossy(res.stdout.view_of())
+    let lines = text.lines()
+
+    let cur_hash: str = ""
+    let cur_subject: str = ""
+    let cur_files: Vec<str> = Vec.new()
+
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        if ln.is_empty() {
+            continue
+        }
+        if ln.starts_with("===") {
+            if !cur_hash.is_empty() {
+                commits.push(CommitSummary {
+                    hash: move cur_hash,
+                    subject: move cur_subject,
+                    files: move cur_files,
+                })
+                cur_files = Vec.new()
+            }
+            let body = ln[3..ln.len()]
+            let tab_pos = try { body.find("\t")? } catch { std.NotFound => body.len() }
+            cur_hash = body[0..tab_pos].clone()
+            cur_subject = if tab_pos + 1 < body.len() {
+                collapse_ws_bounded(body[tab_pos + 1..body.len()], 100)
+            } else {
+                ""
+            }
+        } else if !cur_hash.is_empty() {
+            cur_files.push(move ln)
+        }
+    }
+    if !cur_hash.is_empty() {
+        commits.push(CommitSummary {
+            hash: move cur_hash,
+            subject: move cur_subject,
+            files: move cur_files,
+        })
+    }
+    commits
+}
+
+// ============================================================================
+// Repo Scanner & Incremental Cache Refresh
+// ============================================================================
+
+priv fn walk_repo_dirs(
+    repo_root: str,
+    rel_dir: str,
+    mut rules: Vec<IgnoreRule>,
+    mut dirs_out: Vec<DirStamp>,
+    mut candidate_files: Vec<(str, u8)>,
+) needs { std.sys.Fs } {
+    let abs_dir = if rel_dir.is_empty() {
+        repo_root.clone()
+    } else {
+        std.path.join(repo_root, rel_dir)
+    }
+    let dir_st = try {
+        std.sys.Fs.stat(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    dirs_out.push(DirStamp {
+        rel_dir: rel_dir.clone(),
+        mtime_ns: dir_st.modified.ns,
+    })
+
+    let prev_rule_len = rules.len()
+    load_gitignore_rules(abs_dir, rel_dir, mut rules)
+
+    let entries = try {
+        std.sys.Fs.list(abs_dir)?
+    } catch {
+        std.sys.IoError { .. } => {
+            while rules.len() > prev_rule_len {
+                let _ = try { rules.pop()? } catch { std.NotFound => break }
+            }
+            return
+        }
+    }
+
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let name = e.name
+        let rel_path = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            "${rel_dir}/${name}"
+        }
+        if e.kind is .Dir {
+            if is_default_skip_dir(name) {
+                continue
+            }
+            if is_ignored(rel_path, name, true, rules) {
+                continue
+            }
+            walk_repo_dirs(repo_root, rel_path, mut rules, mut dirs_out, mut candidate_files)
+        } else if e.kind is .File {
+            let lang = detect_lang(rel_path)
+            if lang == LANG_OTHER {
+                continue
+            }
+            if is_ignored(rel_path, name, false, rules) {
+                continue
+            }
+            candidate_files.push((move rel_path, lang))
+        }
+    }
+
+    while rules.len() > prev_rule_len {
+        let _ = try { rules.pop()? } catch { std.NotFound => break }
+    }
+}
+
+priv fn dirs_unchanged(repo_root: str, dirs: Vec<DirStamp>) -> bool needs { std.sys.Fs } {
+    if dirs.is_empty() {
+        return false
+    }
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        let st_opt: Option<std.sys.Stat> = if d.rel_dir.is_empty() {
+            try { Option.Some(std.sys.Fs.stat(repo_root)?) } catch { std.sys.IoError { .. } => Option.None }
+        } else {
+            let abs = std.path.join(repo_root, d.rel_dir)
+            try { Option.Some(std.sys.Fs.stat(abs)?) } catch { std.sys.IoError { .. } => Option.None }
+        }
+        let .Some(st) = st_opt else {
+            return false
+        }
+        if !(st.kind is .Dir) || st.modified.ns != d.mtime_ns {
+            return false
+        }
+    }
+    true
+}
+
+priv fn load_or_refresh_repo_index(
+    repo_root: str,
+    cache_dir: str,
+) -> (RepoCache, str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let (idx_path, det_path) = repo_cache_paths(cache_dir, repo_root)
+    let cur_head = read_git_head_sha(repo_root)
+    let loaded = load_repo_cache(idx_path, det_path)
+
+    match loaded {
+        .Some(cache) => {
+            let structure_ok = dirs_unchanged(repo_root, cache.dirs)
+            let reparsed: u64 = 0
+            let files_dirty = false
+            let has_deletes = false
+
+            if structure_ok {
+                // Fast zero-clone warm path: stat cached files in-place; only replace changed entries
+                let file_count = cache.files.len()
+                for i in 0..file_count {
+                    let abs = "${repo_root}/${cache.files[i].rel_path}"
+                    let st_opt: Option<std.sys.Stat> = try {
+                        Option.Some(std.sys.Fs.stat(abs)?)
+                    } catch {
+                        std.sys.IoError { .. } => Option.None
+                    }
+                    let .Some(st) = st_opt else {
+                        files_dirty = true
+                        has_deletes = true
+                        continue
+                    }
+                    if st.modified.ns == cache.files[i].mtime_ns && st.len == cache.files[i].size_bytes {
+                        continue
+                    }
+                    files_dirty = true
+                    if st.len <= MAX_INDEXABLE_FILE_BYTES {
+                        let raw_opt: Option<Vec<u8>> = try {
+                            Option.Some(std.sys.Fs.read(abs)?)
+                        } catch {
+                            std.sys.IoError { .. } => Option.None
+                        }
+                        match raw_opt {
+                            .Some(raw) => {
+                                if !is_binary_bytes(raw.view_of()) {
+                                    let updated = parse_indexed_file(
+                                        cache.files[i].rel_path,
+                                        cache.files[i].lang,
+                                        st.modified.ns,
+                                        st.len,
+                                        raw.view_of(),
+                                    )
+                                    let _ = try {
+                                        let _ = std.Vec.replace(mut cache.files, i, move updated)?
+                                        true
+                                    } catch {
+                                        std.NotFound => false
+                                    }
+                                    reparsed = reparsed + 1
+                                } else {
+                                    has_deletes = true
+                                }
+                            },
+                            .None => {
+                                has_deletes = true
+                            },
+                        }
+                    } else {
+                        has_deletes = true
+                    }
+                }
+
+                let head_changed = cur_head != cache.head_sha
+                if !files_dirty && !head_changed {
+                    return (move cache, "warm", 0)
+                }
+
+                let old_blob: Vec<u8> = try {
+                    std.sys.Fs.read(det_path)?
+                } catch {
+                    std.sys.IoError { .. } => Vec.new()
+                }
+
+                if has_deletes {
+                    let kept: Vec<IndexedFile> = Vec.with_capacity(cache.files.len())
+                    for i in 0..cache.files.len() {
+                        let abs = "${repo_root}/${cache.files[i].rel_path}"
+                        if std.sys.Fs.exists(abs) ?? false {
+                            kept.push(cache.files[i].clone())
+                        }
+                    }
+                    cache.files = move kept
+                }
+
+                if files_dirty {
+                    let graph = build_dep_graph(cache.files, old_blob.view_of())
+                    cache.callees = move graph.callees
+                    cache.callers = move graph.callers
+                }
+                if head_changed {
+                    cache.commits = if cur_head.is_empty() {
+                        Vec.new()
+                    } else {
+                        fetch_recent_git_commits(repo_root)
+                    }
+                    cache.head_sha = move cur_head
+                }
+
+                save_repo_cache(idx_path, det_path, cache, old_blob.view_of())
+                // Reload offsets cleanly by keeping detail_loaded or reloading idx
+                match load_repo_cache(idx_path, det_path) {
+                    .Some(fresh) => return (move fresh, "incremental", reparsed),
+                    .None => return (move cache, "incremental", reparsed),
+                }
+            }
+
+            // Directory structure changed: re-walk dirs but reuse unchanged file entries by rel_path
+            let old_blob: Vec<u8> = try {
+                std.sys.Fs.read(det_path)?
+            } catch {
+                std.sys.IoError { .. } => Vec.new()
+            }
+            let prev_by_path: Map<str, u64> = Map.new()
+            for i in 0..cache.files.len() {
+                prev_by_path.insert(cache.files[i].rel_path.clone(), i)
+            }
+
+            let rules: Vec<IgnoreRule> = Vec.new()
+            let dirs_out: Vec<DirStamp> = Vec.new()
+            let candidates: Vec<(str, u8)> = Vec.new()
+            walk_repo_dirs(repo_root, "", mut rules, mut dirs_out, mut candidates)
+
+            let new_files: Vec<IndexedFile> = Vec.with_capacity(candidates.len())
+            for i in 0..candidates.len() {
+                let (rel_path, lang) = candidates[i]
+                let abs = "${repo_root}/${rel_path}"
+                let st = try {
+                    std.sys.Fs.stat(abs)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                if st.len > MAX_INDEXABLE_FILE_BYTES {
+                    continue
+                }
+                let reused = false
+                match prev_by_path.lookup(rel_path) {
+                    .Some(prev_idx) => {
+                        let pf = cache.files[prev_idx]
+                        if pf.mtime_ns == st.modified.ns && pf.size_bytes == st.len {
+                            new_files.push(pf.clone())
+                            reused = true
+                        }
+                    },
+                    .None => {},
+                }
+                if !reused {
+                    let raw = try {
+                        std.sys.Fs.read(abs)?
+                    } catch {
+                        std.sys.IoError { .. } => continue
+                    }
+                    if is_binary_bytes(raw.view_of()) {
+                        continue
+                    }
+                    new_files.push(parse_indexed_file(rel_path, lang, st.modified.ns, st.len, raw.view_of()))
+                    reparsed = reparsed + 1
+                }
+            }
+
+            let commits = if cur_head == cache.head_sha {
+                cache.commits
+            } else if cur_head.is_empty() {
+                Vec.new()
+            } else {
+                fetch_recent_git_commits(repo_root)
+            }
+
+            let graph = build_dep_graph(new_files, old_blob.view_of())
+            let refreshed = RepoCache {
+                head_sha: move cur_head,
+                dirs: move dirs_out,
+                files: move new_files,
+                callees: move graph.callees,
+                callers: move graph.callers,
+                commits: move commits,
+                detail_path: det_path.clone(),
+            }
+            save_repo_cache(idx_path, det_path, refreshed, old_blob.view_of())
+            match load_repo_cache(idx_path, det_path) {
+                .Some(fresh) => (move fresh, "incremental", reparsed),
+                .None => (move refreshed, "incremental", reparsed),
+            }
+        },
+        .None => {
+            // Cold build
+            let rules: Vec<IgnoreRule> = Vec.new()
+            let dirs_out: Vec<DirStamp> = Vec.new()
+            let candidates: Vec<(str, u8)> = Vec.new()
+            walk_repo_dirs(repo_root, "", mut rules, mut dirs_out, mut candidates)
+
+            let files: Vec<IndexedFile> = Vec.with_capacity(candidates.len())
+            for i in 0..candidates.len() {
+                let (rel_path, lang) = candidates[i]
+                let abs = "${repo_root}/${rel_path}"
+                let st = try {
+                    std.sys.Fs.stat(abs)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                if st.len > MAX_INDEXABLE_FILE_BYTES {
+                    continue
+                }
+                let raw = try {
+                    std.sys.Fs.read(abs)?
+                } catch {
+                    std.sys.IoError { .. } => continue
+                }
+                if is_binary_bytes(raw.view_of()) {
+                    continue
+                }
+                files.push(parse_indexed_file(rel_path, lang, st.modified.ns, st.len, raw.view_of()))
+            }
+
+            let commits = if cur_head.is_empty() {
+                Vec.new()
+            } else {
+                fetch_recent_git_commits(repo_root)
+            }
+
+            let empty_blob: Vec<u8> = Vec.new()
+            let graph = build_dep_graph(files, empty_blob.view_of())
+            let built = RepoCache {
+                head_sha: move cur_head,
+                dirs: move dirs_out,
+                files: move files,
+                callees: move graph.callees,
+                callers: move graph.callers,
+                commits: move commits,
+                detail_path: det_path.clone(),
+            }
+            let reparsed = built.files.len()
+            save_repo_cache(idx_path, det_path, built, empty_blob.view_of())
+            (move built, "cold", reparsed)
+        },
+    }
+}
+
+// ============================================================================
+// Dependency Graph (1-hop Callers / Callees) & Covering Test Discovery
+// ============================================================================
+
+priv struct DepGraph {
+    callees: Vec<Vec<u64>>,
+    callers: Vec<Vec<u64>>,
+}
+
+priv fn build_dep_graph(files: Vec<IndexedFile>, detail_blob: [u8]) -> DepGraph {
+    let n = files.len()
+    let callees: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let callers: Vec<Vec<u64>> = Vec.with_capacity(n)
+    for _ in 0..n {
+        callees.push(Vec.new())
+        callers.push(Vec.new())
+    }
+
+    let by_rel: Map<str, u64> = Map.new()
+    let by_noext: Map<str, u64> = Map.new()
+    let by_module: Map<str, u64> = Map.new()
+    let by_stem: Map<str, u64> = Map.new()
+    let stem_ambiguous: Set<str> = Set.new()
+
+    for i in 0..n {
+        let f = files[i]
+        by_rel.insert(f.rel_path.clone(), i)
+        let noext = strip_ext(f.rel_path)
+        by_noext.insert(noext.clone(), i)
+        if noext.ends_with("/__init__") {
+            let pkg = noext[0..noext.len() - 9].clone()
+            by_noext.insert(pkg.clone(), i)
+            by_module.insert(pkg.replace("/", "."), i)
+        }
+        if noext.ends_with("/index") {
+            let dir_mod = noext[0..noext.len() - 6].clone()
+            by_noext.insert(dir_mod, i)
+        }
+        let dot_mod = noext.replace("/", ".")
+        by_module.insert(dot_mod, i)
+        if !f.namespace_name.is_empty() && !f.is_test {
+            by_module.insert(f.namespace_name.clone(), i)
+        }
+        let stem = file_stem_lower(f.rel_path)
+        if !stem.is_empty() && stem != "__init__" && stem != "index" && stem != "main" {
+            if by_stem.contains(stem) {
+                let _ = stem_ambiguous.insert(move stem)
+            } else {
+                by_stem.insert(move stem, i)
+            }
+        }
+    }
+
+    for i in 0..n {
+        let f = files[i]
+        let f_dir = dirname_of(f.rel_path)
+        let decoded_imps: Vec<str> = if f.detail_loaded {
+            Vec.new()
+        } else {
+            let (_, imps) = decode_file_detail(detail_blob, f.detail_offset, f.detail_len)
+            move imps
+        }
+        let imp_len = if f.detail_loaded { f.imports.len() } else { decoded_imps.len() }
+        for m in 0..imp_len {
+            let imp = if f.detail_loaded { f.imports[m] } else { decoded_imps[m] }
+            let target_opt: Option<u64> = .None
+
+            if imp.starts_with(".") {
+                // Relative TS/JS path
+                let joined = if f_dir.is_empty() { imp.clone() } else { "${f_dir}/${imp}" }
+                let norm = std.path.normalize(joined)
+                let norm_noext = strip_ext(norm)
+                match by_rel.lookup(norm) {
+                    .Some(t) => target_opt = .Some(t),
+                    .None => match by_noext.lookup(norm_noext) {
+                        .Some(t) => target_opt = .Some(t),
+                        .None => {},
+                    },
+                }
+            } else {
+                // Exact module / path / namespace match
+                match by_module.lookup(imp) {
+                    .Some(t) => target_opt = .Some(t),
+                    .None => match by_noext.lookup(imp) {
+                        .Some(t) => target_opt = .Some(t),
+                        .None => {
+                            // Try replacing '.' with '/' or matching unique last segment
+                            let as_path = imp.replace(".", "/")
+                            match by_noext.lookup(as_path) {
+                                .Some(t) => target_opt = .Some(t),
+                                .None => {
+                                    // Try prefix with lib/ or src/
+                                    match by_noext.lookup("lib/${as_path}") {
+                                        .Some(t) => target_opt = .Some(t),
+                                        .None => match by_noext.lookup("src/${as_path}") {
+                                            .Some(t) => target_opt = .Some(t),
+                                            .None => {
+                                                // Last segment unique stem lookup
+                                                let last_seg = basename_of(as_path)
+                                                let low_seg = to_lower_ascii(last_seg)
+                                                if !stem_ambiguous.contains(low_seg) {
+                                                    match by_stem.lookup(low_seg) {
+                                                        .Some(t) => target_opt = .Some(t),
+                                                        .None => {},
+                                                    }
+                                                }
+                                            },
+                                        },
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
+            }
+
+            match target_opt {
+                .Some(t) => {
+                    if t != i && files[i].lang == files[t].lang {
+                        let _ = try {
+                            let ce = std.Vec.take(mut callees, i)?
+                            push_unique_u64(mut ce, t)
+                            let _ = std.Vec.replace(mut callees, i, move ce)?
+                            true
+                        } catch {
+                            std.NotFound => false
+                        }
+                        let _ = try {
+                            let cr = std.Vec.take(mut callers, t)?
+                            push_unique_u64(mut cr, i)
+                            let _ = std.Vec.replace(mut callers, t, move cr)?
+                            true
+                        } catch {
+                            std.NotFound => false
+                        }
+                    }
+                },
+                .None => {},
+            }
+        }
+    }
+
+    DepGraph {
+        callees: move callees,
+        callers: move callers,
+    }
+}
+
+priv fn find_covering_tests(
+    files: Vec<IndexedFile>,
+    callers: Vec<Vec<u64>>,
+    target_indices: Vec<u64>,
+) -> Vec<u64> {
+    let tests: Vec<u64> = Vec.new()
+    let target_set: Set<u64> = Set.new()
+    let target_stems: Vec<str> = Vec.new()
+    let target_namespaces: Vec<str> = Vec.new()
+
+    for k in 0..target_indices.len() {
+        let tidx = target_indices[k]
+        let _ = target_set.insert(tidx)
+        let f = files[tidx]
+        if !f.is_test {
+            let st = file_stem_lower(f.rel_path)
+            if st.len() >= 3 && st != "main" && st != "__init__" && st != "index" {
+                push_unique_str(mut target_stems, st)
+            }
+            if !f.namespace_name.is_empty() {
+                push_unique_str(mut target_namespaces, f.namespace_name)
+            }
+        }
+        // Direct test callers from import graph
+        let cs = callers[tidx]
+        for c in 0..cs.len() {
+            let cidx = cs[c]
+            if files[cidx].is_test && !target_set.contains(cidx) {
+                push_unique_u64(mut tests, cidx)
+            }
+        }
+    }
+
+    // Filename & Blood namespace matching for covering tests
+    for i in 0..files.len() {
+        if !files[i].is_test || target_set.contains(i) {
+            continue
+        }
+        let f = files[i]
+        let matched = false
+        if !f.namespace_name.is_empty() {
+            for n in 0..target_namespaces.len() {
+                if f.namespace_name == target_namespaces[n] {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if !matched {
+            let tstem = file_stem_lower(f.rel_path)
+            for s in 0..target_stems.len() {
+                let ts = target_stems[s]
+                if tstem == "test_${ts}" || tstem == "${ts}_test" || tstem == "${ts}_tests" || tstem == "${ts}.test" || tstem == "${ts}.spec" || tstem.starts_with("test_${ts}_") || tstem.contains("_${ts}_") || (ts.len() >= 5 && tstem.contains(ts)) {
+                    matched = true
+                    break
+                }
+            }
+        }
+        if matched {
+            push_unique_u64(mut tests, i)
+        }
+    }
+
+    tests
+}
+
+// ============================================================================
+// Query Tokenization & File Relevance Ranking
+// ============================================================================
+
+priv fn is_stop_word(w: str) -> bool {
+    w.len() < 2 || w == "the" || w == "and" || w == "for" || w == "with" || w == "from" || w == "that" || w == "this" || w == "into" || w == "to" || w == "in" || w == "of" || w == "on" || w == "is" || w == "are" || w == "be" || w == "or" || w == "by" || w == "at" || w == "as" || w == "it" || w == "we" || w == "an" || w == "how" || w == "does" || w == "fix" || w == "add" || w == "use" || w == "make"
+}
+
+pub fn tokenize_query(task: str) -> Vec<str> {
+    let terms: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    for i in 0..task.len() {
+        let ch = task.byte(i)
+        let is_alnum = (ch >= 97u8 && ch <= 122u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 48u8 && ch <= 57u8)
+        let is_upper = ch >= 65u8 && ch <= 90u8
+        if !is_alnum {
+            if cur.len() > 0 {
+                let tok = cur.to_str() ?? ""
+                if !is_stop_word(tok) {
+                    push_unique_str(mut terms, tok)
+                }
+                cur.clear()
+            }
+        } else {
+            // Split camelCase boundary (lower -> Upper)
+            if is_upper && cur.len() > 0 {
+                let prev_b = task.byte(i - 1)
+                if prev_b >= 97u8 && prev_b <= 122u8 {
+                    let tok = cur.to_str() ?? ""
+                    if !is_stop_word(tok) {
+                        push_unique_str(mut terms, tok)
+                    }
+                    cur.clear()
+                }
+            }
+            cur.push_byte(to_ascii_lower_byte(ch))
+        }
+    }
+    if cur.len() > 0 {
+        let tok = cur.to_str() ?? ""
+        if !is_stop_word(tok) {
+            push_unique_str(mut terms, tok)
+        }
+    }
+    terms
+}
+
+priv fn path_matches_explicit(rel_path: str, explicit_files: Vec<str>) -> bool {
+    let low_rel = to_lower_ascii(rel_path)
+    let low_base = basename_of(low_rel)
+    for i in 0..explicit_files.len() {
+        let ef = to_lower_ascii(explicit_files[i].trim())
+        if ef.is_empty() {
+            continue
+        }
+        let norm_ef = if ef.starts_with("./") { ef[2..ef.len()].clone() } else { ef }
+        if low_rel == norm_ef || low_base == norm_ef || low_rel.ends_with("/${norm_ef}") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn query_wants_tests(terms: Vec<str>) -> bool {
+    for i in 0..terms.len() {
+        let t = terms[i]
+        if t == "test" || t == "tests" || t == "pytest" || t == "unittest" || t == "spec" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn query_wants_docs(terms: Vec<str>) -> bool {
+    for i in 0..terms.len() {
+        let t = terms[i]
+        if t == "doc" || t == "docs" || t == "readme" || t == "plan" || t == "design" || t == "status" || t == "guide" || t == "markdown" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn count_ci_hits_bounded(hay: str, lower_needle: str, max_hits: u64) -> u64 {
+    let hn = hay.len()
+    let nn = lower_needle.len()
+    if nn == 0 || nn > hn {
+        return 0
+    }
+    let first = lower_needle.byte(0)
+    let limit = hn - nn + 1
+    let hits: u64 = 0
+    let i: u64 = 0
+    while i < limit {
+        if to_ascii_lower_byte(hay.byte(i)) == first {
+            let ok = for j in 1..nn {
+                if to_ascii_lower_byte(hay.byte(i + j)) != lower_needle.byte(j) {
+                    break false
+                }
+            } else {
+                true
+            }
+            if ok {
+                hits = hits + 1
+                if hits >= max_hits {
+                    return hits
+                }
+                i = i + nn
+                continue
+            }
+        }
+        i = i + 1
+    }
+    hits
+}
+
+priv fn score_file(
+    f: IndexedFile,
+    terms: Vec<str>,
+    explicit_files: Vec<str>,
+    wants_tests: bool,
+    wants_docs: bool,
+) -> u64 {
+    let explicit = !explicit_files.is_empty() && path_matches_explicit(f.rel_path, explicit_files)
+    let score: u64 = if explicit { 10000 } else { 0 }
+
+    let matched_terms: u64 = 0
+    // Find stem slice bounds without allocating
+    let base_start: u64 = 0
+    let bi = f.rel_path.len()
+    while bi > 0 {
+        if f.rel_path.byte(bi - 1) == 47u8 {
+            base_start = bi
+            break
+        }
+        bi = bi - 1
+    }
+    let stem_end = f.rel_path.len()
+    let ej = stem_end
+    while ej > base_start {
+        if f.rel_path.byte(ej - 1) == 46u8 {
+            stem_end = ej - 1
+            break
+        }
+        ej = ej - 1
+    }
+    let stem_view: view str = f.rel_path[base_start..stem_end]
+
+    for t in 0..terms.len() {
+        let q = terms[t]
+        let term_score: u64 = 0
+        if eq_ci_lower(stem_view, q) {
+            term_score = term_score + 90
+        } else if contains_ci_lower(stem_view, q) {
+            term_score = term_score + 50
+        } else if contains_ci_lower(f.rel_path, q) {
+            term_score = term_score + 25
+        }
+
+        let hits = count_ci_hits_bounded(f.sym_index_text, q, 3)
+        term_score = term_score + hits * 20
+
+        if term_score > 0 {
+            matched_terms = matched_terms + 1
+            score = score + term_score
+        }
+    }
+
+    if matched_terms > 1 {
+        score = score + matched_terms * matched_terms * 30
+    }
+
+    if !explicit && score > 0 {
+        if f.is_test && !wants_tests {
+            score = (score * 35) / 100
+        }
+        if f.lang == LANG_MARKDOWN && !wants_docs {
+            score = (score * 45) / 100
+        }
+        if f.lang == LANG_TOML && !wants_docs {
+            score = (score * 60) / 100
+        }
+    }
+
+    score
+}
+
+priv fn sort_scored_desc(mut items: Vec<ScoredIdx>, files: Vec<IndexedFile>) {
+    // Simple insertion sort for top candidates (or full sort when small); we only collect score > 0
+    items.sort_by(|a: ScoredIdx, b: ScoredIdx| -> std.Ordering {
+        if a.score > b.score {
+            std.Ordering.Less
+        } else if a.score < b.score {
+            std.Ordering.Greater
+        } else if files[a.idx].rel_path < files[b.idx].rel_path {
+            std.Ordering.Less
+        } else if files[a.idx].rel_path > files[b.idx].rel_path {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+}
+
+priv fn score_symbol_for_terms(sym: SymbolOutline, terms: Vec<str>) -> u64 {
+    let score: u64 = 0
+    for t in 0..terms.len() {
+        let q = terms[t]
+        if eq_ci_lower(sym.name, q) {
+            score = score + 50
+        } else if contains_ci_lower(sym.name, q) {
+            score = score + 25
+        } else if contains_ci_lower(sym.signature, q) {
+            score = score + 10
+        }
+    }
+    score
+}
+
+// ============================================================================
+// Hard-Budgeted Task Capsule Compiler (`bcomp pack`)
+// ============================================================================
+
+priv fn format_footer(
+    out_tokens: u64,
+    budget_tokens: u64,
+    full_target_tokens: u64,
+    savings_pct: f64,
+    target_count: u64,
+    test_count: u64,
+    commit_count: u64,
+    cache_status: str,
+    elapsed_ms: f64,
+) -> str {
+    "[bcomp pack: ${format_u64_commas(out_tokens)}/${format_u64_commas(budget_tokens)} tok | full targets: ${format_u64_commas(full_target_tokens)} tok (-${format_f64_1(savings_pct)}%) | ${target_count} files, ${test_count} tests, ${commit_count} commits | cache: ${cache_status} | ${format_f64_1(elapsed_ms)} ms]\n"
+}
+
+pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let t0 = std.perf.now_ns()
+
+    let repo_raw = if opts.repo.trim().is_empty() { "." } else { opts.repo.trim() }
+    let repo_abs = if repo_raw.starts_with("/") {
+        std.path.normalize(repo_raw)
+    } else {
+        let pwd = std.sys.Env.var("PWD") ?? ""
+        if !pwd.is_empty() {
+            std.path.normalize(std.path.join(pwd, repo_raw))
+        } else {
+            std.path.normalize(repo_raw)
+        }
+    }
+
+    let st = try {
+        std.sys.Fs.stat(repo_abs)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return PackResult {
+                ok: false,
+                error: "cannot access repo '${repo_raw}': ${std.sys.IoKind.message(kind)}",
+                target_files: Vec.new(),
+                callers_callees: Vec.new(),
+                covering_tests: Vec.new(),
+                recent_commits: Vec.new(),
+            }
+        }
+    }
+    if !(st.kind is .Dir) {
+        return PackResult {
+            ok: false,
+            error: "repo path is not a directory: '${repo_raw}'",
+            target_files: Vec.new(),
+            callers_callees: Vec.new(),
+            covering_tests: Vec.new(),
+            recent_commits: Vec.new(),
+        }
+    }
+
+    let budget = if opts.budget == 0 { DEFAULT_BUDGET_TOKENS } else { opts.budget }
+    let repo_name = basename_of(repo_abs)
+    let cache_dir = bcomp.read_cache.resolve_cache_dir(opts.cache_dir)
+
+    let (cache, cache_status, reparsed) = load_or_refresh_repo_index(repo_abs, cache_dir)
+    let indexed_count = cache.files.len()
+
+    let terms = tokenize_query(opts.task)
+    let wants_tests = query_wants_tests(terms)
+    let wants_docs = query_wants_docs(terms)
+
+    // Score all indexed files
+    let scored: Vec<ScoredIdx> = Vec.new()
+    for i in 0..indexed_count {
+        let sc = score_file(cache.files[i], terms, opts.files, wants_tests, wants_docs)
+        if sc > 0 {
+            scored.push(ScoredIdx { idx: i, score: sc })
+        }
+    }
+    sort_scored_desc(mut scored, cache.files)
+
+    // Fallback if task had no hits (e.g. empty task or generic prompt): pick top non-test code files
+    if scored.is_empty() && indexed_count > 0 {
+        let cap = std.num.min<u64>(indexed_count, 8)
+        for i in 0..indexed_count {
+            if !cache.files[i].is_test && scored.len() < cap {
+                scored.push(ScoredIdx { idx: i, score: 1 })
+            }
+        }
+        if scored.is_empty() {
+            for i in 0..cap {
+                scored.push(ScoredIdx { idx: i, score: 1 })
+            }
+        }
+    }
+
+    // Select top candidate target files (up to 12)
+    let max_targets: u64 = 12
+    let target_indices: Vec<u64> = Vec.new()
+    let target_scores: Vec<u64> = Vec.new()
+    let limit_t = std.num.min<u64>(scored.len(), max_targets)
+    for i in 0..limit_t {
+        target_indices.push(scored[i].idx)
+        target_scores.push(scored[i].score)
+    }
+
+    // Use cached dependency graph to discover 1-hop callers/callees + covering tests
+    let target_set: Set<u64> = Set.new()
+    for i in 0..target_indices.len() {
+        let _ = target_set.insert(target_indices[i])
+    }
+
+    let covering_test_idxs = find_covering_tests(cache.files, cache.callers, target_indices)
+    let test_set: Set<u64> = Set.new()
+    for i in 0..covering_test_idxs.len() {
+        let _ = test_set.insert(covering_test_idxs[i])
+    }
+
+    let neighbor_lines: Vec<str> = Vec.new()
+    let neighbor_paths: Vec<str> = Vec.new()
+    let seen_neighbor: Set<u64> = Set.new()
+    for i in 0..target_indices.len() {
+        let tidx = target_indices[i]
+        let tpath = cache.files[tidx].rel_path
+        // Direct callees (imports)
+        let ce = cache.callees[tidx]
+        for k in 0..ce.len() {
+            let nidx = ce[k]
+            if !target_set.contains(nidx) && !test_set.contains(nidx) && !seen_neighbor.contains(nidx) && neighbor_lines.len() < 16 {
+                let _ = seen_neighbor.insert(nidx)
+                let np = cache.files[nidx].rel_path
+                neighbor_paths.push(np.clone())
+                neighbor_lines.push("- ${np} (imported by ${tpath}, ${cache.files[nidx].line_count}L)\n")
+            }
+        }
+        // Direct callers (dependents)
+        let cr = cache.callers[tidx]
+        for k in 0..cr.len() {
+            let nidx = cr[k]
+            if !target_set.contains(nidx) && !test_set.contains(nidx) && !seen_neighbor.contains(nidx) && neighbor_lines.len() < 16 {
+                let _ = seen_neighbor.insert(nidx)
+                let np = cache.files[nidx].rel_path
+                neighbor_paths.push(np.clone())
+                neighbor_lines.push("- ${np} (imports ${tpath}, ${cache.files[nidx].line_count}L)\n")
+            }
+        }
+    }
+
+    let covering_test_paths: Vec<str> = Vec.new()
+    for i in 0..std.num.min<u64>(covering_test_idxs.len(), 12) {
+        covering_test_paths.push(cache.files[covering_test_idxs[i]].rel_path.clone())
+    }
+
+    // Recent commits touching ranked target files (or covering tests/neighbors)
+    let relevant_paths: Set<str> = Set.new()
+    for i in 0..target_indices.len() {
+        let _ = relevant_paths.insert(cache.files[target_indices[i]].rel_path.clone())
+    }
+    let matched_commits: Vec<PackedCommit> = Vec.new()
+    for i in 0..cache.commits.len() {
+        if matched_commits.len() >= 5 {
+            break
+        }
+        let c = cache.commits[i]
+        let hits = for k in 0..c.files.len() {
+            if relevant_paths.contains(c.files[k]) {
+                break true
+            }
+        } else {
+            false
+        }
+        if hits {
+            matched_commits.push(PackedCommit {
+                hash: c.hash.clone(),
+                subject: c.subject.clone(),
+            })
+        }
+    }
+
+    // Strict byte budget: est_tokens(bytes) = (bytes + 3) / 4 <= budget iff bytes <= budget * 4
+    let max_bytes: u64 = budget * 4
+    let footer_reserve: u64 = if max_bytes > 220 { 190 } else { 0 }
+    let body_cap: u64 = if max_bytes > footer_reserve { max_bytes - footer_reserve } else { max_bytes }
+
+    // Pre-build Priority 2 (neighbors + covering tests) & Priority 3 (recent commits) blocks
+    let p2_buf = std.bytes.Bytes.new()
+    let included_neighbors: Vec<str> = Vec.new()
+    let included_tests: Vec<str> = Vec.new()
+    let p2_cap = if budget >= 400 { (body_cap * 22) / 100 } else { 0 }
+    if p2_cap > 40 && (!neighbor_lines.is_empty() || !covering_test_paths.is_empty()) {
+        if !neighbor_lines.is_empty() {
+            let hdr = "\n## Direct Callers / Callees\n"
+            if p2_buf.len() + hdr.len() < p2_cap {
+                p2_buf.push_str(hdr)
+                for i in 0..neighbor_lines.len() {
+                    let ln = neighbor_lines[i]
+                    if p2_buf.len() + ln.len() <= p2_cap {
+                        p2_buf.push_str(ln)
+                        included_neighbors.push(neighbor_paths[i].clone())
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+        if !covering_test_paths.is_empty() {
+            let hdr = "\n## Covering Tests\n"
+            if p2_buf.len() + hdr.len() < p2_cap {
+                p2_buf.push_str(hdr)
+                for i in 0..covering_test_paths.len() {
+                    let ln = "- ${covering_test_paths[i]}\n"
+                    if p2_buf.len() + ln.len() <= p2_cap {
+                        p2_buf.push_str(ln)
+                        included_tests.push(covering_test_paths[i].clone())
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let p2_str = p2_buf.to_str() ?? ""
+
+    let p3_buf = std.bytes.Bytes.new()
+    let included_commits: Vec<PackedCommit> = Vec.new()
+    let p3_cap = if budget >= 400 { (body_cap * 10) / 100 } else { 0 }
+    if p3_cap > 40 && !matched_commits.is_empty() {
+        let hdr = "\n## Recent Commits\n"
+        if p3_buf.len() + hdr.len() < p3_cap {
+            p3_buf.push_str(hdr)
+            for i in 0..matched_commits.len() {
+                let c = matched_commits[i]
+                let ln = "- ${c.hash} ${c.subject}\n"
+                if p3_buf.len() + ln.len() <= p3_cap {
+                    p3_buf.push_str(ln)
+                    included_commits.push(c.clone())
+                } else {
+                    break
+                }
+            }
+        }
+    }
+    let p3_str = p3_buf.to_str() ?? ""
+
+    // Priority 1 gets all remaining body budget after header + actual P2 + actual P3!
+    let out = std.bytes.Bytes.with_capacity(std.num.min<u64>(max_bytes, 32768))
+    let header_line = "# Task Capsule: ${repo_name} (budget: ${budget} tok, indexed: ${indexed_count} files)\nTask: ${collapse_ws_bounded(opts.task, 120)}\n"
+    if header_line.len() <= body_cap {
+        out.push_str(header_line)
+    } else if body_cap > 0 {
+        let cut = header_line.floor_char_boundary(body_cap)
+        out.push_str(header_line[0..cut])
+    }
+
+    let p1_limit = if body_cap > p2_str.len() + p3_str.len() {
+        body_cap - p2_str.len() - p3_str.len()
+    } else {
+        body_cap
+    }
+
+    let packed_targets: Vec<PackedFileInfo> = Vec.new()
+    let full_target_tokens: u64 = 0
+
+    let p1_hdr = "\n## Target Outlines\n"
+    if out.len() + p1_hdr.len() <= p1_limit {
+        out.push_str(p1_hdr)
+    }
+
+    // Batch-pread symbols ONLY for the selected target files (<= 12 tiny preads on one fd!)
+    let preloaded_target_syms = load_target_symbols_batch(cache.detail_path, cache.files, target_indices)
+
+    for t in 0..target_indices.len() {
+        let tidx = target_indices[t]
+        let f = cache.files[tidx]
+        let full_tok = bcomp.filter.est_tokens(f.size_bytes)
+
+        let file_hdr = "\n### ${f.rel_path} (${f.line_count}L, ~${full_tok} tok)\n"
+        if out.len() + file_hdr.len() > p1_limit {
+            break
+        }
+        out.push_str(file_hdr)
+        full_target_tokens = full_target_tokens + full_tok
+
+        // Compact local imports summary if resolved callees exist
+        let ce = cache.callees[tidx]
+        if !ce.is_empty() {
+            let imp_b = std.bytes.Bytes.new()
+            imp_b.push_str("imports: ")
+            let shown_imps = std.num.min<u64>(ce.len(), 5)
+            for k in 0..shown_imps {
+                if k > 0 { imp_b.push_str(", ") }
+                imp_b.push_str(cache.files[ce[k]].rel_path)
+            }
+            if ce.len() > shown_imps {
+                imp_b.push_str(" (+${ce.len() - shown_imps})")
+            }
+            imp_b.push_byte(10u8)
+            let imp_line = imp_b.to_str() ?? ""
+            if out.len() + imp_line.len() <= p1_limit {
+                out.push_str(imp_line)
+            }
+        }
+
+        let lazy_syms = preloaded_target_syms[t]
+        let total_syms = if f.detail_loaded { f.symbols.len() } else { lazy_syms.len() }
+        let sym_included: u64 = 0
+        if total_syms == 0 {
+            let note = "(no top-level symbols extracted)\n"
+            if out.len() + note.len() <= p1_limit {
+                out.push_str(note)
+            }
+        } else {
+            // Decide per-file cap so top files don't starve #2/#3 target files
+            let files_left = target_indices.len() - t
+            let rem_for_p1 = if p1_limit > out.len() { p1_limit - out.len() } else { 0 }
+            let file_budget = if files_left <= 1 {
+                rem_for_p1
+            } else {
+                let share = (rem_for_p1 * 60) / 100
+                std.num.max<u64>(share, std.num.min<u64>(rem_for_p1, 900))
+            }
+            let file_start_len = out.len()
+
+            // First emit matching symbols if there are many symbols (>25), else preserve source order
+            let emitted_mask: Vec<bool> = Vec.filled<bool>(total_syms, false)
+            if total_syms > 25 && !terms.is_empty() {
+                for s in 0..total_syms {
+                    let sym = if f.detail_loaded { f.symbols[s] } else { lazy_syms[s] }
+                    if score_symbol_for_terms(sym, terms) > 0 {
+                        let ln = "  L${sym.line_start}-${sym.line_end} ${sym.signature}\n"
+                        if out.len() + ln.len() <= p1_limit && (out.len() - file_start_len) + ln.len() <= file_budget {
+                            out.push_str(ln)
+                            let _ = try {
+                                let _ = std.Vec.replace(mut emitted_mask, s, true)?
+                                true
+                            } catch {
+                                std.NotFound => false
+                            }
+                            sym_included = sym_included + 1
+                        }
+                    }
+                }
+            }
+            for s in 0..total_syms {
+                if emitted_mask[s] {
+                    continue
+                }
+                let sym = if f.detail_loaded { f.symbols[s] } else { lazy_syms[s] }
+                let ln = "  L${sym.line_start}-${sym.line_end} ${sym.signature}\n"
+                if out.len() + ln.len() <= p1_limit && (out.len() - file_start_len) + ln.len() <= file_budget {
+                    out.push_str(ln)
+                    sym_included = sym_included + 1
+                } else {
+                    break
+                }
+            }
+            if sym_included < total_syms {
+                let omitted = total_syms - sym_included
+                let more = "  ... (+${omitted} more symbols)\n"
+                if out.len() + more.len() <= p1_limit {
+                    out.push_str(more)
+                }
+            }
+        }
+
+        packed_targets.push(PackedFileInfo {
+            path: f.rel_path.clone(),
+            lines: f.line_count,
+            full_tokens: full_tok,
+            score: target_scores[t],
+            symbols_included: sym_included,
+            symbols_total: total_syms,
+        })
+    }
+
+    // Append Priority 2 & Priority 3 within body_cap
+    if !p2_str.is_empty() && out.len() + p2_str.len() <= body_cap {
+        out.push_str(p2_str)
+    } else if !p2_str.is_empty() && budget < 400 {
+        included_neighbors = Vec.new()
+        included_tests = Vec.new()
+    }
+    if !p3_str.is_empty() && out.len() + p3_str.len() <= body_cap {
+        out.push_str(p3_str)
+    } else if !p3_str.is_empty() && budget < 400 {
+        included_commits = Vec.new()
+    }
+
+    let elapsed_ns = std.perf.now_ns() - t0
+    let elapsed_ms = elapsed_ns.to_f64() / 1000000.0
+
+    // Compute exact footer and verify final output NEVER exceeds budget tokens
+    let prelim_body = out.to_str() ?? ""
+    let est_with_footer = bcomp.filter.est_tokens(prelim_body.len() + 140)
+    let savings_pct = if full_target_tokens > 0 && est_with_footer < full_target_tokens {
+        ((full_target_tokens - est_with_footer).to_f64() * 100.0) / full_target_tokens.to_f64()
+    } else {
+        0.0
+    }
+
+    let footer = format_footer(
+        est_with_footer,
+        budget,
+        full_target_tokens,
+        savings_pct,
+        packed_targets.len(),
+        included_tests.len(),
+        included_commits.len(),
+        cache_status,
+        elapsed_ms,
+    )
+
+    // Recompute exact token count with actual footer length (1 refinement pass)
+    let total_bytes = prelim_body.len() + 1 + footer.len()
+    let final_body = if total_bytes <= max_bytes {
+        prelim_body
+    } else if max_bytes > footer.len() + 1 {
+        let keep = prelim_body.floor_char_boundary(max_bytes - footer.len() - 1)
+        prelim_body[0..keep].clone()
+    } else {
+        ""
+    }
+
+    let exact_tok = bcomp.filter.est_tokens(final_body.len() + 1 + footer.len())
+    let exact_savings = if full_target_tokens > 0 && exact_tok < full_target_tokens {
+        ((full_target_tokens - exact_tok).to_f64() * 100.0) / full_target_tokens.to_f64()
+    } else {
+        0.0
+    }
+    let exact_footer = format_footer(
+        exact_tok,
+        budget,
+        full_target_tokens,
+        exact_savings,
+        packed_targets.len(),
+        included_tests.len(),
+        included_commits.len(),
+        cache_status,
+        elapsed_ms,
+    )
+
+    let capsule = if final_body.is_empty() {
+        if exact_footer.len() <= max_bytes {
+            exact_footer
+        } else {
+            let cut = exact_footer.floor_char_boundary(max_bytes)
+            exact_footer[0..cut].clone()
+        }
+    } else {
+        let combined = "${final_body}\n${exact_footer}"
+        if combined.len() <= max_bytes {
+            combined
+        } else {
+            let over = combined.len() - max_bytes
+            if final_body.len() > over + 1 {
+                let keep = final_body.floor_char_boundary(final_body.len() - over)
+                "${final_body[0..keep]}\n${exact_footer}"
+            } else {
+                let cut = combined.floor_char_boundary(max_bytes)
+                combined[0..cut].clone()
+            }
+        }
+    }
+
+    let actual_out_tokens = bcomp.filter.est_tokens(capsule.len())
+    let final_savings = if full_target_tokens > 0 && actual_out_tokens < full_target_tokens {
+        ((full_target_tokens - actual_out_tokens).to_f64() * 100.0) / full_target_tokens.to_f64()
+    } else {
+        0.0
+    }
+
+    PackResult {
+        ok: true,
+        error: "",
+        repo_name: move repo_name,
+        task: opts.task.clone(),
+        budget_tokens: budget,
+        output_tokens: actual_out_tokens,
+        full_target_tokens: full_target_tokens,
+        savings_pct: final_savings,
+        indexed_files: indexed_count,
+        reparsed_files: reparsed,
+        cache_status: move cache_status,
+        elapsed_ms: elapsed_ms,
+        target_files: move packed_targets,
+        callers_callees: move included_neighbors,
+        covering_tests: move included_tests,
+        recent_commits: move included_commits,
+        capsule: move capsule,
+    }
+}
+
+pub fn format_json_result(res: PackResult) -> str {
+    std.json.encode(res)
+}

@@ -1,0 +1,411 @@
+namespace bcomp.pack_tests
+
+priv fn has_symbol_name(syms: Vec<bcomp.pack.SymbolOutline>, name: str) -> bool {
+    for i in 0..syms.len() {
+        if syms[i].name == name {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_str(items: Vec<str>, needle: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == needle {
+            return true
+        }
+    }
+    false
+}
+
+test "python_outline_and_imports_extraction" {
+    let src = "\"\"\"Module doc.\nclass FakeInDoc:\n    pass\n\"\"\"\nimport os\nfrom lib.lock_mgr import acquire_lock, release_lock\nfrom .helpers import claim_slot\n\nclass LaneHandoff:\n    def __init__(self, slug: str):\n        self.slug = slug\n\n    async def claim_lane(\n        self,\n        owner: str,\n    ) -> bool:\n        return True\n\ndef release_all(timeout: int = 30) -> None:\n    pass\n"
+    let (syms, imps) = bcomp.pack.extract_python_outline("lib/handoff.py", src)
+    assert(has_symbol_name(syms, "LaneHandoff"))
+    assert(has_symbol_name(syms, "LaneHandoff.__init__"))
+    assert(has_symbol_name(syms, "LaneHandoff.claim_lane"))
+    assert(has_symbol_name(syms, "release_all"))
+    assert(!has_symbol_name(syms, "FakeInDoc"))
+    assert(has_str(imps, "lib.lock_mgr"))
+    assert(has_str(imps, "lib/helpers"))
+
+    // Verify line ranges and that full body is not dumped into signatures
+    for i in 0..syms.len() {
+        assert(syms[i].line_start >= 1u32)
+        assert(syms[i].line_end >= syms[i].line_start)
+        assert(!syms[i].signature.contains("return True"))
+    }
+}
+
+test "blood_outline_and_namespace_refs_extraction" {
+    let src = "namespace demo.core\n\n// helper comment\npub struct LockState {\n    pub holder: str,\n}\n\npub enum ClaimOutcome {\n    Acquired,\n    Busy,\n}\n\npub fn claim_lock(\n    state: LockState,\n) -> ClaimOutcome {\n    let _ = demo.store.persist(state)\n    ClaimOutcome.Acquired\n}\n"
+    let (ns, syms, imps) = bcomp.pack.extract_blood_outline(src)
+    assert(ns == "demo.core")
+    assert(has_symbol_name(syms, "LockState"))
+    assert(has_symbol_name(syms, "ClaimOutcome"))
+    assert(has_symbol_name(syms, "claim_lock"))
+    assert(has_str(imps, "demo.store"))
+}
+
+test "tsjs_markdown_toml_outline_extraction" {
+    let ts_src = "import { acquireLock } from './lock'\nimport type { Config } from '../types/config'\n\nexport interface HandoffPlan {\n  slug: string;\n}\n\nexport class LaneCoordinator {\n  run(): void {}\n}\n\nexport async function transferLane(slug: string): Promise<boolean> {\n  return acquireLock(slug)\n}\n"
+    let (ts_syms, ts_imps) = bcomp.pack.extract_tsjs_outline(ts_src)
+    assert(has_symbol_name(ts_syms, "HandoffPlan"))
+    assert(has_symbol_name(ts_syms, "LaneCoordinator"))
+    assert(has_symbol_name(ts_syms, "transferLane"))
+    assert(has_str(ts_imps, "./lock"))
+    assert(has_str(ts_imps, "../types/config"))
+
+    let md_src = "# Architecture\n\n```python\n# not a heading\n```\n\n## Lane Handoff\n### Lock Claim\n"
+    let md_syms = bcomp.pack.extract_markdown_outline(md_src)
+    assert(md_syms.len() == 3)
+    assert(md_syms[0].name == "Architecture")
+    assert(md_syms[1].name == "Lane Handoff")
+    assert(md_syms[2].name == "Lock Claim")
+
+    let toml_src = "[package]\nname = \"demo\"\n\n[[gates]]\nname = \"lint\"\n"
+    let toml_syms = bcomp.pack.extract_toml_outline(toml_src)
+    assert(toml_syms.len() == 2)
+    assert(toml_syms[0].name == "package")
+    assert(toml_syms[1].name == "gates")
+}
+
+test "pack_ranking_graph_gitignore_budget_and_warm_cache" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-test-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "lib"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tests"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "ignored_dir"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "node_modules"))?
+
+        // .gitignore ignores ignored_dir/ and *.generated.py
+        std.sys.write_text(std.path.join(repo, ".gitignore"), "ignored_dir/\n*.generated.py\n")?
+        std.sys.write_text(std.path.join(repo, "ignored_dir/secret.py"), "def lane_handoff_lock_claim():\n    pass\n")?
+        std.sys.write_text(std.path.join(repo, "lib/noise.generated.py"), "def lane_handoff_lock_claim():\n    pass\n")?
+        std.sys.write_text(std.path.join(repo, "node_modules/dep.js"), "export function laneHandoff() {}\n")?
+
+        // Binary file with NUL bytes must be skipped
+        let bin_bytes: Vec<u8> = Vec.new()
+        bin_bytes.push(0u8)
+        bin_bytes.push(1u8)
+        bin_bytes.push(2u8)
+        std.sys.Fs.write(std.path.join(repo, "lib/binary.py"), bin_bytes)?
+
+        // Core target + callee + caller + covering test + unrelated file
+        let lock_body = std.bytes.Bytes.new()
+        lock_body.push_str("class LockLease:\n    def __init__(self, owner: str):\n        self.owner = owner\n\n")
+        lock_body.push_str("def acquire_lock(owner: str, ttl_s: int = 60) -> LockLease:\n")
+        for i in 0..30 {
+            lock_body.push_str("    # internal lock implementation detail line ")
+            lock_body.push_u64(i)
+            lock_body.push_byte(10u8)
+        }
+        lock_body.push_str("    return LockLease(owner)\n\ndef release_lock(lease: LockLease) -> bool:\n    return True\n")
+        std.sys.write_text(std.path.join(repo, "lib/lock_claim.py"), lock_body.to_str() ?? "")?
+
+        let handoff_body = "from lib.lock_claim import acquire_lock, release_lock\n\ndef lane_handoff(slug: str, owner: str) -> bool:\n    lease = acquire_lock(owner)\n    return release_lock(lease)\n\ndef adopt_lane(slug: str) -> str:\n    return slug\n"
+        std.sys.write_text(std.path.join(repo, "lib/lane_handoff.py"), handoff_body)?
+
+        let cli_body = "from lib.lane_handoff import lane_handoff\n\ndef dispatch_cli(args: list) -> int:\n    return 0 if lane_handoff('a', 'b') else 1\n"
+        std.sys.write_text(std.path.join(repo, "lib/cli_entry.py"), cli_body)?
+
+        let test_body = "from lib.lane_handoff import lane_handoff\n\ndef test_lane_handoff_transfers_lock():\n    assert lane_handoff('demo', 'owner-1')\n"
+        std.sys.write_text(std.path.join(repo, "tests/test_lane_handoff.py"), test_body)?
+
+        let unrelated_body = "def render_chart_color(rgb: int) -> str:\n    return '#ffffff'\n"
+        std.sys.write_text(std.path.join(repo, "lib/theme.py"), unrelated_body)?
+
+        // Cold pack
+        let cold = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "lane handoff lock claim",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(cold.ok)
+        assert(cold.cache_status == "cold")
+        assert(cold.output_tokens <= 4000)
+        assert(!cold.capsule.contains("ignored_dir"))
+        assert(!cold.capsule.contains("noise.generated.py"))
+        assert(!cold.capsule.contains("node_modules"))
+        assert(cold.capsule.contains("lib/lane_handoff.py"))
+        assert(cold.capsule.contains("lib/lock_claim.py"))
+        assert(cold.capsule.contains("def lane_handoff("))
+        assert(cold.capsule.contains("def acquire_lock("))
+        assert(!cold.capsule.contains("internal lock implementation detail line 15"))
+        assert(has_str(cold.covering_tests, "tests/test_lane_handoff.py"))
+        assert(has_str(cold.callers_callees, "lib/cli_entry.py"))
+        // Read-only guarantee: no cache files written inside target repo
+        assert(!(std.sys.Fs.exists(std.path.join(repo, ".bcomp"))?))
+
+        // Warm pack (no file edits -> warm cache hit, 0 reparsed)
+        let warm = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "lane handoff lock claim",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(warm.ok)
+        assert(warm.cache_status == "warm")
+        assert(warm.reparsed_files == 0)
+        assert(warm.output_tokens <= 4000)
+
+        // Strict tiny budget enforcement (must NEVER exceed budget tokens)
+        let tight = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "lane handoff lock claim",
+            budget: 180,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(tight.ok)
+        assert(tight.output_tokens <= 180)
+        assert(bcomp.filter.est_tokens(tight.capsule.len()) <= 180)
+
+        // Explicit --files boosts requested file to #1
+        let explicit_files: Vec<str> = Vec.new()
+        explicit_files.push("lib/theme.py")
+        let forced = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "lane handoff lock claim",
+            files: move explicit_files,
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(forced.ok)
+        assert(!forced.target_files.is_empty())
+        assert(forced.target_files[0].path == "lib/theme.py")
+        assert(forced.output_tokens <= 2000)
+
+        // Modify a file on disk -> incremental refresh picks up new symbol
+        std.sys.write_text(
+            std.path.join(repo, "lib/lane_handoff.py"),
+            "${handoff_body}\ndef verify_fenced_token(tok: str) -> bool:\n    return len(tok) > 0\n",
+        )?
+        let inc = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "verify fenced token",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(inc.ok)
+        assert(inc.cache_status == "incremental")
+        assert(inc.reparsed_files >= 1)
+        assert(inc.capsule.contains("verify_fenced_token"))
+    }
+}
+
+test "read_cache_miss_hit_changed_range_and_sessions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-read-cache-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        let target = std.path.join(tmp.path(), "sample.py")
+        std.sys.write_text(target, "line 1 alpha\nline 2 beta\nline 3 gamma\nline 4 delta\n")?
+
+        // 1. First read -> MISS
+        let r1 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            cache_dir: cache_dir.clone(),
+        })
+        assert(r1.ok)
+        assert(r1.status == "MISS")
+        assert(r1.read_count == 1)
+
+        // 2. Second read of unchanged file -> HIT with skip pointer
+        let r2 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            cache_dir: cache_dir.clone(),
+        })
+        assert(r2.ok)
+        assert(r2.status == "HIT")
+        assert(r2.message.contains("HIT: unchanged since earlier read in this session"))
+        assert(r2.message.contains("skip re-reading ~"))
+        assert(r2.read_count == 2)
+
+        // 3. Separate session is isolated -> MISS
+        let r_other = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-b",
+            file: target.clone(),
+            cache_dir: cache_dir.clone(),
+        })
+        assert(r_other.ok)
+        assert(r_other.status == "MISS")
+
+        // 4. Range-specific check: L1:L2 -> MISS then HIT
+        let rng1 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            range: "1:2",
+            cache_dir: cache_dir.clone(),
+        })
+        assert(rng1.ok && rng1.status == "MISS")
+        let rng2 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            range: "1:2",
+            cache_dir: cache_dir.clone(),
+        })
+        assert(rng2.ok && rng2.status == "HIT")
+
+        // 5. Modify line 4 ONLY -> whole file is CHANGED, while range 1:2 is STILL HIT!
+        std.sys.write_text(target, "line 1 alpha\nline 2 beta\nline 3 gamma\nline 4 MODIFIED\n")?
+        let r3 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            cache_dir: cache_dir.clone(),
+        })
+        assert(r3.ok)
+        assert(r3.status == "CHANGED")
+
+        let rng3 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            range: "1:2",
+            cache_dir: cache_dir.clone(),
+        })
+        assert(rng3.ok && rng3.status == "HIT")
+
+        // 6. Reading whole file again after CHANGED update -> HIT
+        let r4 = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: "sess-a",
+            file: target.clone(),
+            cache_dir: cache_dir.clone(),
+        })
+        assert(r4.ok && r4.status == "HIT")
+    }
+}
+
+test "mcp_jsonrpc_roundtrip_all_tools_and_lifecycle" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-mcp-test-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+        let py_file = std.path.join(repo, "worker.py")
+        std.sys.write_text(py_file, "def claim_job(job_id: str) -> bool:\n    return True\n")?
+
+        // 1. initialize
+        let init_resp = bcomp.mcp.handle_jsonrpc_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2024-11-05\"}}",
+            cache_dir,
+        )
+        let .Some(init_s) = init_resp else { assert(false); return }
+        assert(init_s.contains("\"protocolVersion\":\"2024-11-05\""))
+        assert(init_s.contains("\"name\":\"bcomp\""))
+
+        // 2. notifications/initialized -> no response
+        let notif_resp = bcomp.mcp.handle_jsonrpc_message(
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            cache_dir,
+        )
+        assert(notif_resp is .None)
+
+        // 3. tools/list -> lists bcomp_pack, bcomp_read_check, bcomp_filter
+        let list_resp = bcomp.mcp.handle_jsonrpc_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}",
+            cache_dir,
+        )
+        let .Some(list_s) = list_resp else { assert(false); return }
+        assert(list_s.contains("\"bcomp_pack\""))
+        assert(list_s.contains("\"bcomp_read_check\""))
+        assert(list_s.contains("\"bcomp_filter\""))
+
+        // 4. tools/call -> bcomp_pack
+        let pack_req = "{\"jsonrpc\":\"2.0\",\"id\":\"pack-1\",\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_pack\",\"arguments\":{\"repo\":${std.json.encode(repo)},\"task\":\"claim job\",\"budget\":1000}}}"
+        let pack_resp = bcomp.mcp.handle_jsonrpc_message(pack_req, cache_dir)
+        let .Some(pack_s) = pack_resp else { assert(false); return }
+        assert(pack_s.contains("\"id\":\"pack-1\""))
+        assert(pack_s.contains("\"isError\":false"))
+        assert(pack_s.contains("claim_job"))
+
+        // 5. tools/call -> bcomp_read_check (MISS then HIT)
+        let rc_req = "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_read_check\",\"arguments\":{\"session\":\"mcp-s1\",\"file\":${std.json.encode(py_file)}}}}"
+        let rc1 = bcomp.mcp.handle_jsonrpc_message(rc_req, cache_dir)
+        let .Some(rc1_s) = rc1 else { assert(false); return }
+        assert(rc1_s.contains("MISS"))
+
+        let rc2 = bcomp.mcp.handle_jsonrpc_message(rc_req, cache_dir)
+        let .Some(rc2_s) = rc2 else { assert(false); return }
+        assert(rc2_s.contains("HIT: unchanged since earlier read in this session"))
+
+        // 6. tools/call -> bcomp_filter
+        let noisy = std.bytes.Bytes.new()
+        for i in 0..50 {
+            noisy.push_str("test case_")
+            noisy.push_u64(i)
+            noisy.push_str(" ... ok\n")
+        }
+        noisy.push_str("FAILED test_critical: AssertionError: expected 1 == 2\n")
+        let noisy_str = noisy.to_str() ?? ""
+        let filt_req = "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_filter\",\"arguments\":{\"input\":${std.json.encode(noisy_str)},\"kind\":\"test\",\"cmd\":\"pytest\"}}}"
+        let filt_resp = bcomp.mcp.handle_jsonrpc_message(filt_req, cache_dir)
+        let .Some(filt_s) = filt_resp else { assert(false); return }
+        assert(filt_s.contains("\"isError\":false"))
+        assert(filt_s.contains("AssertionError: expected 1 == 2"))
+
+        // 7. Unknown method -> JSON-RPC -32601
+        let unk = bcomp.mcp.handle_jsonrpc_message(
+            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"unknown/op\"}",
+            cache_dir,
+        )
+        let .Some(unk_s) = unk else { assert(false); return }
+        assert(unk_s.contains("-32601"))
+    }
+}
+
+test "cli_parses_pack_read_check_and_mcp" {
+    let pack_args: Vec<str> = Vec.new()
+    pack_args.push("pack")
+    pack_args.push("--repo")
+    pack_args.push("/tmp/r")
+    pack_args.push("--task")
+    pack_args.push("lock claim")
+    pack_args.push("--files")
+    pack_args.push("a.py,b.py")
+    pack_args.push("--budget")
+    pack_args.push("3000")
+    pack_args.push("--json")
+    match bcomp.parse_cli_args(pack_args) {
+        .Pack { opts } => {
+            assert(opts.repo == "/tmp/r")
+            assert(opts.task == "lock claim")
+            assert(opts.files.len() == 2)
+            assert(opts.budget == 3000)
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+
+    let rc_args: Vec<str> = Vec.new()
+    rc_args.push("read-check")
+    rc_args.push("--session")
+    rc_args.push("s1")
+    rc_args.push("--file")
+    rc_args.push("foo.py")
+    rc_args.push("--range")
+    rc_args.push("10:25")
+    match bcomp.parse_cli_args(rc_args) {
+        .ReadCheck { opts } => {
+            assert(opts.session == "s1")
+            assert(opts.file == "foo.py")
+            assert(opts.range == "10:25")
+        },
+        _ => assert(false),
+    }
+
+    let mcp_args: Vec<str> = Vec.new()
+    mcp_args.push("mcp")
+    match bcomp.parse_cli_args(mcp_args) {
+        .Mcp { .. } => {},
+        _ => assert(false),
+    }
+}

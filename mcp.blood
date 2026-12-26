@@ -1,0 +1,460 @@
+namespace bcomp.mcp
+
+// Thin MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio (`bcomp mcp`).
+// Exposes `bcomp_pack`, `bcomp_read_check`, and `bcomp_filter` with zero external deps.
+// Supports both newline-delimited JSON-RPC (MCP 2024-11-05+) and Content-Length framing.
+
+pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
+
+pub struct McpOptions {
+    pub cache_dir: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct TextContent {
+    pub r#type: str,
+    pub text: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct ToolCallResult {
+    pub content: Vec<TextContent>,
+    pub isError: bool,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct JsonRpcErrorObj {
+    pub code: i64,
+    pub message: str,
+}
+
+// ============================================================================
+// JSON helpers
+// ============================================================================
+
+priv fn json_response_ok(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+priv fn json_response_err(id_json: str, code: i64, msg: str) -> str {
+    let err_obj = std.json.encode(JsonRpcErrorObj { code: code, message: msg.clone() })
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":${err_obj}}"
+}
+
+priv fn make_tool_result_json(text: str, is_error: bool) -> str {
+    let items: Vec<TextContent> = Vec.new()
+    items.push(TextContent { r#type: "text", text: text.clone() })
+    std.json.encode(ToolCallResult { content: move items, isError: is_error })
+}
+
+priv fn tools_list_result_json() -> str {
+    let pack_tool = "{\"name\":\"bcomp_pack\",\"description\":\"Compile a hard-budgeted task capsule for a repository: ranked file outlines (signatures + line ranges), 1-hop callers/callees, covering tests, and recent git commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target repository (read-only)\"},\"task\":{\"type\":\"string\",\"description\":\"Task description or search keywords\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional explicit file paths to prioritize (array or comma-separated)\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum output tokens (default 4000)\",\"default\":4000},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"repo\",\"task\"]}}"
+    let read_tool = "{\"name\":\"bcomp_read_check\",\"description\":\"Per-session duplicate-read blocker. Returns MISS on first read, HIT if the file/range is unchanged since earlier read in this session, or CHANGED if modified on disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"description\":\"Session identifier\"},\"file\":{\"type\":\"string\",\"description\":\"Path to file to check\"},\"range\":{\"type\":\"string\",\"description\":\"Optional 1-indexed inclusive line range L1:L2\"},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"session\",\"file\"]}}"
+    let filter_tool = "{\"name\":\"bcomp_filter\",\"description\":\"Compress noisy shell, test, git diff, build, or JSON tool output while preserving 100% of errors, failures, stack traces, and diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw tool output text to compress\"},\"kind\":{\"type\":\"string\",\"enum\":[\"auto\",\"test\",\"git\",\"build\",\"json\",\"generic\"],\"description\":\"Output category (default auto)\",\"default\":\"auto\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional command hint for auto-classification\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"Target non-error line cap (default 80)\",\"default\":80}},\"required\":[\"input\"]}}"
+    "{\"tools\":[${pack_tool},${read_tool},${filter_tool}]}"
+}
+
+priv fn get_opt_str(obj: std.json.Value, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str() ?? "",
+        .None => "",
+    }
+}
+
+priv fn get_opt_u64(obj: std.json.Value, key: str, fallback: u64) -> u64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_u64() ?? fallback,
+        .None => fallback,
+    }
+}
+
+priv fn get_files_arg(obj: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    match obj.get_view("files") {
+        .Some(v) => {
+            match v {
+                .Str { value } => {
+                    let raw_s = value.clone()
+                    let parts = raw_s.split(",")
+                    for i in 0..parts.len() {
+                        let p = parts[i].trim()
+                        if !p.is_empty() {
+                            out.push(move p)
+                        }
+                    }
+                },
+                .List { .. } => {
+                    let n = v.len()
+                    for i in 0..n {
+                        match v.at_view(i) {
+                            .Some(item) => {
+                                let s = item.as_str() ?? ""
+                                if !s.trim().is_empty() {
+                                    out.push(s.trim())
+                                }
+                            },
+                            .None => {},
+                        }
+                    }
+                },
+                _ => {},
+            }
+        },
+        .None => {},
+    }
+    out
+}
+
+// ============================================================================
+// Tool Dispatch
+// ============================================================================
+
+priv fn handle_tool_call(
+    id_json: str,
+    params: std.json.Value,
+    default_cache_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let tool_name = get_opt_str(params, "name")
+    if tool_name.is_empty() {
+        return json_response_err(id_json, -32602, "missing tool name in params.name")
+    }
+
+    let args_val: std.json.Value = params.get("arguments") ?? std.json.Value.Null
+
+    if tool_name == "bcomp_pack" {
+        let repo = get_opt_str(args_val, "repo")
+        let task = get_opt_str(args_val, "task")
+        if repo.is_empty() {
+            return json_response_ok(id_json, make_tool_result_json("error: missing required argument 'repo'", true))
+        }
+        let files = get_files_arg(args_val)
+        let budget = get_opt_u64(args_val, "budget", bcomp.pack.DEFAULT_BUDGET_TOKENS)
+        let cdir = get_opt_str(args_val, "cache_dir")
+        let eff_cdir = if cdir.is_empty() { default_cache_dir.clone() } else { move cdir }
+
+        let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: move repo,
+            task: move task,
+            files: move files,
+            budget: budget,
+            cache_dir: move eff_cdir,
+            as_json: false,
+        })
+        if !res.ok {
+            return json_response_ok(id_json, make_tool_result_json("error: ${res.error}", true))
+        }
+        return json_response_ok(id_json, make_tool_result_json(res.capsule, false))
+    }
+
+    if tool_name == "bcomp_read_check" {
+        let session = get_opt_str(args_val, "session")
+        let file = get_opt_str(args_val, "file")
+        let range = get_opt_str(args_val, "range")
+        let cdir = get_opt_str(args_val, "cache_dir")
+        let eff_cdir = if cdir.is_empty() { default_cache_dir.clone() } else { move cdir }
+
+        let res = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+            session: move session,
+            file: move file,
+            range: move range,
+            cache_dir: move eff_cdir,
+            as_json: false,
+        })
+        if !res.ok {
+            return json_response_ok(id_json, make_tool_result_json(res.message, true))
+        }
+        return json_response_ok(id_json, make_tool_result_json(res.message, false))
+    }
+
+    if tool_name == "bcomp_filter" {
+        let input = get_opt_str(args_val, "input")
+        let kind_str = get_opt_str(args_val, "kind")
+        let cmd_hint = get_opt_str(args_val, "cmd")
+        let max_lines = get_opt_u64(args_val, "max_lines", bcomp.filter.DEFAULT_MAX_LINES)
+        let kind = if kind_str.is_empty() {
+            bcomp.filter.FilterKind.Auto
+        } else {
+            let .Some(k) = bcomp.filter.parse_filter_kind(kind_str) else {
+                return json_response_ok(id_json, make_tool_result_json("error: invalid kind '${kind_str}'", true))
+            }
+            k
+        }
+        let eff_max = if max_lines == 0 { bcomp.filter.DEFAULT_MAX_LINES } else { max_lines }
+        let res = bcomp.filter.filter_in_memory(
+            std.bytes.of_str(input).view_of(),
+            bcomp.filter.FilterOptions {
+                kind: kind,
+                max_lines: eff_max,
+                cmd_hint: move cmd_hint,
+                save_raw: false,
+            },
+        )
+        let out_text = std.text.from_utf8_lossy(res.output.view_of())
+        return json_response_ok(id_json, make_tool_result_json(out_text, false))
+    }
+
+    json_response_err(id_json, -32602, "unknown tool: ${tool_name}")
+}
+
+// ============================================================================
+// Pure JSON-RPC 2.0 Message Handler (directly unit-testable)
+// ============================================================================
+
+pub fn handle_jsonrpc_message(
+    raw_json: str,
+    default_cache_dir: str,
+) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let trimmed = raw_json.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+
+    let doc = try {
+        std.json.decode<std.json.Value>(trimmed)?
+    } catch {
+        std.json.Bad { .. } => {
+            return .Some(json_response_err("null", -32700, "parse error: invalid JSON"))
+        }
+    }
+
+    // Check whether this is a notification (no `id` member)
+    let id_json_opt: Option<str> = match doc.get_view("id") {
+        .Some(id_v) => .Some(std.json.encode(id_v)),
+        .None => .None,
+    }
+
+    let method = get_opt_str(doc, "method")
+    if method.is_empty() {
+        match id_json_opt {
+            .Some(id_json) => return .Some(json_response_err(id_json, -32600, "invalid request: missing method")),
+            .None => return .None,
+        }
+    }
+
+    // Notifications produce no response per JSON-RPC 2.0 / MCP spec
+    let .Some(id_json) = id_json_opt else {
+        return .None
+    }
+
+    let params: std.json.Value = doc.get("params") ?? std.json.Value.Null
+
+    if method == "initialize" {
+        let client_proto = get_opt_str(params, "protocolVersion")
+        let proto = if client_proto.is_empty() { MCP_PROTOCOL_VERSION } else { move client_proto }
+        let ver = bcomp.version()
+        let result = "{\"protocolVersion\":${std.json.encode(proto)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"bcomp\",\"version\":${std.json.encode(ver)}}}"
+        return .Some(json_response_ok(id_json, result))
+    }
+
+    if method == "ping" {
+        return .Some(json_response_ok(id_json, "{}"))
+    }
+
+    if method == "tools/list" {
+        return .Some(json_response_ok(id_json, tools_list_result_json()))
+    }
+
+    if method == "tools/call" {
+        return .Some(handle_tool_call(id_json, params, default_cache_dir))
+    }
+
+    if method == "resources/list" {
+        return .Some(json_response_ok(id_json, "{\"resources\":[]}"))
+    }
+
+    if method == "prompts/list" {
+        return .Some(json_response_ok(id_json, "{\"prompts\":[]}"))
+    }
+
+    .Some(json_response_err(id_json, -32601, "method not found: ${method}"))
+}
+
+// ============================================================================
+// Stdio Loop (supports newline-delimited JSON-RPC AND Content-Length framing)
+// ============================================================================
+
+priv fn find_subslice(hay: [u8], needle: [u8]) -> Option<u64> {
+    if needle.len == 0 || needle.len > hay.len {
+        return .None
+    }
+    let limit = hay.len - needle.len + 1
+    let i: u64 = 0
+    while i < limit {
+        let matched = for j in 0..needle.len {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn starts_with_ci(data: [u8], ascii_lower: str) -> bool {
+    if data.len < ascii_lower.len() {
+        return false
+    }
+    for i in 0..ascii_lower.len() {
+        let b = data[i]
+        let lb = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        if lb != ascii_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_content_length_header(header_text: str) -> Option<u64> {
+    let lines = header_text.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i].trim()
+        let raw = std.bytes.of_str(ln)
+        if starts_with_ci(raw.view_of(), "content-length:") {
+            let val = ln[15..ln.len()].trim()
+            let parsed: Option<u64> = try {
+                Option.Some(std.num.parse_u64(val)?)
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => Option.None
+            }
+            return parsed
+        }
+    }
+    .None
+}
+
+priv fn write_framed_response(resp: str, use_content_length: bool) -> bool needs { std.sys.Stdio } {
+    let out = if use_content_length {
+        let raw_len = std.bytes.of_str(resp).len()
+        "Content-Length: ${raw_len}\r\n\r\n${resp}"
+    } else {
+        "${resp}\n"
+    }
+    try {
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn drain_prefix(mut buf: std.bytes.Bytes, count: u64) {
+    if count >= buf.len() {
+        buf.clear()
+        return
+    }
+    let rem = buf.len() - count
+    let next = std.bytes.Bytes.with_capacity(rem)
+    next.push_bytes(buf.view_of()[count..buf.len()])
+    buf = move next
+}
+
+pub fn run_mcp_stdio(opts: McpOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let crlfcrlf = std.bytes.of_str("\r\n\r\n")
+
+    while true {
+        // Process all complete messages currently buffered before reading more
+        let progressed = true
+        while progressed && buf.len() > 0 {
+            progressed = false
+            // Skip leading whitespace/empty newlines between messages
+            let ws_skip: u64 = 0
+            while ws_skip < buf.len() {
+                let ch = buf.view_of()[ws_skip]
+                if ch == 10u8 || ch == 13u8 || ch == 32u8 || ch == 9u8 {
+                    ws_skip = ws_skip + 1
+                } else {
+                    break
+                }
+            }
+            if ws_skip > 0 {
+                drain_prefix(mut buf, ws_skip)
+                if buf.len() == 0 {
+                    break
+                }
+            }
+
+            if starts_with_ci(buf.view_of(), "content-length:") {
+                match find_subslice(buf.view_of(), crlfcrlf.view_of()) {
+                    .Some(hdr_end) => {
+                        let hdr_str = std.text.from_utf8_lossy(buf.view_of()[0..hdr_end])
+                        let body_start = hdr_end + 4
+                        match parse_content_length_header(hdr_str) {
+                            .Some(body_len) => {
+                                if buf.len() >= body_start + body_len {
+                                    let body_str = std.text.from_utf8_lossy(buf.view_of()[body_start..body_start + body_len])
+                                    drain_prefix(mut buf, body_start + body_len)
+                                    match handle_jsonrpc_message(body_str, opts.cache_dir) {
+                                        .Some(resp) => {
+                                            if !write_framed_response(resp, true) {
+                                                return 1
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                    progressed = true
+                                }
+                            },
+                            .None => {
+                                // Malformed header; drop up to separator
+                                drain_prefix(mut buf, body_start)
+                                progressed = true
+                            },
+                        }
+                    },
+                    .None => {},
+                }
+            } else {
+                // Newline-delimited JSON-RPC
+                let nl_pos: Option<u64> = .None
+                for i in 0..buf.len() {
+                    if buf.view_of()[i] == 10u8 {
+                        nl_pos = .Some(i)
+                        break
+                    }
+                }
+                match nl_pos {
+                    .Some(pos) => {
+                        let line_str = std.text.from_utf8_lossy(buf.view_of()[0..pos])
+                        drain_prefix(mut buf, pos + 1)
+                        match handle_jsonrpc_message(line_str, opts.cache_dir) {
+                            .Some(resp) => {
+                                if !write_framed_response(resp, false) {
+                                    return 1
+                                }
+                            },
+                            .None => {},
+                        }
+                        progressed = true
+                    },
+                    .None => {},
+                }
+            }
+        }
+
+        let got = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => return 1
+        }
+        if got == 0 {
+            // Handle any trailing unterminated single-line JSON on EOF
+            if buf.len() > 0 && !starts_with_ci(buf.view_of(), "content-length:") {
+                let tail = std.text.from_utf8_lossy(buf.view_of())
+                match handle_jsonrpc_message(tail, opts.cache_dir) {
+                    .Some(resp) => {
+                        let _ = write_framed_response(resp, false)
+                    },
+                    .None => {},
+                }
+            }
+            break
+        }
+    }
+    0
+}

@@ -11,11 +11,14 @@ pub enum CliAction {
     Filter { opts: bcomp.filter.FilterOptions },
     Run { opts: bcomp.filter.RunOptions },
     FilterBench { opts: bcomp.filter_bench.FilterBenchOptions },
+    Pack { opts: bcomp.pack.PackOptions },
+    ReadCheck { opts: bcomp.read_cache.ReadCheckOptions },
+    Mcp { opts: bcomp.mcp.McpOptions },
     Error { message: str },
 }
 
 pub fn usage_text() -> str {
-    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp filter [OPTIONS]\n  bcomp run [OPTIONS] -- <cmd> [args...]\n  bcomp filter-bench [OPTIONS]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only scan transcripts modified within the last N days\n  --limit N           Max most-recent sessions to scan per provider\n  --json              Emit machine-readable JSON report\n\nFilter Options:\n  --kind KIND         auto|test|git|build|json|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save full raw logs (default: temp dir)\n  --cmd \"...\"         Command hint for auto-classification\n  --file PATH         Read input from file instead of stdin\n\nRun Options:\n  --kind KIND         auto|test|git|build|json|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save full raw logs (default: temp dir)\n\nFilter-Bench Options (read-only):\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only replay transcripts modified within the last N days\n  --limit N           Max most-recent sessions to replay per provider\n  --json              Emit machine-readable JSON report\n\nEnvironment:\n  BCOMP_OFF=1         Immediate raw passthrough (zero filtering)\n"
+    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp filter [OPTIONS]\n  bcomp run [OPTIONS] -- <cmd> [args...]\n  bcomp filter-bench [OPTIONS]\n  bcomp pack --repo PATH --task \"...\" [OPTIONS]\n  bcomp read-check --session ID --file PATH [OPTIONS]\n  bcomp mcp [OPTIONS]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only scan transcripts modified within the last N days\n  --limit N           Max most-recent sessions to scan per provider\n  --json              Emit machine-readable JSON report\n\nFilter Options:\n  --kind KIND         auto|test|git|build|json|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save full raw logs (default: temp dir)\n  --cmd \"...\"         Command hint for auto-classification\n  --file PATH         Read input from file instead of stdin\n\nRun Options:\n  --kind KIND         auto|test|git|build|json|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save full raw logs (default: temp dir)\n\nFilter-Bench Options (read-only):\n  --claude-dir PATH   Claude transcript root (default: ~/.claude/projects)\n  --codex-dir PATH    Codex transcript root (default: ~/.codex/sessions)\n  --days N            Only replay transcripts modified within the last N days\n  --limit N           Max most-recent sessions to replay per provider\n  --json              Emit machine-readable JSON report\n\nPack Options (read-only):\n  --repo PATH         Target repository root (default: .)\n  --task \"...\"        Task description / relevance query\n  --files f1,f2       Comma-separated priority files\n  --budget N          Strict maximum output tokens (default: 4000)\n  --cache-dir PATH    Local index cache directory (default: ~/.cache/bcomp)\n  --json              Emit machine-readable JSON report\n\nRead-Check Options:\n  --session ID        Session identifier\n  --file PATH         Path to file to check\n  --range L1:L2       Optional 1-indexed inclusive line range\n  --cache-dir PATH    Local read-cache directory (default: ~/.cache/bcomp)\n  --json              Emit machine-readable JSON result\n\nMCP Options:\n  --cache-dir PATH    Default cache directory for MCP tool calls\n\nEnvironment:\n  BCOMP_OFF=1         Immediate raw passthrough (zero filtering)\n  BCOMP_CACHE_DIR     Override default local cache directory\n"
 }
 
 priv fn parse_audit_args(args: Vec<str>) -> CliAction {
@@ -273,6 +276,154 @@ priv fn parse_filter_bench_args(args: Vec<str>) -> CliAction {
     }
 }
 
+priv fn parse_pack_args(args: Vec<str>) -> CliAction {
+    let repo: str = "."
+    let task: str = ""
+    let files: Vec<str> = Vec.new()
+    let budget: u64 = bcomp.pack.DEFAULT_BUDGET_TOKENS
+    let cache_dir: str = ""
+    let as_json = false
+
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--json" {
+            as_json = true
+            i = i + 1
+        } else if arg == "--repo" {
+            if i + 1 >= n { return .Error { message: "missing value for --repo" } }
+            repo = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--task" {
+            if i + 1 >= n { return .Error { message: "missing value for --task" } }
+            task = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--files" {
+            if i + 1 >= n { return .Error { message: "missing value for --files" } }
+            let parts = args[i + 1].split(",")
+            for p in 0..parts.len() {
+                let item = parts[p].trim()
+                if !item.is_empty() {
+                    files.push(move item)
+                }
+            }
+            i = i + 2
+        } else if arg == "--budget" {
+            if i + 1 >= n { return .Error { message: "missing value for --budget" } }
+            let raw = args[i + 1]
+            let parsed = try {
+                std.num.parse_u64(raw)?
+            } catch {
+                std.Malformed { .. } | std.Overflow { .. } => return .Error { message: "invalid --budget value: ${raw}" }
+            }
+            if parsed == 0 {
+                return .Error { message: "--budget must be >= 1" }
+            }
+            budget = parsed
+            i = i + 2
+        } else if arg == "--cache-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --cache-dir" } }
+            cache_dir = args[i + 1].clone()
+            i = i + 2
+        } else {
+            return .Error { message: "unknown option for pack: ${arg}" }
+        }
+    }
+
+    .Pack {
+        opts: bcomp.pack.PackOptions {
+            repo: move repo,
+            task: move task,
+            files: move files,
+            budget: budget,
+            cache_dir: move cache_dir,
+            as_json: as_json,
+        },
+    }
+}
+
+priv fn parse_read_check_args(args: Vec<str>) -> CliAction {
+    let session: str = ""
+    let file: str = ""
+    let range: str = ""
+    let cache_dir: str = ""
+    let as_json = false
+
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--json" {
+            as_json = true
+            i = i + 1
+        } else if arg == "--session" {
+            if i + 1 >= n { return .Error { message: "missing value for --session" } }
+            session = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--file" {
+            if i + 1 >= n { return .Error { message: "missing value for --file" } }
+            file = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--range" {
+            if i + 1 >= n { return .Error { message: "missing value for --range" } }
+            range = args[i + 1].clone()
+            i = i + 2
+        } else if arg == "--cache-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --cache-dir" } }
+            cache_dir = args[i + 1].clone()
+            i = i + 2
+        } else {
+            return .Error { message: "unknown option for read-check: ${arg}" }
+        }
+    }
+
+    if session.is_empty() {
+        return .Error { message: "missing required --session for read-check" }
+    }
+    if file.is_empty() {
+        return .Error { message: "missing required --file for read-check" }
+    }
+
+    .ReadCheck {
+        opts: bcomp.read_cache.ReadCheckOptions {
+            session: move session,
+            file: move file,
+            range: move range,
+            cache_dir: move cache_dir,
+            as_json: as_json,
+        },
+    }
+}
+
+priv fn parse_mcp_args(args: Vec<str>) -> CliAction {
+    let cache_dir: str = ""
+    let i: u64 = 1
+    let n = args.len()
+    while i < n {
+        let arg = args[i]
+        if arg == "-h" || arg == "--help" {
+            return .Help
+        } else if arg == "--cache-dir" {
+            if i + 1 >= n { return .Error { message: "missing value for --cache-dir" } }
+            cache_dir = args[i + 1].clone()
+            i = i + 2
+        } else {
+            return .Error { message: "unknown option for mcp: ${arg}" }
+        }
+    }
+
+    .Mcp {
+        opts: bcomp.mcp.McpOptions {
+            cache_dir: move cache_dir,
+        },
+    }
+}
+
 pub fn parse_cli_args(args: Vec<str>) -> CliAction {
     if args.is_empty() {
         return .Help
@@ -295,6 +446,15 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
     }
     if cmd == "filter-bench" {
         return parse_filter_bench_args(args)
+    }
+    if cmd == "pack" {
+        return parse_pack_args(args)
+    }
+    if cmd == "read-check" {
+        return parse_read_check_args(args)
+    }
+    if cmd == "mcp" {
+        return parse_mcp_args(args)
     }
     .Error { message: "unknown command: ${cmd} (run 'bcomp --help')" }
 }
@@ -401,6 +561,52 @@ pub fn main() -> u8 {
                     }
                 }
                 0
+            },
+            .Pack { opts } => {
+                let want_json = opts.as_json
+                let res = bcomp.pack.run_pack(opts)
+                if !res.ok {
+                    std.sys.Stdio.eprintln("bcomp pack: ${res.error}")
+                    return 1
+                }
+                let output = if want_json {
+                    let s = bcomp.pack.format_json_result(res)
+                    "${s}\n"
+                } else {
+                    res.capsule
+                }
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(output))?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp pack: write failed: $e")
+                        return 1
+                    }
+                }
+                0
+            },
+            .ReadCheck { opts } => {
+                let want_json = opts.as_json
+                let res = bcomp.read_cache.check_read(opts)
+                let ok = res.ok
+                let output = if want_json {
+                    let s = bcomp.read_cache.format_json_result(res)
+                    "${s}\n"
+                } else {
+                    bcomp.read_cache.format_text_result(res)
+                }
+                try {
+                    std.sys.Stdio.write_out(std.bytes.of_str(output))?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("bcomp read-check: write failed: $e")
+                        return 1
+                    }
+                }
+                if ok { 0 } else { 1 }
+            },
+            .Mcp { opts } => {
+                bcomp.mcp.run_mcp_stdio(opts)
             },
         }
     }

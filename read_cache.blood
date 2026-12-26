@@ -1,0 +1,577 @@
+namespace bcomp.read_cache
+
+// Per-session duplicate-read blocker (`bcomp read-check`).
+// Tracks (session, normalized_file, range) -> (mtime_ns, size, content_hash, est_tokens, turn, read_count, ts_ns)
+// in a compact binary file under the local cache dir (never inside the target repo).
+
+pub const CACHE_MAGIC_0: u8 = 66u8 // 'B'
+pub const CACHE_MAGIC_1: u8 = 67u8 // 'C'
+pub const CACHE_MAGIC_2: u8 = 82u8 // 'R'
+pub const CACHE_MAGIC_3: u8 = 67u8 // 'C'
+pub const CACHE_VERSION: u32 = 1u32
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum ReadStatus {
+    Miss,
+    Hit,
+    Changed,
+    Error,
+}
+
+pub fn read_status_name(s: ReadStatus) -> str {
+    match s {
+        .Miss => "MISS",
+        .Hit => "HIT",
+        .Changed => "CHANGED",
+        .Error => "ERROR",
+    }
+}
+
+pub struct ReadCheckOptions {
+    pub session: str = "",
+    pub file: str = "",
+    pub range: str = "",
+    pub cache_dir: str = "",
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReadCheckResult {
+    pub status: str,
+    pub message: str,
+    pub session: str,
+    pub file: str,
+    pub range: str,
+    pub est_tokens: u64 = 0,
+    pub size_bytes: u64 = 0,
+    pub mtime_ns: i64 = 0,
+    pub content_hash: str = "",
+    pub first_turn: u64 = 0,
+    pub current_turn: u64 = 0,
+    pub read_count: u64 = 0,
+    pub ok: bool = true,
+}
+
+priv struct CachedReadEntry {
+    key: str,
+    mtime_ns: i64,
+    size_bytes: u64,
+    content_hash: u64,
+    est_tokens: u64,
+    first_turn: u64,
+    read_count: u64,
+    timestamp_ns: i64,
+}
+
+priv struct SessionStore {
+    turn_counter: u64,
+    entries: Vec<CachedReadEntry>,
+}
+
+@derive(Copy)
+priv struct LineRange {
+    start_line: u64,
+    end_line: u64,
+    has_range: bool,
+}
+
+// ============================================================================
+// Shared cache dir + hex / binary helpers
+// ============================================================================
+
+pub fn resolve_cache_dir(explicit: str) -> str needs { std.sys.Env } {
+    if !explicit.is_empty() {
+        return explicit.clone()
+    }
+    let env_dir = std.sys.Env.var("BCOMP_CACHE_DIR") ?? ""
+    if !env_dir.is_empty() {
+        return env_dir
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        return std.path.join(std.path.join(home, ".cache"), "bcomp")
+    }
+    std.path.join(std.sys.temp_dir(), "bcomp-cache")
+}
+
+pub fn hex_u64(v: u64) -> str {
+    let hex_chars = "0123456789abcdef"
+    let b = std.bytes.Bytes.with_capacity(16)
+    let i: u64 = 0
+    while i < 16 {
+        let shift: u64 = (15 - i) * 4
+        let nib: u64 = (v >> shift) & 15u64
+        b.push_byte(hex_chars.byte(nib))
+        i = i + 1
+    }
+    b.to_str() ?? "0000000000000000"
+}
+
+priv fn hash_str_u64(s: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(s).view_of(), 0x9e3779b97f4a7c15u64)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > data.len {
+        return .None
+    }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32() << 8u32
+    let b2 = data[pos + 2].to_u32() << 16u32
+    let b3 = data[pos + 3].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+priv fn read_u64_le(data: [u8], pos: u64) -> Option<u64> {
+    if pos + 8 > data.len {
+        return .None
+    }
+    let lo = read_u32_le(data, pos)
+    let hi = read_u32_le(data, pos + 4)
+    let .Some(l) = lo else { return .None }
+    let .Some(h) = hi else { return .None }
+    .Some(l.to_u64() | (h.to_u64() << 32u64))
+}
+
+priv fn push_len_str(mut b: std.bytes.Bytes, s: str) {
+    let raw = std.bytes.of_str(s)
+    b.push_u32_le(raw.len().to_u32())
+    b.push_bytes(raw.view_of())
+}
+
+priv fn read_len_str(data: [u8], mut pos: u64) -> Option<str> {
+    let len_opt = read_u32_le(data, pos)
+    let .Some(n32) = len_opt else { return .None }
+    let n = n32.to_u64()
+    pos = pos + 4
+    if pos + n > data.len {
+        return .None
+    }
+    let s = try {
+        std.text.from_utf8_slice(data[pos..pos + n])?
+    } catch {
+        std.Malformed { .. } => return .None
+    }
+    pos = pos + n
+    .Some(move s)
+}
+
+// ============================================================================
+// Range parsing & line slicing
+// ============================================================================
+
+priv fn parse_line_range(spec: str) -> Result<LineRange, str> {
+    let trimmed = spec.trim()
+    if trimmed.is_empty() {
+        return .Ok(LineRange { start_line: 0, end_line: 0, has_range: false })
+    }
+    let colon_idx = try {
+        trimmed.find(":")?
+    } catch {
+        std.NotFound => return .Err("invalid --range '${spec}' (expected L1:L2)")
+    }
+    let left = trimmed[0..colon_idx].trim()
+    let right = trimmed[colon_idx + 1..trimmed.len()].trim()
+    if left.is_empty() || right.is_empty() {
+        return .Err("invalid --range '${spec}' (expected L1:L2)")
+    }
+    let s = try {
+        std.num.parse_u64(left)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid start line in --range '${spec}'")
+    }
+    let e = try {
+        std.num.parse_u64(right)?
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid end line in --range '${spec}'")
+    }
+    if s == 0 || e < s {
+        return .Err("invalid --range '${spec}' (require 1 <= L1 <= L2)")
+    }
+    .Ok(LineRange { start_line: s, end_line: e, has_range: true })
+}
+
+priv fn extract_line_range_bytes(data: [u8], start_line: u64, end_line: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let line_no: u64 = 1
+    let i: u64 = 0
+    let n = data.len
+    while i < n {
+        let line_start = i
+        while i < n && data[i] != 10u8 {
+            i = i + 1
+        }
+        let line_end = if i < n { i + 1 } else { i }
+        if line_no >= start_line && line_no <= end_line {
+            out.push_bytes(data[line_start..line_end])
+        }
+        if line_no >= end_line {
+            break
+        }
+        line_no = line_no + 1
+        i = line_end
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn normalize_file_path(file: str) -> str needs { std.sys.Env } {
+    if file.starts_with("/") {
+        return std.path.normalize(file)
+    }
+    let pwd = std.sys.Env.var("PWD") ?? ""
+    if !pwd.is_empty() {
+        return std.path.normalize(std.path.join(pwd, file))
+    }
+    std.path.normalize(file)
+}
+
+// ============================================================================
+// Binary session store load / save
+// ============================================================================
+
+priv fn session_store_path(cache_dir: str, session_id: str) -> str {
+    let reads_dir = std.path.join(cache_dir, "reads")
+    let fname = "sess_${hex_u64(hash_str_u64(session_id))}.bin"
+    std.path.join(reads_dir, fname)
+}
+
+priv fn load_session_store(path: str) -> SessionStore needs { std.sys.Fs } {
+    let empty = SessionStore { turn_counter: 0, entries: Vec.new() }
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return empty
+    }
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return empty
+    }
+    let data = raw.view_of()
+    if data.len < 20 {
+        return empty
+    }
+    if data[0] != CACHE_MAGIC_0 || data[1] != CACHE_MAGIC_1 || data[2] != CACHE_MAGIC_2 || data[3] != CACHE_MAGIC_3 {
+        return empty
+    }
+    let .Some(ver) = read_u32_le(data, 4) else { return empty }
+    if ver != CACHE_VERSION {
+        return empty
+    }
+    let .Some(turn_counter) = read_u64_le(data, 8) else { return empty }
+    let .Some(count32) = read_u32_le(data, 16) else { return empty }
+    let count = count32.to_u64()
+    let entries: Vec<CachedReadEntry> = Vec.with_capacity(count)
+    let pos: u64 = 20
+    let idx: u64 = 0
+    while idx < count {
+        let .Some(key) = read_len_str(data, mut pos) else { return empty }
+        let .Some(mtime_u) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        let .Some(size_bytes) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        let .Some(content_hash) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        let .Some(est_tokens) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        let .Some(first_turn) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        let .Some(read_count) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        let .Some(ts_u) = read_u64_le(data, pos) else { return empty }
+        pos = pos + 8
+        entries.push(CachedReadEntry {
+            key: move key,
+            mtime_ns: mtime_u.to_i64(),
+            size_bytes: size_bytes,
+            content_hash: content_hash,
+            est_tokens: est_tokens,
+            first_turn: first_turn,
+            read_count: read_count,
+            timestamp_ns: ts_u.to_i64(),
+        })
+        idx = idx + 1
+    }
+    SessionStore {
+        turn_counter: turn_counter,
+        entries: move entries,
+    }
+}
+
+priv fn save_session_store(path: str, store: SessionStore) needs { std.sys.Fs, std.sys.Clock } {
+    let parent_dir = std.path.parent(path) ?? "."
+    if !parent_dir.is_empty() && parent_dir != "." {
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return
+        }
+    }
+
+    let b = std.bytes.Bytes.with_capacity(20 + store.entries.len() * 96)
+    b.push_byte(CACHE_MAGIC_0)
+    b.push_byte(CACHE_MAGIC_1)
+    b.push_byte(CACHE_MAGIC_2)
+    b.push_byte(CACHE_MAGIC_3)
+    b.push_u32_le(CACHE_VERSION)
+    b.push_u64_le(store.turn_counter)
+    b.push_u32_le(store.entries.len().to_u32())
+
+    for i in 0..store.entries.len() {
+        let e = store.entries[i]
+        push_len_str(mut b, e.key)
+        b.push_u64_le(e.mtime_ns.to_u64())
+        b.push_u64_le(e.size_bytes)
+        b.push_u64_le(e.content_hash)
+        b.push_u64_le(e.est_tokens)
+        b.push_u64_le(e.first_turn)
+        b.push_u64_le(e.read_count)
+        b.push_u64_le(e.timestamp_ns.to_u64())
+    }
+
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let tmp_path = "${path}.tmp.${std.time.wall_ns().to_u64()}"
+    let wrote_tmp = try {
+        std.sys.Fs.write(tmp_path, payload)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote_tmp {
+        let renamed = try {
+            std.sys.Fs.rename(tmp_path, path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !renamed {
+            let _ = try {
+                std.sys.Fs.write(path, payload)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Core duplicate-read check
+// ============================================================================
+
+pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if opts.session.trim().is_empty() {
+        return ReadCheckResult {
+            status: "ERROR",
+            message: "ERROR: --session is required",
+            session: opts.session.clone(),
+            file: opts.file.clone(),
+            range: opts.range.clone(),
+            ok: false,
+        }
+    }
+    if opts.file.trim().is_empty() {
+        return ReadCheckResult {
+            status: "ERROR",
+            message: "ERROR: --file is required",
+            session: opts.session.clone(),
+            file: opts.file.clone(),
+            range: opts.range.clone(),
+            ok: false,
+        }
+    }
+
+    let parsed_range = match parse_line_range(opts.range) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            return ReadCheckResult {
+                status: "ERROR",
+                message: "ERROR: ${msg}",
+                session: opts.session.clone(),
+                file: opts.file.clone(),
+                range: opts.range.clone(),
+                ok: false,
+            }
+        },
+    }
+
+    let norm_range = if parsed_range.has_range {
+        "${parsed_range.start_line}:${parsed_range.end_line}"
+    } else {
+        ""
+    }
+    let norm_file = normalize_file_path(opts.file)
+
+    let st = try {
+        std.sys.Fs.stat(opts.file)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ReadCheckResult {
+                status: "ERROR",
+                message: "ERROR: cannot stat '${opts.file}': ${std.sys.IoKind.message(kind)}",
+                session: opts.session.clone(),
+                file: move norm_file,
+                range: move norm_range,
+                ok: false,
+            }
+        }
+    }
+
+    let raw_bytes = try {
+        std.sys.Fs.read(opts.file)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            return ReadCheckResult {
+                status: "ERROR",
+                message: "ERROR: cannot read '${opts.file}': ${std.sys.IoKind.message(kind)}",
+                session: opts.session.clone(),
+                file: move norm_file,
+                range: move norm_range,
+                ok: false,
+            }
+        }
+    }
+
+    let target_bytes: Vec<u8> = if parsed_range.has_range {
+        extract_line_range_bytes(raw_bytes.view_of(), parsed_range.start_line, parsed_range.end_line)
+    } else {
+        move raw_bytes
+    }
+
+    let mtime_ns = st.modified.ns
+    let size_bytes = target_bytes.len()
+    let content_hash = std.hash.xxh64(target_bytes.view_of(), 0x517cc1b727220a95u64)
+    let est_tok = bcomp.filter.est_tokens(size_bytes)
+    let now_ns = std.time.wall_ns()
+
+    let cache_dir = resolve_cache_dir(opts.cache_dir)
+    let store_path = session_store_path(cache_dir, opts.session)
+    let store = load_session_store(store_path)
+
+    let key = "${norm_file}\t${norm_range}"
+    let found_idx: Option<u64> = .None
+    for i in 0..store.entries.len() {
+        if store.entries[i].key == key {
+            found_idx = .Some(i)
+            break
+        }
+    }
+
+    store.turn_counter = store.turn_counter + 1
+    let current_turn = store.turn_counter
+
+    match found_idx {
+        .None => {
+            store.entries.push(CachedReadEntry {
+                key: move key,
+                mtime_ns: mtime_ns,
+                size_bytes: size_bytes,
+                content_hash: content_hash,
+                est_tokens: est_tok,
+                first_turn: current_turn,
+                read_count: 1,
+                timestamp_ns: now_ns,
+            })
+            save_session_store(store_path, store)
+            ReadCheckResult {
+                status: "MISS",
+                message: "MISS: first read in this session (~${est_tok} tokens)",
+                session: opts.session.clone(),
+                file: move norm_file,
+                range: move norm_range,
+                est_tokens: est_tok,
+                size_bytes: size_bytes,
+                mtime_ns: mtime_ns,
+                content_hash: hex_u64(content_hash),
+                first_turn: current_turn,
+                current_turn: current_turn,
+                read_count: 1,
+                ok: true,
+            }
+        },
+        .Some(idx) => {
+            let prev = store.entries[idx]
+            let unchanged = (prev.content_hash == content_hash && prev.size_bytes == size_bytes)
+            if unchanged {
+                let new_count = prev.read_count + 1
+                let first_turn = prev.first_turn
+                let updated = CachedReadEntry {
+                    key: prev.key.clone(),
+                    mtime_ns: mtime_ns,
+                    size_bytes: size_bytes,
+                    content_hash: content_hash,
+                    est_tokens: est_tok,
+                    first_turn: first_turn,
+                    read_count: new_count,
+                    timestamp_ns: now_ns,
+                }
+                let _ = try {
+                    let _ = std.Vec.replace(mut store.entries, idx, move updated)?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+                save_session_store(store_path, store)
+                ReadCheckResult {
+                    status: "HIT",
+                    message: "HIT: unchanged since earlier read in this session (skip re-reading ~${est_tok} tokens)",
+                    session: opts.session.clone(),
+                    file: move norm_file,
+                    range: move norm_range,
+                    est_tokens: est_tok,
+                    size_bytes: size_bytes,
+                    mtime_ns: mtime_ns,
+                    content_hash: hex_u64(content_hash),
+                    first_turn: first_turn,
+                    current_turn: current_turn,
+                    read_count: new_count,
+                    ok: true,
+                }
+            } else {
+                let new_count = prev.read_count + 1
+                let updated = CachedReadEntry {
+                    key: prev.key.clone(),
+                    mtime_ns: mtime_ns,
+                    size_bytes: size_bytes,
+                    content_hash: content_hash,
+                    est_tokens: est_tok,
+                    first_turn: current_turn,
+                    read_count: new_count,
+                    timestamp_ns: now_ns,
+                }
+                let _ = try {
+                    let _ = std.Vec.replace(mut store.entries, idx, move updated)?
+                    true
+                } catch {
+                    std.NotFound => false
+                }
+                save_session_store(store_path, store)
+                ReadCheckResult {
+                    status: "CHANGED",
+                    message: "CHANGED: file modified since earlier read in this session (re-read ~${est_tok} tokens)",
+                    session: opts.session.clone(),
+                    file: move norm_file,
+                    range: move norm_range,
+                    est_tokens: est_tok,
+                    size_bytes: size_bytes,
+                    mtime_ns: mtime_ns,
+                    content_hash: hex_u64(content_hash),
+                    first_turn: current_turn,
+                    current_turn: current_turn,
+                    read_count: new_count,
+                    ok: true,
+                }
+            }
+        },
+    }
+}
+
+pub fn format_text_result(res: ReadCheckResult) -> str {
+    "${res.message}\n"
+}
+
+pub fn format_json_result(res: ReadCheckResult) -> str {
+    std.json.encode(res)
+}

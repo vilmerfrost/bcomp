@@ -1,7 +1,7 @@
 # bcomp Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 1 (`bcomp filter`, `bcomp run --`, `bcomp filter-bench`) Complete** — ready for **Slice 2 (`bcomp pack`)**
+- **Status:** **Slice 2 (`bcomp pack`, `bcomp read-check`, `bcomp mcp`) Complete** — ready for **Slice 3 (`bcomp rules`)**
 
 ## Milestones
 
@@ -10,8 +10,42 @@
 | Repo bootstrap & 4-layer architecture | Done | Standalone Blood package + `DESIGN.md` / `PLAN.md` |
 | **Slice 0:** `bcomp audit` read-only Claude/Codex session & Turn-0 token profiler | Done | Streaming Blood JSONL scanner (`audit.blood`, `main.blood`, `audit_tests.blood`); `0` lint findings, release binary scans multi-GB logs at `~1.1 GB/s` |
 | **Slice 1:** `bcomp filter` `<1 ms` shell/test/diff/build/json output compressor + `bcomp run --` + `bcomp filter-bench` | Done | Pure-Blood compressors (`filter.blood`, `filter_bench.blood`, `filter_tests.blood`); `0` lint findings, `19/19` tests passing, `22/22` adversarial failure cases (`0` dropped errors), sub-millisecond `p50`/`p95` latency on 83.8k replayed shell calls |
-| **Slice 2:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + duplicate-read blocker + MCP | Next | Targets #2 measured leak (`Read` / `code_read` + repeated same-file reads) |
-| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + slim Turn-0 + replay benchmark (`bcomp bench`) | Planned | Targets #3 measured leak (Claude Turn-0 gap) while preserving `96%+` prompt cache hits |
+| **Slice 2:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + duplicate-read blocker + MCP | Done | Pure-Blood symbol/dependency graph, split `.idx`/`.det` binary cache (`pack.blood`), per-session read cache (`read_cache.blood`), and stdio JSON-RPC 2.0 MCP server (`mcp.blood`); `0` lint findings, `26/26` tests passing, `~10.8 ms` warm pack on a ~3k-file repo (`-96.3%` tokens) |
+| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + slim Turn-0 + replay benchmark (`bcomp bench`) | Next | Targets #3 measured leak (Claude Turn-0 gap) while preserving `96%+` prompt cache hits |
+
+---
+
+## Slice 2 Summary (`bcomp pack`, `bcomp read-check`, `bcomp mcp`)
+
+### Implemented
+- **Fast Read-Only Repo Symbol & Dependency Graph (`pack.blood`):**
+  - Read-only repo scanner respecting root and nested `.gitignore` rules while skipping `.git`, `.blood`, `node_modules`, `__pycache__`, `.venv`, build directories, oversized files, and binary (NUL-byte) files.
+  - Linear-time outline & local import extractors for Python (`.py`), Blood (`.blood`), TypeScript/JavaScript (`.ts`/`.tsx`/`.js`/`.jsx`/`.mjs`/`.cjs`), Markdown (`.md`), and TOML (`.toml`) — capturing clean signatures with `Lstart-Lend` line ranges (never full function bodies).
+  - Split two-file local binary cache (`<cache-dir>/repos/repo_<hash>.idx` + `.det`, stored outside target repos so target repos remain 100% untouched):
+    - `.idx` holds directory stamps, per-file `(mtime, size, hash, line_count, sym_index_text)`, precomputed 1-hop `callees`/`callers` adjacency lists, and recent git commits keyed on `.git/HEAD` SHA (zero subprocesses on warm runs).
+    - `.det` holds per-file full symbol outlines and imports, read lazily via `std.sys.Fs.read_exact_at` only for the top ranked target files (`<= 12` files).
+    - Automatically detects file/directory edits and performs incremental re-parsing of only changed files.
+- **Hard-Budgeted Task Capsule Compiler (`bcomp pack`):**
+  - CLI: `bcomp pack --repo PATH --task "..." [--files f1,f2] [--budget 4000] [--cache-dir PATH] [--json]`.
+  - Ranks files using zero-allocation case-insensitive query matching across stems, paths, and symbol names, explicit `--files` boosts, 1-hop caller/callee edges, covering test discovery (by import graph, filename stem, and Blood namespace), and recent git commits touching ranked files.
+  - Packs strictly within `--budget` estimated tokens in deterministic priority order: (1) Target file outlines & local imports, (2) Direct callers/callees & covering tests, (3) Recent git commits, (4) Exact token/savings/cache/latency footer. Enforces `est_tokens(output) <= budget` strictly.
+- **Per-Session Duplicate-Read Blocker (`read_cache.blood`):**
+  - CLI: `bcomp read-check --session ID --file PATH [--range L1:L2] [--cache-dir PATH] [--json]`.
+  - Tracks `(mtime, size, xxh64 content_hash, est_tokens, turn)` per `(session, normalized_file, line_range)` in an atomic local binary store.
+  - Returns `MISS` on first read, `HIT: unchanged since earlier read in this session (skip re-reading ~N tokens)` on unchanged repeats (including unchanged line ranges even when other lines change), and `CHANGED` when file/range content changes on disk.
+- **Thin Stdio JSON-RPC 2.0 MCP Server (`mcp.blood`):**
+  - CLI: `bcomp mcp [--cache-dir PATH]`.
+  - Supports both newline-delimited JSON-RPC (MCP 2024-11-05+) and `Content-Length` framing over stdio; implements `initialize`, `notifications/initialized`, `ping`, `tools/list`, and `tools/call` exposing `bcomp_pack`, `bcomp_read_check`, and `bcomp_filter` with zero external dependencies and zero edits to target repos or agent harnesses.
+- **Verification (`pack_tests.blood`):**
+  - `26/26` total tests passing (`blood test`), `0` lint findings (`blood lint`), clean release binary (`blood build --release -o ./bcomp`).
+
+### Live Benchmark (Anonymized)
+- **Large mixed-language repo (`2,989` indexed source files, `--budget 4000`):**
+  - **Cold:** `564.9 ms` (full walk, outline/import extraction, dependency graph, 200-commit git index, cache write).
+  - **Warm (5 runs):** **`10.8 ms`–`12.1 ms`** (`<15 ms` target met with full 2,989-file `stat` freshness verification and zero subprocesses).
+  - **Token Savings:** `108,719 -> 3,980 / 4,000 tok` (**`-96.3%`** vs reading the 4 matched target files in full; includes 12 covering tests and 5 recent commits).
+- **Small Blood repo (`16` indexed files, `--budget 1200`):**
+  - **Cold:** `30.9 ms` · **Warm:** **`0.3 ms`** · **Token Savings:** `62,227 -> 1,183 / 1,200 tok` (**`-98.1%`**).
 
 ---
 
