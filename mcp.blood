@@ -1,7 +1,8 @@
 namespace bcomp.mcp
 
 // Thin MCP (Model Context Protocol) JSON-RPC 2.0 server over stdio (`bcomp mcp`).
-// Exposes `bcomp_pack`, `bcomp_read_check`, and `bcomp_filter` with zero external deps.
+// Exposes `bcomp_pack`, `bcomp_read_check`, `bcomp_filter`, and `bcomp_rules_match`
+// with zero external deps.
 // Supports both newline-delimited JSON-RPC (MCP 2024-11-05+) and Content-Length framing.
 
 pub const MCP_PROTOCOL_VERSION: str = "2024-11-05"
@@ -51,7 +52,8 @@ priv fn tools_list_result_json() -> str {
     let pack_tool = "{\"name\":\"bcomp_pack\",\"description\":\"Compile a hard-budgeted task capsule for a repository: ranked file outlines (signatures + line ranges), 1-hop callers/callees, covering tests, and recent git commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target repository (read-only)\"},\"task\":{\"type\":\"string\",\"description\":\"Task description or search keywords\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional explicit file paths to prioritize (array or comma-separated)\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum output tokens (default 4000)\",\"default\":4000},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"repo\",\"task\"]}}"
     let read_tool = "{\"name\":\"bcomp_read_check\",\"description\":\"Per-session duplicate-read blocker. Returns MISS on first read, a 1-line HIT stub ('unchanged since turn N (sha256 match)') on duplicate unchanged reads, FORCE when force=true, or CHANGED if modified on disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"description\":\"Session identifier\"},\"file\":{\"type\":\"string\",\"description\":\"Path to file to check\"},\"range\":{\"type\":\"string\",\"description\":\"Optional 1-indexed inclusive line range L1:L2\"},\"force\":{\"type\":\"boolean\",\"description\":\"Force verbatim re-read even if sha256 matches\",\"default\":false},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"session\",\"file\"]}}"
     let filter_tool = "{\"name\":\"bcomp_filter\",\"description\":\"Compress noisy shell, test, git diff, build, or JSON tool output while preserving 100% of errors, failures, stack traces, and diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw tool output text to compress\"},\"kind\":{\"type\":\"string\",\"enum\":[\"auto\",\"test\",\"git\",\"build\",\"json\",\"generic\"],\"description\":\"Output category (default auto)\",\"default\":\"auto\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional command hint for auto-classification\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"Target non-error line cap (default 80)\",\"default\":80}},\"required\":[\"input\"]}}"
-    "{\"tools\":[${pack_tool},${read_tool},${filter_tool}]}"
+    let rules_tool = "{\"name\":\"bcomp_rules_match\",\"description\":\"Just-In-Time rule injector (<1 ms). Matches only declarative rules whose globs/commands trigger for the upcoming action, enforces strict token budget, deduplicates per session, and honors BCOMP_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rules\":{\"type\":\"string\",\"description\":\"Path to TOML/Markdown rules file or directory\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional file paths to match against rule globs\"},\"file\":{\"type\":\"string\",\"description\":\"Optional single file path alias\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional shell command trigger to match\"},\"session\":{\"type\":\"string\",\"description\":\"Optional session ID for per-session rule deduplication\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum injected tokens (default 800)\",\"default\":800},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"rules\"]}}"
+    "{\"tools\":[${pack_tool},${read_tool},${filter_tool},${rules_tool}]}"
 }
 
 priv fn get_opt_str(obj: std.json.Value, key: str) -> str {
@@ -200,6 +202,40 @@ priv fn handle_tool_call(
         )
         let out_text = std.text.from_utf8_lossy(res.output.view_of())
         return json_response_ok(id_json, make_tool_result_json(out_text, false))
+    }
+
+    if tool_name == "bcomp_rules_match" {
+        let rules_path = get_opt_str(args_val, "rules")
+        if rules_path.is_empty() {
+            return json_response_ok(id_json, make_tool_result_json("error: missing required argument 'rules'", true))
+        }
+        let files = get_files_arg(args_val)
+        let single_file = get_opt_str(args_val, "file").trim()
+        if !single_file.is_empty() {
+            files.push(move single_file)
+        }
+        let cmd = get_opt_str(args_val, "cmd")
+        let session = get_opt_str(args_val, "session")
+        let budget = get_opt_u64(args_val, "budget", bcomp.rules.DEFAULT_BUDGET_TOKENS)
+        let cdir = get_opt_str(args_val, "cache_dir")
+        let eff_cdir = if cdir.is_empty() { default_cache_dir.clone() } else { move cdir }
+
+        let res = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: move rules_path,
+            files: move files,
+            cmd: move cmd,
+            session: move session,
+            cache_dir: move eff_cdir,
+            budget: budget,
+            as_json: false,
+        })
+        if res.disabled {
+            return json_response_ok(id_json, make_tool_result_json("", false))
+        }
+        if !res.ok {
+            return json_response_ok(id_json, make_tool_result_json("error: ${res.error}", true))
+        }
+        return json_response_ok(id_json, make_tool_result_json(res.rendered, false))
     }
 
     json_response_err(id_json, -32602, "unknown tool: ${tool_name}")

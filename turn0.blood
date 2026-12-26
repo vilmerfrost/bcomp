@@ -1,0 +1,842 @@
+namespace bcomp.turn0
+
+// 100% read-only Turn-0 Slimmer Profiler (`bcomp turn0-plan`).
+// Inspects repo-local and user global instruction files (CLAUDE.md, AGENTS.md,
+// skills dirs, settings.json hooks), classifies sections into Immutable Core
+// (locked in Turn-0 prefix for 96%+ prompt cache hits) vs JIT Candidates
+// (movable to `bcomp rules`), and estimates exact Turn-0 token reduction
+// without ever modifying any live config files.
+
+pub struct Turn0PlanOptions {
+    pub repo_dir: str = ".",
+    pub claude_dir: str = "",
+    pub codex_dir: str = "",
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Turn0Section {
+    pub source: str,
+    pub scope: str, // "repo" | "claude" | "codex"
+    pub kind: str,  // "markdown" | "skill" | "hook"
+    pub heading: str,
+    pub bytes: u64,
+    pub est_tokens: u64,
+    pub classification: str, // "immutable_core" | "jit_candidate"
+    pub reason: str,
+    pub suggested_globs: Vec<str>,
+    pub suggested_commands: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Turn0SourceSummary {
+    pub scope: str,
+    pub files_inspected: u64 = 0,
+    pub before_tokens: u64 = 0,
+    pub core_tokens: u64 = 0,
+    pub jit_tokens: u64 = 0,
+    pub reduction_pct: f64 = 0.0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Turn0PlanReport {
+    pub version: str,
+    pub read_only: bool = true,
+    pub prefix_cache_preserved: bool = true,
+    pub files_inspected: u64 = 0,
+    pub sections_total: u64 = 0,
+    pub immutable_core_sections: u64 = 0,
+    pub jit_candidate_sections: u64 = 0,
+    pub before_tokens: u64 = 0,
+    pub after_tokens: u64 = 0,
+    pub reducible_tokens: u64 = 0,
+    pub reduction_pct: f64 = 0.0,
+    pub skills_total_count: u64 = 0,
+    pub skills_full_body_tokens: u64 = 0,
+    pub hooks_total_count: u64 = 0,
+    pub by_scope: Vec<Turn0SourceSummary>,
+    pub sections: Vec<Turn0Section>,
+}
+
+// ============================================================================
+// Read-Only File & Symlink Helpers
+// ============================================================================
+
+priv fn stat_follow_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn read_text_bounded(path: str, max_bytes: u64) -> Option<str> needs { std.sys.Fs } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let raw = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)?
+    } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    .Some(std.text.from_utf8_lossy(raw.view_of()))
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        let lo = if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+        out.push_byte(lo)
+    }
+    out.to_str() ?? s
+}
+
+priv fn push_unique(mut items: Vec<str>, val: str) {
+    for i in 0..items.len() {
+        if items[i] == val {
+            return
+        }
+    }
+    items.push(val.clone())
+}
+
+priv fn pct_f64(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0
+    }
+    (part.to_f64() * 100.0) / whole.to_f64()
+}
+
+// ============================================================================
+// Markdown Section Splitting & Classification
+// ============================================================================
+
+priv struct RawMdSection {
+    heading: str,
+    text: str,
+}
+
+pub fn split_markdown_sections(content: str) -> Vec<RawMdSection> {
+    let out: Vec<RawMdSection> = Vec.new()
+    let lines = content.lines()
+    let n = lines.len()
+
+    let cur_heading: str = "(preamble)"
+    let cur_buf = std.bytes.Bytes.new()
+    let in_fence = false
+
+    for i in 0..n {
+        let ln = lines[i]
+        let trimmed = ln.trim()
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence
+            cur_buf.push_str(ln)
+            cur_buf.push_byte(10u8)
+            continue
+        }
+
+        let is_heading = false
+        let heading_title: str = ""
+        if !in_fence && trimmed.starts_with("#") {
+            let hashes: u64 = 0
+            while hashes < trimmed.len() && trimmed.byte(hashes) == 35u8 {
+                hashes = hashes + 1
+            }
+            if hashes >= 1 && hashes <= 3 && hashes < trimmed.len() && trimmed.byte(hashes) == 32u8 {
+                is_heading = true
+                heading_title = trimmed[hashes + 1..trimmed.len()].trim()
+            }
+        }
+
+        if is_heading {
+            let prev_text = cur_buf.to_str() ?? ""
+            if !prev_text.trim().is_empty() {
+                out.push(RawMdSection {
+                    heading: cur_heading.clone(),
+                    text: move prev_text,
+                })
+            }
+            cur_heading = move heading_title
+            cur_buf = std.bytes.Bytes.new()
+            cur_buf.push_str(ln)
+            cur_buf.push_byte(10u8)
+        } else {
+            cur_buf.push_str(ln)
+            cur_buf.push_byte(10u8)
+        }
+    }
+
+    let tail_text = cur_buf.to_str() ?? ""
+    if !tail_text.trim().is_empty() {
+        out.push(RawMdSection {
+            heading: move cur_heading,
+            text: move tail_text,
+        })
+    }
+    out
+}
+
+priv fn has_any_kw(hay_lower: str, kws: Vec<str>) -> bool {
+    for i in 0..kws.len() {
+        if hay_lower.contains(kws[i]) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn detect_triggers(heading_lo: str, body_lo: str, mut globs: Vec<str>, mut cmds: Vec<str>) {
+    let combined = "${heading_lo}\n${body_lo}"
+
+    // Language / file-type triggers
+    if combined.contains(".blood") || combined.contains("blood check") || combined.contains("blood test") || combined.contains("package.blood") {
+        push_unique(mut globs, "*.blood")
+        push_unique(mut globs, "package.blood")
+        push_unique(mut cmds, "blood *")
+    }
+    if combined.contains(".py") || combined.contains("pytest") || combined.contains("ruff") || combined.contains("mypy") || combined.contains("python") {
+        push_unique(mut globs, "*.py")
+        push_unique(mut cmds, "pytest*")
+        push_unique(mut cmds, "python*")
+    }
+    if combined.contains(".ts") || combined.contains(".tsx") || combined.contains("typescript") || combined.contains("vitest") || combined.contains("eslint") || combined.contains("pnpm") || combined.contains("npm ") {
+        push_unique(mut globs, "*.ts")
+        push_unique(mut globs, "*.tsx")
+        push_unique(mut cmds, "pnpm*")
+        push_unique(mut cmds, "npm*")
+    }
+    if combined.contains(".rs") || combined.contains("cargo ") || combined.contains("rustc") || combined.contains("rust ") {
+        push_unique(mut globs, "*.rs")
+        push_unique(mut globs, "Cargo.toml")
+        push_unique(mut cmds, "cargo *")
+    }
+    if combined.contains(".go") || combined.contains("go test") || combined.contains("golang") {
+        push_unique(mut globs, "*.go")
+        push_unique(mut cmds, "go *")
+    }
+    if combined.contains("dockerfile") || combined.contains("docker ") || combined.contains("container") || combined.contains("compose") {
+        push_unique(mut globs, "Dockerfile*")
+        push_unique(mut globs, "*compose*.yml")
+        push_unique(mut cmds, "docker *")
+    }
+    if combined.contains("kubernetes") || combined.contains("kubectl") || combined.contains("helm ") || combined.contains("k8s") {
+        push_unique(mut globs, "k8s/**")
+        push_unique(mut cmds, "kubectl*")
+    }
+    if combined.contains("sql") || combined.contains("migration") || combined.contains("alembic") || combined.contains("prisma") || combined.contains("database") || combined.contains("postgres") || combined.contains("sqlite") {
+        push_unique(mut globs, "*.sql")
+        push_unique(mut globs, "migrations/**")
+    }
+    if combined.contains("git ") || combined.contains("commit") || combined.contains("pull request") || combined.contains("gh pr") || combined.contains("branch") || combined.contains("rebase") {
+        push_unique(mut cmds, "git *")
+        push_unique(mut cmds, "gh *")
+    }
+    if combined.contains("test") || combined.contains("unittest") || combined.contains("jest") || combined.contains("spec") {
+        push_unique(mut globs, "*test*")
+        push_unique(mut cmds, "pytest*")
+        push_unique(mut cmds, "blood test*")
+    }
+    if combined.contains("shell") || combined.contains("bash") || combined.contains("runner") || combined.contains("sudo") || combined.contains("e2b-run") || combined.contains("parent-run") || combined.contains("gate-runner") {
+        push_unique(mut cmds, "parent-run*")
+        push_unique(mut cmds, "gate-runner*")
+    }
+    if combined.contains("toolpack") || combined.contains("code_search") || combined.contains("code_read") || combined.contains("mcp") {
+        push_unique(mut cmds, "code_*")
+    }
+    if combined.contains("delegat") || combined.contains("subworker") || combined.contains("subagent") || combined.contains("worker") || combined.contains("lane ") || combined.contains("handoff") || combined.contains("dispatch") {
+        push_unique(mut cmds, "lane *")
+        push_unique(mut cmds, "parent-register*")
+    }
+    if combined.contains("recon") || combined.contains("audit") || combined.contains("benchmark") || combined.contains("bench") {
+        push_unique(mut cmds, "bcomp *")
+    }
+    if combined.contains("browser") || combined.contains("playwright") || combined.contains("preview_") || combined.contains("frontend") || combined.contains("css") || combined.contains("react") {
+        push_unique(mut globs, "*.tsx")
+        push_unique(mut globs, "*.css")
+    }
+    if combined.contains("ci/cd") || combined.contains("github actions") || combined.contains(".github/workflows") || combined.contains("deploy") || combined.contains("terraform") {
+        push_unique(mut globs, ".github/**")
+        push_unique(mut globs, "*.tf")
+    }
+}
+
+priv fn is_immutable_core_heading(heading_lo: str) -> bool {
+    let core_kws: Vec<str> = Vec.new()
+    core_kws.push("identity")
+    core_kws.push("core law")
+    core_kws.push("core principle")
+    core_kws.push("core rule")
+    core_kws.push("non-negotiable")
+    core_kws.push("invariant")
+    core_kws.push("safety")
+    core_kws.push("security")
+    core_kws.push("never:")
+    core_kws.push("hard rule")
+    core_kws.push("communication")
+    core_kws.push("style")
+    core_kws.push("approval")
+    core_kws.push("authority")
+    core_kws.push("unknown term")
+    core_kws.push("loading and enforcement")
+    core_kws.push("guardrail")
+    core_kws.push("privacy")
+    core_kws.push("kill switch")
+    has_any_kw(heading_lo, core_kws)
+}
+
+priv fn is_jit_specific_heading(heading_lo: str) -> bool {
+    let jit_kws: Vec<str> = Vec.new()
+    jit_kws.push("runner")
+    jit_kws.push("toolpack")
+    jit_kws.push("shell")
+    jit_kws.push("commit")
+    jit_kws.push("git")
+    jit_kws.push("pr ")
+    jit_kws.push("pull request")
+    jit_kws.push("test")
+    jit_kws.push("docker")
+    jit_kws.push("kubernetes")
+    jit_kws.push("deploy")
+    jit_kws.push("database")
+    jit_kws.push("migration")
+    jit_kws.push("sql")
+    jit_kws.push("frontend")
+    jit_kws.push("backend")
+    jit_kws.push("python")
+    jit_kws.push("typescript")
+    jit_kws.push("rust")
+    jit_kws.push("blood")
+    jit_kws.push("delegation layer")
+    jit_kws.push("subworker")
+    jit_kws.push("subagent")
+    jit_kws.push("settle")
+    jit_kws.push("handoff")
+    jit_kws.push("recon")
+    jit_kws.push("skill")
+    jit_kws.push("hook")
+    jit_kws.push("mcp")
+    jit_kws.push("browser")
+    jit_kws.push("lint")
+    jit_kws.push("benchmark")
+    jit_kws.push("ci")
+    jit_kws.push("release")
+    jit_kws.push("doc")
+    has_any_kw(heading_lo, jit_kws)
+}
+
+pub struct MarkdownSectionInput {
+    pub source: str,
+    pub scope: str,
+    pub heading: str,
+    pub text: str,
+}
+
+pub fn classify_markdown_section(inp: MarkdownSectionInput) -> Turn0Section {
+    let bytes = inp.text.len()
+    let est_tok = bcomp.filter.est_tokens(bytes)
+    let h_lo = to_ascii_lower(inp.heading)
+    let b_lo = to_ascii_lower(inp.text)
+
+    let globs: Vec<str> = Vec.new()
+    let cmds: Vec<str> = Vec.new()
+    detect_triggers(h_lo, b_lo, mut globs, mut cmds)
+
+    let has_triggers = !globs.is_empty() || !cmds.is_empty()
+
+    let is_core = false
+    let reason: str = ""
+
+    if inp.heading == "(preamble)" && est_tok <= 120 {
+        is_core = true
+        reason = "compact top-level repo/agent identity (keep in cached Turn-0 prefix)"
+    } else if is_immutable_core_heading(h_lo) && !is_jit_specific_heading(h_lo) {
+        is_core = true
+        reason = "universal safety/identity/workflow invariant (must stay in Turn-0 prefix)"
+    } else if is_jit_specific_heading(h_lo) {
+        is_core = false
+        reason = "tool/path/workflow-specific guidance (inject just-in-time via bcomp rules)"
+    } else if has_triggers && est_tok >= 40 {
+        is_core = false
+        reason = "references specific file patterns or CLI commands (JIT rule candidate)"
+    } else if est_tok >= 250 && (b_lo.contains("```") || b_lo.contains("|---") || b_lo.contains("example")) {
+        is_core = false
+        reason = "large reference/example block (move to JIT rule or on-demand doc)"
+    } else {
+        is_core = true
+        reason = "compact general instruction (keep in cached Turn-0 prefix)"
+    }
+
+    let final_globs = if is_core { Vec.new() } else { move globs }
+    let final_cmds = if is_core { Vec.new() } else { move cmds }
+
+    Turn0Section {
+        source: inp.source.clone(),
+        scope: inp.scope.clone(),
+        kind: "markdown",
+        heading: inp.heading.clone(),
+        bytes: bytes,
+        est_tokens: est_tok,
+        classification: if is_core { "immutable_core" } else { "jit_candidate" },
+        reason: move reason,
+        suggested_globs: move final_globs,
+        suggested_commands: move final_cmds,
+    }
+}
+
+// ============================================================================
+// Inspection of Instruction Files, Skills, and Hooks
+// ============================================================================
+
+priv struct InspectAccum {
+    files_inspected: u64,
+    skills_total_count: u64,
+    skills_full_body_tokens: u64,
+    hooks_total_count: u64,
+    sections: Vec<Turn0Section>,
+}
+
+priv fn new_inspect_accum() -> InspectAccum {
+    InspectAccum {
+        files_inspected: 0,
+        skills_total_count: 0,
+        skills_full_body_tokens: 0,
+        hooks_total_count: 0,
+        sections: Vec.new(),
+    }
+}
+
+priv fn inspect_markdown_file(
+    abs_path: str,
+    display_label: str,
+    scope: str,
+    mut acc: InspectAccum,
+) needs { std.sys.Fs } {
+    let .Some(content) = read_text_bounded(abs_path, 4194304) else { return }
+    if content.trim().is_empty() {
+        return
+    }
+    acc.files_inspected = acc.files_inspected + 1
+    let raw_secs = split_markdown_sections(content)
+    for i in 0..raw_secs.len() {
+        let s = raw_secs[i]
+        let classified = classify_markdown_section(MarkdownSectionInput {
+            source: display_label.clone(),
+            scope: scope.clone(),
+            heading: s.heading.clone(),
+            text: s.text.clone(),
+        })
+        acc.sections.push(move classified)
+    }
+}
+
+priv fn inspect_skills_dir(
+    dir: str,
+    display_prefix: str,
+    scope: str,
+    mut acc: InspectAccum,
+) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    // Sort deterministically by name
+    let names: Vec<str> = Vec.new()
+    for i in 0..entries.len() {
+        if !entries[i].name.starts_with(".") {
+            names.push(entries[i].name.clone())
+        }
+    }
+    names.sort()
+
+    for i in 0..names.len() {
+        let name = names[i]
+        let full = std.path.join(dir, name)
+        let .Some(st) = stat_follow_opt(full) else { continue }
+        let skill_file: str = ""
+        match st.kind {
+            .Dir => {
+                let candidate = std.path.join(full, "SKILL.md")
+                if stat_follow_opt(candidate) is .Some(cst) {
+                    if cst.kind is .File {
+                        skill_file = move candidate
+                    }
+                }
+            },
+            .File => {
+                if name.ends_with(".md") {
+                    skill_file = move full
+                }
+            },
+            _ => {},
+        }
+        if skill_file.is_empty() {
+            continue
+        }
+        let .Some(text) = read_text_bounded(skill_file, 1048576) else { continue }
+        acc.files_inspected = acc.files_inspected + 1
+        acc.skills_total_count = acc.skills_total_count + 1
+        let full_tok = bcomp.filter.est_tokens(text.len())
+        acc.skills_full_body_tokens = acc.skills_full_body_tokens + full_tok
+
+        // Turn-0 skill catalog entry footprint: conservative estimate (~32 tok per skill catalog line,
+        // bounded by actual file tokens if tiny).
+        let catalog_bytes = std.num.min<u64>(text.len(), 140u64)
+        let catalog_tok = bcomp.filter.est_tokens(catalog_bytes)
+
+        let name_lo = to_ascii_lower(name)
+        let text_lo = to_ascii_lower(text)
+        let globs: Vec<str> = Vec.new()
+        let cmds: Vec<str> = Vec.new()
+        detect_triggers(name_lo, text_lo, mut globs, mut cmds)
+
+        // Most skills are task/domain-specific and good JIT candidates; only universal core skills stay
+        let is_core = name_lo == "readback" || name_lo == "safety" || name_lo == "core"
+        acc.sections.push(Turn0Section {
+            source: "${display_prefix}/${name}",
+            scope: scope.clone(),
+            kind: "skill",
+            heading: "skill:${name}",
+            bytes: catalog_bytes,
+            est_tokens: catalog_tok,
+            classification: if is_core { "immutable_core" } else { "jit_candidate" },
+            reason: if is_core {
+                "universal session workflow skill catalog entry"
+            } else {
+                "domain/tool-specific skill catalog entry (full body ~${full_tok} tok; trigger via bcomp rules)"
+            },
+            suggested_globs: if is_core { Vec.new() } else { move globs },
+            suggested_commands: if is_core { Vec.new() } else { move cmds },
+        })
+    }
+}
+
+priv fn inspect_settings_hooks(
+    settings_path: str,
+    display_label: str,
+    scope: str,
+    mut acc: InspectAccum,
+) needs { std.sys.Fs } {
+    let .Some(text) = read_text_bounded(settings_path, 4194304) else { return }
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let hooks_cur: Option<std.json.Cursor> = root.opt_field("hooks") ?? Option.None
+    let .Some(hc) = hooks_cur else { return }
+    if !((hc.kind() ?? std.json.Kind.Null) is .Object) {
+        return
+    }
+    acc.files_inspected = acc.files_inspected + 1
+
+    let hobj = hc
+    while true {
+        let nf: Option<std.json.Field> = hobj.next_field() ?? Option.None
+        let .Some(f) = nf else { break }
+        let ev_name = try { std.text.from_utf8_slice(f.key_raw)? } catch { std.Malformed { .. } => continue }
+        if !((f.value.kind() ?? std.json.Kind.Null) is .Array) {
+            continue
+        }
+        let arr = f.value
+        let hook_count: u64 = 0
+        while true {
+            let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+            let .Some(el) = ne else { break }
+            let nested: Option<std.json.Cursor> = el.opt_field("hooks") ?? Option.None
+            if nested is .Some(nc) && ((nc.kind() ?? std.json.Kind.Null) is .Array) {
+                let narr = nc
+                while true {
+                    let sne: Option<std.json.Cursor> = narr.next_elem() ?? Option.None
+                    let .Some(_) = sne else { break }
+                    hook_count = hook_count + 1
+                }
+            } else {
+                hook_count = hook_count + 1
+            }
+        }
+        if hook_count == 0 {
+            continue
+        }
+        acc.hooks_total_count = acc.hooks_total_count + hook_count
+
+        // Estimate conservative Turn-0 / startup prompt injection overhead for context-injecting hooks
+        let ev_lo = to_ascii_lower(ev_name)
+        let is_startup_dump = ev_lo == "sessionstart" || ev_lo == "userpromptsubmit"
+        let est_bytes_per_hook: u64 = if ev_lo == "sessionstart" {
+            900u64 // ~225 tok static session-start dump per hook
+        } else if ev_lo == "userpromptsubmit" {
+            400u64 // ~100 tok per prompt-submit context injector
+        } else {
+            80u64 // minimal metadata/guard footprint
+        }
+        let total_bytes = hook_count * est_bytes_per_hook
+        let est_tok = bcomp.filter.est_tokens(total_bytes)
+
+        let cmds: Vec<str> = Vec.new()
+        if is_startup_dump {
+            cmds.push("bcomp rules match*")
+        }
+
+        acc.sections.push(Turn0Section {
+            source: display_label.clone(),
+            scope: scope.clone(),
+            kind: "hook",
+            heading: "hooks.${ev_name} (${hook_count} hooks)",
+            bytes: total_bytes,
+            est_tokens: est_tok,
+            classification: if is_startup_dump { "jit_candidate" } else { "immutable_core" },
+            reason: if is_startup_dump {
+                "startup/prompt-submit hook injection (replace static dump with <1 ms bcomp rules match)"
+            } else {
+                "tool/lifecycle guard hook (keep active in core harness)"
+            },
+            suggested_globs: Vec.new(),
+            suggested_commands: move cmds,
+        })
+    }
+}
+
+priv fn build_scope_summary(scope: str, sections: Vec<Turn0Section>) -> Turn0SourceSummary {
+    let seen_sources: Set<str> = Set.new()
+    let before_tok: u64 = 0
+    let core_tok: u64 = 0
+    let jit_tok: u64 = 0
+    for i in 0..sections.len() {
+        let s = sections[i]
+        if s.scope != scope {
+            continue
+        }
+        seen_sources.insert(s.source.clone())
+        before_tok = before_tok + s.est_tokens
+        if s.classification == "immutable_core" {
+            core_tok = core_tok + s.est_tokens
+        } else {
+            jit_tok = jit_tok + s.est_tokens
+        }
+    }
+    Turn0SourceSummary {
+        scope: scope.clone(),
+        files_inspected: seen_sources.len(),
+        before_tokens: before_tok,
+        core_tokens: core_tok,
+        jit_tokens: jit_tok,
+        reduction_pct: pct_f64(jit_tok, before_tok),
+    }
+}
+
+// ============================================================================
+// Public Entry Point
+// ============================================================================
+
+pub fn resolve_options(opts: Turn0PlanOptions) -> Turn0PlanOptions needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let repo = if opts.repo_dir.trim().is_empty() { "." } else { opts.repo_dir.clone() }
+    let claude_dir = if !opts.claude_dir.is_empty() {
+        if opts.claude_dir == "none" { "" } else { opts.claude_dir.clone() }
+    } else if !home.is_empty() {
+        std.path.join(home, ".claude")
+    } else {
+        ""
+    }
+    let codex_dir = if !opts.codex_dir.is_empty() {
+        if opts.codex_dir == "none" { "" } else { opts.codex_dir.clone() }
+    } else if !home.is_empty() {
+        std.path.join(home, ".codex")
+    } else {
+        ""
+    }
+    Turn0PlanOptions {
+        repo_dir: move repo,
+        claude_dir: move claude_dir,
+        codex_dir: move codex_dir,
+        as_json: opts.as_json,
+    }
+}
+
+pub fn analyze_turn0(opts: Turn0PlanOptions) -> Turn0PlanReport needs { std.sys.Fs, std.sys.Env } {
+    let resolved = resolve_options(opts)
+    let acc = new_inspect_accum()
+
+    // 1. Repo-local instruction files
+    if !resolved.repo_dir.is_empty() && (std.sys.Fs.exists(resolved.repo_dir) ?? false) {
+        inspect_markdown_file(std.path.join(resolved.repo_dir, "CLAUDE.md"), "<repo>/CLAUDE.md", "repo", mut acc)
+        inspect_markdown_file(std.path.join(resolved.repo_dir, "AGENTS.md"), "<repo>/AGENTS.md", "repo", mut acc)
+        let repo_claude = std.path.join(resolved.repo_dir, ".claude")
+        if std.sys.Fs.exists(repo_claude) ?? false {
+            inspect_markdown_file(std.path.join(repo_claude, "CLAUDE.md"), "<repo>/.claude/CLAUDE.md", "repo", mut acc)
+            inspect_settings_hooks(std.path.join(repo_claude, "settings.json"), "<repo>/.claude/settings.json", "repo", mut acc)
+            inspect_skills_dir(std.path.join(repo_claude, "skills"), "<repo>/.claude/skills", "repo", mut acc)
+        }
+        let repo_codex = std.path.join(resolved.repo_dir, ".codex")
+        if std.sys.Fs.exists(repo_codex) ?? false {
+            inspect_skills_dir(std.path.join(repo_codex, "skills"), "<repo>/.codex/skills", "repo", mut acc)
+        }
+    }
+
+    // 2. Claude global config
+    if !resolved.claude_dir.is_empty() && (std.sys.Fs.exists(resolved.claude_dir) ?? false) {
+        inspect_markdown_file(std.path.join(resolved.claude_dir, "CLAUDE.md"), "~/.claude/CLAUDE.md", "claude", mut acc)
+        inspect_settings_hooks(std.path.join(resolved.claude_dir, "settings.json"), "~/.claude/settings.json", "claude", mut acc)
+        inspect_skills_dir(std.path.join(resolved.claude_dir, "skills"), "~/.claude/skills", "claude", mut acc)
+    }
+
+    // 3. Codex global config
+    if !resolved.codex_dir.is_empty() && (std.sys.Fs.exists(resolved.codex_dir) ?? false) {
+        inspect_markdown_file(std.path.join(resolved.codex_dir, "AGENTS.md"), "~/.codex/AGENTS.md", "codex", mut acc)
+        inspect_skills_dir(std.path.join(resolved.codex_dir, "skills"), "~/.codex/skills", "codex", mut acc)
+    }
+
+    let core_secs: u64 = 0
+    let jit_secs: u64 = 0
+    let before_tok: u64 = 0
+    let after_tok: u64 = 0
+    let reducible_tok: u64 = 0
+
+    for i in 0..acc.sections.len() {
+        let s = acc.sections[i]
+        before_tok = before_tok + s.est_tokens
+        if s.classification == "immutable_core" {
+            core_secs = core_secs + 1
+            after_tok = after_tok + s.est_tokens
+        } else {
+            jit_secs = jit_secs + 1
+            reducible_tok = reducible_tok + s.est_tokens
+        }
+    }
+
+    let by_scope: Vec<Turn0SourceSummary> = Vec.new()
+    by_scope.push(build_scope_summary("repo", acc.sections))
+    by_scope.push(build_scope_summary("claude", acc.sections))
+    by_scope.push(build_scope_summary("codex", acc.sections))
+
+    Turn0PlanReport {
+        version: bcomp.version(),
+        read_only: true,
+        prefix_cache_preserved: true,
+        files_inspected: acc.files_inspected,
+        sections_total: acc.sections.len(),
+        immutable_core_sections: core_secs,
+        jit_candidate_sections: jit_secs,
+        before_tokens: before_tok,
+        after_tokens: after_tok,
+        reducible_tokens: reducible_tok,
+        reduction_pct: pct_f64(reducible_tok, before_tok),
+        skills_total_count: acc.skills_total_count,
+        skills_full_body_tokens: acc.skills_full_body_tokens,
+        hooks_total_count: acc.hooks_total_count,
+        by_scope: move by_scope,
+        sections: move acc.sections,
+    }
+}
+
+// Synthesize concise in-memory JIT rules from a Turn0PlanReport for `bcomp bench` replay latency measurement.
+pub fn synthesize_jit_rules_from_plan(plan: Turn0PlanReport) -> Vec<bcomp.rules.Rule> {
+    let rules: Vec<bcomp.rules.Rule> = Vec.new()
+    let idx: u64 = 0
+    for i in 0..plan.sections.len() {
+        let s = plan.sections[i]
+        if s.classification != "jit_candidate" {
+            continue
+        }
+        let globs = s.suggested_globs.clone()
+        let cmds = s.suggested_commands.clone()
+        if globs.is_empty() && cmds.is_empty() {
+            // Default broad trigger if none detected
+            cmds.push("git *")
+        }
+        idx = idx + 1
+        rules.push(bcomp.rules.Rule {
+            id: "jit-${s.scope}-${idx}",
+            priority: if s.est_tokens >= 150 { 80u64 } else { 50u64 },
+            globs: move globs,
+            commands: move cmds,
+            always: false,
+            body: "${s.heading}: apply ${s.source} guidance (${s.est_tokens} tok moved from Turn-0).",
+            source: s.source.clone(),
+        })
+    }
+    rules
+}
+
+// ============================================================================
+// Formatting (100% read-only, anonymized, no raw personal paths or secrets)
+// ============================================================================
+
+priv fn fmt_pct_1(v: f64) -> str {
+    let x10 = (v * 10.0 + 0.5).to_u64()
+    bcomp.filter.fmt_pct_tenths(x10)
+}
+
+pub fn format_text_report(r: Turn0PlanReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bcomp turn0-plan — Read-Only Turn-0 Slimmer Profiler\n")
+    b.push_str("=====================================================\n")
+    b.push_str("Mode: 100% read-only (0 files modified) | Prefix cache preserved: yes (96%+ target)\n")
+    b.push_str("Files inspected: ${r.files_inspected} | Sections: ${r.sections_total} (${r.immutable_core_sections} Immutable Core, ${r.jit_candidate_sections} JIT Candidates)\n")
+    b.push_str("Skills found: ${r.skills_total_count} (full bodies ~${bcomp.filter.fmt_u64_commas(r.skills_full_body_tokens)} tok) | Hooks found: ${r.hooks_total_count}\n")
+    b.push_str("\nTurn-0 Token Reduction Estimate (before -> after):\n")
+    b.push_str("  Total:  ${bcomp.filter.fmt_u64_commas(r.before_tokens)} -> ${bcomp.filter.fmt_u64_commas(r.after_tokens)} tok (-${bcomp.filter.fmt_u64_commas(r.reducible_tokens)} tok, -${fmt_pct_1(r.reduction_pct)}%)\n")
+
+    for i in 0..r.by_scope.len() {
+        let sc = r.by_scope[i]
+        if sc.before_tokens > 0 {
+            b.push_str("  [${sc.scope}] ${bcomp.filter.fmt_u64_commas(sc.before_tokens)} -> ${bcomp.filter.fmt_u64_commas(sc.core_tokens)} tok (-${bcomp.filter.fmt_u64_commas(sc.jit_tokens)} tok, -${fmt_pct_1(sc.reduction_pct)}%)\n")
+        }
+    }
+
+    b.push_str("\nImmutable Core (keep locked in Turn-0 prefix):\n")
+    let shown_core: u64 = 0
+    for i in 0..r.sections.len() {
+        let s = r.sections[i]
+        if s.classification == "immutable_core" {
+            b.push_str("  [CORE] ${s.source} :: ${s.heading} (~${bcomp.filter.fmt_u64_commas(s.est_tokens)} tok) — ${s.reason}\n")
+            shown_core = shown_core + 1
+        }
+    }
+    if shown_core == 0 {
+        b.push_str("  (none)\n")
+    }
+
+    b.push_str("\nJIT Candidates (move to `bcomp rules` tail injection):\n")
+    let shown_jit: u64 = 0
+    for i in 0..r.sections.len() {
+        let s = r.sections[i]
+        if s.classification == "jit_candidate" {
+            let trig_buf = std.bytes.Bytes.new()
+            if !s.suggested_globs.is_empty() {
+                trig_buf.push_str("globs=[")
+                for gi in 0..s.suggested_globs.len() {
+                    if gi > 0 { trig_buf.push_str(", ") }
+                    trig_buf.push_str(s.suggested_globs[gi])
+                }
+                trig_buf.push_str("]")
+            }
+            if !s.suggested_commands.is_empty() {
+                if !trig_buf.is_empty() { trig_buf.push_str(" ") }
+                trig_buf.push_str("cmds=[")
+                for ci in 0..s.suggested_commands.len() {
+                    if ci > 0 { trig_buf.push_str(", ") }
+                    trig_buf.push_str(s.suggested_commands[ci])
+                }
+                trig_buf.push_str("]")
+            }
+            let trig_str = trig_buf.to_str() ?? ""
+            if trig_str.is_empty() {
+                b.push_str("  [JIT]  ${s.source} :: ${s.heading} (~${bcomp.filter.fmt_u64_commas(s.est_tokens)} tok)\n")
+            } else {
+                b.push_str("  [JIT]  ${s.source} :: ${s.heading} (~${bcomp.filter.fmt_u64_commas(s.est_tokens)} tok) -> ${trig_str}\n")
+            }
+            shown_jit = shown_jit + 1
+        }
+    }
+    if shown_jit == 0 {
+        b.push_str("  (none)\n")
+    }
+    b.to_str() ?? ""
+}
+
+pub fn format_json_report(r: Turn0PlanReport) -> str {
+    std.json.encode(r)
+}

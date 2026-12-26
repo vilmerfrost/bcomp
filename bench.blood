@@ -1,0 +1,1626 @@
+namespace bcomp.bench
+
+// 100% read-only End-to-End Historical Replay Benchmark (`bcomp bench`).
+// Replays real Claude & Codex sessions across all 3 bcomp savings streams in one
+// streaming pass:
+//   1. `bcomp filter` savings on real Bash/exec shell outputs
+//   2. `bcomp read-check` savings on real duplicate unchanged file reads
+//   3. Turn-0 JIT-rule savings per turn (with real `bcomp rules match` latency
+//      and explicit 0-prefix-cache-bust verification)
+
+pub struct BenchOptions {
+    pub claude_dir: str = "",
+    pub codex_dir: str = "",
+    pub claude_config_dir: str = "",
+    pub codex_config_dir: str = "",
+    pub repo_dir: str = ".",
+    pub days: u64 = 0,
+    pub limit: u64 = 0,
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct LatencySummary {
+    pub samples: u64 = 0,
+    pub p50_us: f64 = 0.0,
+    pub p95_us: f64 = 0.0,
+    pub max_us: f64 = 0.0,
+    pub mean_us: f64 = 0.0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FilterStreamStats {
+    pub calls: u64 = 0,
+    pub compressed_calls: u64 = 0,
+    pub passthrough_calls: u64 = 0,
+    pub raw_tokens: u64 = 0,
+    pub out_tokens: u64 = 0,
+    pub saved_tokens: u64 = 0,
+    pub saved_pct: f64 = 0.0,
+    pub context_saved_tokens: u64 = 0,
+    pub latency: LatencySummary,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ReadCheckStreamStats {
+    pub total_reads: u64 = 0,
+    pub first_reads: u64 = 0,
+    pub duplicate_hits: u64 = 0,
+    pub changed_reads: u64 = 0,
+    pub raw_tokens: u64 = 0,
+    pub out_tokens: u64 = 0,
+    pub saved_tokens: u64 = 0,
+    pub saved_pct: f64 = 0.0,
+    pub context_saved_tokens: u64 = 0,
+    pub latency: LatencySummary,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Turn0JitStreamStats {
+    pub claude_turn0_reducible_per_turn: u64 = 0,
+    pub codex_turn0_reducible_per_turn: u64 = 0,
+    pub repo_turn0_reducible_per_turn: u64 = 0,
+    pub rules_synthesized: u64 = 0,
+    pub rules_evals: u64 = 0,
+    pub rules_injected_events: u64 = 0,
+    pub rules_injected_tokens: u64 = 0,
+    pub raw_turn0_saved_tokens: u64 = 0,
+    pub raw_net_saved_tokens: u64 = 0,
+    pub context_net_saved_tokens: u64 = 0,
+    pub prefix_cache_busts: u64 = 0,
+    pub prefix_cache_verified: bool = true,
+    pub latency: LatencySummary,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProviderBenchSummary {
+    pub provider: str,
+    pub sessions_scanned: u64 = 0,
+    pub total_turns: u64 = 0,
+    pub total_input_context_tokens: u64 = 0,
+    pub observed_cache_hit_pct: f64 = 0.0,
+    pub filter_saved_tokens: u64 = 0,
+    pub read_check_saved_tokens: u64 = 0,
+    pub turn0_net_saved_tokens: u64 = 0,
+    pub combined_raw_saved_tokens: u64 = 0,
+    pub projected_context_saved_tokens: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BenchReport {
+    pub version: str,
+    pub read_only: bool = true,
+    pub elapsed_ms: u64 = 0,
+    pub sessions_scanned: u64 = 0,
+    pub bytes_scanned: u64 = 0,
+    pub total_turns: u64 = 0,
+    pub total_input_context_tokens: u64 = 0,
+    pub observed_cache_hit_pct: f64 = 0.0,
+    pub days_filter: u64 = 0,
+    pub limit_per_provider: u64 = 0,
+    pub filter_stream: FilterStreamStats,
+    pub read_check_stream: ReadCheckStreamStats,
+    pub turn0_jit_stream: Turn0JitStreamStats,
+    pub combined_raw_saved_tokens: u64 = 0,
+    pub projected_context_saved_tokens: u64 = 0,
+    pub projected_context_saved_pct: f64 = 0.0,
+    pub projected_billed_equiv_saved_tokens: u64 = 0,
+    pub overall_latency: LatencySummary,
+    pub claude: ProviderBenchSummary,
+    pub codex: ProviderBenchSummary,
+}
+
+// ============================================================================
+// Internal Accumulators & Streaming Helpers
+// ============================================================================
+
+priv const STREAM_BUF_CAP: u64 = 262144
+priv const MAX_SINGLE_LINE_BYTES: u64 = 67108864
+priv const DAY_NS: i64 = 86400000000000
+
+priv struct FileCandidate {
+    path: str,
+    modified_ns: i64,
+}
+
+priv struct ReadPending {
+    key: str,
+    file_paths: Vec<str>,
+}
+
+priv struct ReadSeenEntry {
+    digest_hex: str,
+    first_turn: u64,
+}
+
+priv struct SessionReplay {
+    is_claude: bool,
+    // Usage & turn tracking
+    seen_msg_ids: Set<str>,
+    turns: u64,
+    turn0_input: u64,
+    has_turn0: bool,
+    total_input: u64,
+    cache_read: u64,
+    // Codex usage fallback
+    codex_tur_turns: u64,
+    codex_tur_turn0: u64,
+    codex_tur_has_turn0: bool,
+    codex_tur_total_in: u64,
+    codex_tur_cache_read: u64,
+    codex_tc_turns: u64,
+    codex_tc_turn0: u64,
+    codex_tc_has_turn0: bool,
+    codex_tc_total_in: u64,
+    codex_tc_cache_read: u64,
+    codex_tc_has_last: bool,
+    codex_tc_last_in: u64,
+    codex_tc_last_out: u64,
+    codex_tc_last_cached: u64,
+    // Pending tool calls
+    shell_cmd_by_id: Map<str, str>,
+    read_by_id: Map<str, ReadPending>,
+    // Per-session read-check state & JIT rule dedup state
+    read_seen: Map<str, ReadSeenEntry>,
+    rules_seen_ids: Set<str>,
+    // Context-window active carry accumulators (reset on compaction)
+    active_filter_saved_window: u64,
+    active_read_saved_window: u64,
+    active_jit_injected_window: u64,
+    // Session totals
+    session_filter_saved_raw: u64,
+    session_filter_saved_ctx: u64,
+    session_read_saved_raw: u64,
+    session_read_saved_ctx: u64,
+    session_jit_injected_raw: u64,
+    session_jit_injected_ctx: u64,
+}
+
+priv fn new_session_replay(is_claude: bool) -> SessionReplay {
+    SessionReplay {
+        is_claude: is_claude,
+        seen_msg_ids: Set.new(),
+        turns: 0,
+        turn0_input: 0,
+        has_turn0: false,
+        total_input: 0,
+        cache_read: 0,
+        codex_tur_turns: 0,
+        codex_tur_turn0: 0,
+        codex_tur_has_turn0: false,
+        codex_tur_total_in: 0,
+        codex_tur_cache_read: 0,
+        codex_tc_turns: 0,
+        codex_tc_turn0: 0,
+        codex_tc_has_turn0: false,
+        codex_tc_total_in: 0,
+        codex_tc_cache_read: 0,
+        codex_tc_has_last: false,
+        codex_tc_last_in: 0,
+        codex_tc_last_out: 0,
+        codex_tc_last_cached: 0,
+        shell_cmd_by_id: Map.new(),
+        read_by_id: Map.new(),
+        read_seen: Map.new(),
+        rules_seen_ids: Set.new(),
+        active_filter_saved_window: 0,
+        active_read_saved_window: 0,
+        active_jit_injected_window: 0,
+        session_filter_saved_raw: 0,
+        session_filter_saved_ctx: 0,
+        session_read_saved_raw: 0,
+        session_read_saved_ctx: 0,
+        session_jit_injected_raw: 0,
+        session_jit_injected_ctx: 0,
+    }
+}
+
+@derive(Copy)
+priv struct ProviderAgg {
+    sessions: u64,
+    turns: u64,
+    total_input_context: u64,
+    cache_read: u64,
+    filter_saved_raw: u64,
+    read_saved_raw: u64,
+    turn0_net_raw: u64,
+    ctx_saved: u64,
+}
+
+priv fn new_provider_agg() -> ProviderAgg {
+    ProviderAgg {
+        sessions: 0,
+        turns: 0,
+        total_input_context: 0,
+        cache_read: 0,
+        filter_saved_raw: 0,
+        read_saved_raw: 0,
+        turn0_net_raw: 0,
+        ctx_saved: 0,
+    }
+}
+
+priv struct BenchAccum {
+    bytes_scanned: u64,
+    // Stream 1: filter
+    filter_calls: u64,
+    filter_compressed: u64,
+    filter_passthrough: u64,
+    filter_raw_tok: u64,
+    filter_out_tok: u64,
+    filter_ctx_saved: u64,
+    filter_lat_ns: Vec<u64>,
+    // Stream 2: read-check
+    read_total: u64,
+    read_first: u64,
+    read_dup_hits: u64,
+    read_changed: u64,
+    read_raw_tok: u64,
+    read_out_tok: u64,
+    read_ctx_saved: u64,
+    read_lat_ns: Vec<u64>,
+    // Stream 3: Turn-0 JIT rules
+    claude_turn0_trim: u64,
+    codex_turn0_trim: u64,
+    repo_turn0_trim: u64,
+    jit_rules: Vec<bcomp.rules.Rule>,
+    rules_evals: u64,
+    rules_injected_events: u64,
+    rules_injected_tok: u64,
+    turn0_raw_saved_gross: u64,
+    turn0_raw_saved_net: u64,
+    turn0_ctx_saved_net: u64,
+    rules_lat_ns: Vec<u64>,
+    // Providers
+    claude: ProviderAgg,
+    codex: ProviderAgg,
+}
+
+priv fn bytes_eq(a: [u8], b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn trim_ascii_slice(raw: [u8]) -> [u8] {
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end {
+        let b = raw[start]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    while end > start {
+        let b = raw[end - 1]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    raw[start..end]
+}
+
+priv fn find_newline(data: [u8], from: u64) -> Option<u64> {
+    let i = from
+    let n = data.len()
+    while i < n {
+        if data[i] == 10u8 {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn is_claude_shell_tool(name: str) -> bool {
+    name == "Bash" || name == "bash"
+}
+
+priv fn is_codex_shell_tool(name: str) -> bool {
+    name == "exec"
+        || name == "exec_command"
+        || name == "shell"
+        || name == "shell_command"
+        || name == "Bash"
+        || name == "bash"
+}
+
+priv fn is_read_tool_name(name: str) -> bool {
+    name == "Read"
+        || name == "read_file"
+        || name == "code_read"
+        || name == "mcp__worker-toolpack__code_read"
+        || name == "mcp__filesystem__read_file"
+}
+
+priv fn extract_text_content(c: std.json.Cursor) -> str {
+    let k = c.kind() ?? std.json.Kind.Null
+    match k {
+        .Str => c.as_str() ?? "",
+        .Array => {
+            let out = std.bytes.Bytes.new()
+            let arr = c
+            while true {
+                let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+                let .Some(el) = ne else { break }
+                let ek = el.kind() ?? std.json.Kind.Null
+                match ek {
+                    .Str => {
+                        let s = el.as_str() ?? ""
+                        if !s.is_empty() {
+                            if !out.is_empty() { out.push_byte(10u8) }
+                            out.push_str(s)
+                        }
+                    },
+                    .Object => {
+                        let obj = el
+                        while true {
+                            let nf: Option<std.json.Field> = obj.next_field() ?? Option.None
+                            let .Some(f) = nf else { break }
+                            if bytes_eq(f.key_raw, "text") || bytes_eq(f.key_raw, "content") {
+                                let s = f.value.as_str() ?? ""
+                                if !s.is_empty() {
+                                    if !out.is_empty() { out.push_byte(10u8) }
+                                    out.push_str(s)
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            out.to_str() ?? ""
+        },
+        _ => "",
+    }
+}
+
+priv fn extract_cmd_from_codex_input(c: std.json.Cursor) -> str {
+    let k = c.kind() ?? std.json.Kind.Null
+    match k {
+        .Object => {
+            let cmd = (c.opt_str("cmd") ?? Option.None) ?? ""
+            if !cmd.is_empty() { return cmd }
+            (c.opt_str("command") ?? Option.None) ?? ""
+        },
+        .Str => {
+            let raw = c.as_str() ?? ""
+            if raw.is_empty() {
+                return ""
+            }
+            if raw.starts_with("{") {
+                let inner = std.json.Cursor.new(std.bytes.of_str(raw))
+                let cmd = (inner.opt_str("cmd") ?? Option.None) ?? ""
+                if !cmd.is_empty() { return cmd }
+                let cmd2 = (inner.opt_str("command") ?? Option.None) ?? ""
+                if !cmd2.is_empty() { return cmd2 }
+            }
+            raw
+        },
+        _ => "",
+    }
+}
+
+priv fn extract_read_pending_from_obj(ic: std.json.Cursor) -> Option<ReadPending> {
+    if !((ic.kind() ?? std.json.Kind.Null) is .Object) {
+        return .None
+    }
+    let root = (ic.opt_str("root") ?? Option.None) ?? ""
+    let direct = (ic.opt_str("file_path") ?? Option.None) ?? ""
+    if direct.is_empty() {
+        direct = (ic.opt_str("path") ?? Option.None) ?? ""
+    }
+    if !direct.is_empty() {
+        let full = if !root.is_empty() && !direct.starts_with("/") {
+            std.path.join(root, direct)
+        } else {
+            move direct
+        }
+        let off = ic.u64_or("offset", 0) ?? 0u64
+        let lim = ic.u64_or("limit", 0) ?? 0u64
+        let rng = if off > 0 || lim > 0 { "${off}:${lim}" } else { "" }
+        let key = "${full}\t${rng}"
+        let fps: Vec<str> = Vec.new()
+        fps.push(move full)
+        return .Some(ReadPending { key: move key, file_paths: move fps })
+    }
+    // Check `slices` array (worker-toolpack `code_read`): canonical key across ALL slices
+    let sc_opt: Option<std.json.Cursor> = ic.opt_field("slices") ?? Option.None
+    if sc_opt is .Some(sc) && ((sc.kind() ?? std.json.Kind.Null) is .Array) {
+        let arr = sc
+        let key_buf = std.bytes.Bytes.new()
+        let fps: Vec<str> = Vec.new()
+        while true {
+            let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+            let .Some(el) = ne else { break }
+            let p = (el.opt_str("path") ?? Option.None) ?? ""
+            if !p.is_empty() {
+                let full = if !root.is_empty() && !p.starts_with("/") {
+                    std.path.join(root, p)
+                } else {
+                    move p
+                }
+                let s = el.u64_or("start", 0) ?? 0u64
+                let e = el.u64_or("end", 0) ?? 0u64
+                if !key_buf.is_empty() {
+                    key_buf.push_byte(124u8) // '|'
+                }
+                key_buf.push_str(full)
+                key_buf.push_byte(9u8)
+                key_buf.push_u64(s)
+                key_buf.push_byte(58u8)
+                key_buf.push_u64(e)
+                fps.push(move full)
+            }
+        }
+        if !fps.is_empty() {
+            let key = key_buf.to_str() ?? ""
+            return .Some(ReadPending { key: move key, file_paths: move fps })
+        }
+    }
+    .None
+}
+
+priv fn extract_read_pending_codex(c: std.json.Cursor) -> Option<ReadPending> {
+    let k = c.kind() ?? std.json.Kind.Null
+    match k {
+        .Object => extract_read_pending_from_obj(c),
+        .Str => {
+            let raw = c.as_str() ?? ""
+            if raw.starts_with("{") {
+                let inner = std.json.Cursor.new(std.bytes.of_str(raw))
+                extract_read_pending_from_obj(inner)
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+// ============================================================================
+// Stream Replay Handlers (Filter, Read-Check, JIT Rules)
+// ============================================================================
+
+priv fn replay_jit_rules_for_action(
+    mut sess: SessionReplay,
+    mut acc: BenchAccum,
+    files: Vec<str>,
+    cmd: str,
+) needs { std.sys.Clock } {
+    if acc.jit_rules.is_empty() {
+        return
+    }
+    let t0 = std.sys.Clock.now()
+    let res = bcomp.rules.match_rules_in_memory(
+        acc.jit_rules,
+        files,
+        cmd,
+        bcomp.rules.DEFAULT_BUDGET_TOKENS,
+        mut sess.rules_seen_ids,
+        "",
+        t0,
+        t0,
+    )
+    let t1 = std.sys.Clock.now()
+    let lat_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+    acc.rules_evals = acc.rules_evals + 1
+    acc.rules_lat_ns.push(lat_ns)
+    if res.injected_count > 0 && res.est_tokens > 0 {
+        acc.rules_injected_events = acc.rules_injected_events + res.injected_count
+        acc.rules_injected_tok = acc.rules_injected_tok + res.est_tokens
+        sess.session_jit_injected_raw = sess.session_jit_injected_raw + res.est_tokens
+        sess.active_jit_injected_window = sess.active_jit_injected_window + res.est_tokens
+    }
+}
+
+priv fn replay_shell_output(
+    mut sess: SessionReplay,
+    mut acc: BenchAccum,
+    cmd_hint: str,
+    raw_text: str,
+) needs { std.sys.Clock } {
+    if raw_text.is_empty() {
+        return
+    }
+    let raw_bytes = std.bytes.of_str(raw_text)
+    let opts = bcomp.filter.FilterOptions {
+        kind: bcomp.filter.FilterKind.Auto,
+        max_lines: bcomp.filter.DEFAULT_MAX_LINES,
+        cmd_hint: cmd_hint.clone(),
+        save_raw: false,
+    }
+    let t0 = std.sys.Clock.now()
+    let res = bcomp.filter.filter_in_memory(raw_bytes.view_of(), opts)
+    let t1 = std.sys.Clock.now()
+    let lat_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+
+    acc.filter_lat_ns.push(lat_ns)
+    acc.filter_calls = acc.filter_calls + 1
+    acc.filter_raw_tok = acc.filter_raw_tok + res.raw_tokens
+    acc.filter_out_tok = acc.filter_out_tok + res.out_tokens
+    if res.compressed {
+        acc.filter_compressed = acc.filter_compressed + 1
+        if res.raw_tokens > res.out_tokens {
+            let saved = res.raw_tokens - res.out_tokens
+            sess.session_filter_saved_raw = sess.session_filter_saved_raw + saved
+            sess.active_filter_saved_window = sess.active_filter_saved_window + saved
+        }
+    } else {
+        acc.filter_passthrough = acc.filter_passthrough + 1
+    }
+}
+
+priv fn strip_system_reminders(raw: str) -> str {
+    let open_tag = "<system-reminder>"
+    let close_tag = "</system-reminder>"
+    let has_open = try {
+        let _ = raw.find(open_tag)?
+        true
+    } catch {
+        std.NotFound => false
+    }
+    if !has_open {
+        return raw.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let pos: u64 = 0
+    let n = raw.len()
+    while pos < n {
+        let tail = raw[pos..n]
+        let open_opt: Option<u64> = try {
+            Option.Some(tail.find(open_tag)?)
+        } catch {
+            std.NotFound => Option.None
+        }
+        match open_opt {
+            .None => {
+                out.push_str(tail)
+                break
+            },
+            .Some(rel_open) => {
+                if rel_open > 0 {
+                    out.push_str(raw[pos..pos + rel_open])
+                }
+                let after_open = pos + rel_open + open_tag.len()
+                let rem = raw[after_open..n]
+                let close_opt: Option<u64> = try {
+                    Option.Some(rem.find(close_tag)?)
+                } catch {
+                    std.NotFound => Option.None
+                }
+                match close_opt {
+                    .Some(rel_close) => {
+                        pos = after_open + rel_close + close_tag.len()
+                    },
+                    .None => {
+                        // Unterminated reminder block at tail
+                        break
+                    },
+                }
+            },
+        }
+    }
+    out.to_str() ?? raw.clone()
+}
+
+priv fn replay_read_output(
+    mut sess: SessionReplay,
+    mut acc: BenchAccum,
+    pending: ReadPending,
+    raw_text: str,
+) needs { std.sys.Clock } {
+    if raw_text.is_empty() {
+        return
+    }
+    let clean_text = strip_system_reminders(raw_text)
+    let raw_bytes = std.bytes.of_str(raw_text)
+    let clean_bytes = std.bytes.of_str(clean_text)
+    let raw_tok = bcomp.filter.est_tokens(raw_bytes.len())
+    let t0 = std.sys.Clock.now()
+    let digest = bcomp.read_cache.sha256_hex(clean_bytes.view_of())
+    let prev_opt = sess.read_seen.lookup(pending.key)
+    let out_tok = raw_tok
+    match prev_opt {
+        .None => {
+            let cur_turn = if sess.turns == 0 { 1u64 } else { sess.turns }
+            sess.read_seen.insert(pending.key.clone(), ReadSeenEntry { digest_hex: move digest, first_turn: cur_turn })
+            acc.read_first = acc.read_first + 1
+        },
+        .Some(prev) => {
+            if prev.digest_hex == digest {
+                let stub = "HIT: unchanged since turn ${prev.first_turn} (sha256 match, skip re-reading ~${raw_tok} tokens)"
+                let stub_tok = bcomp.filter.est_tokens(stub.len())
+                if raw_tok > stub_tok {
+                    out_tok = stub_tok
+                    let saved = raw_tok - stub_tok
+                    sess.session_read_saved_raw = sess.session_read_saved_raw + saved
+                    sess.active_read_saved_window = sess.active_read_saved_window + saved
+                }
+                acc.read_dup_hits = acc.read_dup_hits + 1
+            } else {
+                let cur_turn = if sess.turns == 0 { 1u64 } else { sess.turns }
+                sess.read_seen.insert(pending.key.clone(), ReadSeenEntry { digest_hex: move digest, first_turn: cur_turn })
+                acc.read_changed = acc.read_changed + 1
+            }
+        },
+    }
+    let t1 = std.sys.Clock.now()
+    let lat_ns = if t1 >= t0 { t1 - t0 } else { 0u64 }
+
+    acc.read_lat_ns.push(lat_ns)
+    acc.read_total = acc.read_total + 1
+    acc.read_raw_tok = acc.read_raw_tok + raw_tok
+    acc.read_out_tok = acc.read_out_tok + out_tok
+}
+
+priv fn on_assistant_turn(mut sess: SessionReplay) {
+    // Accumulate context-window carry from active saved tool outputs / reads / JIT rules
+    sess.session_filter_saved_ctx = sess.session_filter_saved_ctx + sess.active_filter_saved_window
+    sess.session_read_saved_ctx = sess.session_read_saved_ctx + sess.active_read_saved_window
+    sess.session_jit_injected_ctx = sess.session_jit_injected_ctx + sess.active_jit_injected_window
+}
+
+priv fn on_compaction(mut sess: SessionReplay) {
+    // Compaction clears prior tool outputs from active window (conservatively reset carry)
+    sess.active_filter_saved_window = 0
+    sess.active_read_saved_window = 0
+    sess.active_jit_injected_window = 0
+}
+
+// ============================================================================
+// Streaming Claude & Codex Line Parsers
+// ============================================================================
+
+priv fn process_claude_line(
+    mut sess: SessionReplay,
+    mut acc: BenchAccum,
+    raw_line: [u8],
+) needs { std.sys.Clock } {
+    let line = trim_ascii_slice(raw_line)
+    if line.is_empty() || line[0] != 123u8 || line[line.len() - 1] != 125u8 {
+        return
+    }
+    let root = std.json.Cursor.new(line)
+    let type_opt: Option<[u8]> = root.opt_str_raw("type") ?? Option.None
+    let .Some(t_raw) = type_opt else { return }
+
+    if bytes_eq(t_raw, "assistant") {
+        let msg_opt: Option<std.json.Cursor> = root.opt_field("message") ?? Option.None
+        let .Some(mc) = msg_opt else { return }
+        if !((mc.kind() ?? std.json.Kind.Null) is .Object) { return }
+
+        // Scan tool_use blocks
+        let content_opt: Option<std.json.Cursor> = mc.opt_field("content") ?? Option.None
+        if content_opt is .Some(cc) && ((cc.kind() ?? std.json.Kind.Null) is .Array) {
+            let arr = cc
+            while true {
+                let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+                let .Some(el) = ne else { break }
+                if !((el.kind() ?? std.json.Kind.Null) is .Object) { continue }
+                let tr_opt: Option<[u8]> = el.opt_str_raw("type") ?? Option.None
+                if !(tr_opt is .Some(tr) && bytes_eq(tr, "tool_use")) { continue }
+                let name = (el.opt_str("name") ?? Option.None) ?? ""
+                let tid = (el.opt_str("id") ?? Option.None) ?? ""
+                if tid.is_empty() { continue }
+                let inp_opt: Option<std.json.Cursor> = el.opt_field("input") ?? Option.None
+                if is_claude_shell_tool(name) {
+                    let cmd = if inp_opt is .Some(ic) {
+                        (ic.opt_str("command") ?? Option.None) ?? ""
+                    } else {
+                        ""
+                    }
+                    replay_jit_rules_for_action(mut sess, mut acc, Vec.new(), cmd)
+                    sess.shell_cmd_by_id.insert(move tid, move cmd)
+                } else if is_read_tool_name(name) {
+                    if inp_opt is .Some(ic) {
+                        if extract_read_pending_from_obj(ic) is .Some(rp) {
+                            replay_jit_rules_for_action(mut sess, mut acc, rp.file_paths, "")
+                            sess.read_by_id.insert(move tid, move rp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Deduplicated usage & turn counting by message.id
+        let msg_id = (mc.opt_str("id") ?? Option.None) ?? ""
+        let count_usage = if msg_id.is_empty() {
+            true
+        } else if sess.seen_msg_ids.contains(msg_id) {
+            false
+        } else {
+            sess.seen_msg_ids.insert(move msg_id)
+            true
+        }
+        if count_usage {
+            let uc_opt: Option<std.json.Cursor> = mc.opt_field("usage") ?? Option.None
+            if uc_opt is .Some(uc) && ((uc.kind() ?? std.json.Kind.Null) is .Object) {
+                let in_tok: u64 = 0
+                let cc_tok: u64 = 0
+                let cr_tok: u64 = 0
+                let out_tok: u64 = 0
+                let uobj = uc
+                while true {
+                    let unf: Option<std.json.Field> = uobj.next_field() ?? Option.None
+                    let .Some(uf) = unf else { break }
+                    if bytes_eq(uf.key_raw, "input_tokens") {
+                        in_tok = uf.value.as_u64() ?? 0u64
+                    } else if bytes_eq(uf.key_raw, "cache_creation_input_tokens") {
+                        cc_tok = uf.value.as_u64() ?? 0u64
+                    } else if bytes_eq(uf.key_raw, "cache_read_input_tokens") {
+                        cr_tok = uf.value.as_u64() ?? 0u64
+                    } else if bytes_eq(uf.key_raw, "output_tokens") {
+                        out_tok = uf.value.as_u64() ?? 0u64
+                    }
+                }
+                let tot_in = in_tok + cc_tok + cr_tok
+                if tot_in > 0 || out_tok > 0 {
+                    sess.turns = sess.turns + 1
+                    sess.total_input = sess.total_input + tot_in
+                    sess.cache_read = sess.cache_read + cr_tok
+                    if !sess.has_turn0 && tot_in > 0 {
+                        sess.has_turn0 = true
+                        sess.turn0_input = tot_in
+                    }
+                    on_assistant_turn(mut sess)
+                }
+            }
+        }
+    } else if bytes_eq(t_raw, "user") {
+        let msg_opt: Option<std.json.Cursor> = root.opt_field("message") ?? Option.None
+        let .Some(mc) = msg_opt else { return }
+        let content_opt: Option<std.json.Cursor> = mc.opt_field("content") ?? Option.None
+        let .Some(cc) = content_opt else { return }
+        if !((cc.kind() ?? std.json.Kind.Null) is .Array) { return }
+        let arr = cc
+        while true {
+            let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+            let .Some(el) = ne else { break }
+            if !((el.kind() ?? std.json.Kind.Null) is .Object) { continue }
+            let tr_opt: Option<[u8]> = el.opt_str_raw("type") ?? Option.None
+            if !(tr_opt is .Some(tr) && bytes_eq(tr, "tool_result")) { continue }
+            let tid = (el.opt_str("tool_use_id") ?? Option.None) ?? ""
+            if tid.is_empty() { continue }
+            let res_opt: Option<std.json.Cursor> = el.opt_field("content") ?? Option.None
+            let .Some(rc) = res_opt else { continue }
+
+            if sess.shell_cmd_by_id.lookup(tid) is .Some(cmd_hint) {
+                let text = extract_text_content(rc)
+                replay_shell_output(mut sess, mut acc, cmd_hint, text)
+            } else if sess.read_by_id.lookup(tid) is .Some(rp) {
+                let text = extract_text_content(rc)
+                replay_read_output(mut sess, mut acc, rp, text)
+            }
+        }
+    } else if bytes_eq(t_raw, "system") {
+        let sub_opt: Option<[u8]> = root.opt_str_raw("subtype") ?? Option.None
+        if sub_opt is .Some(sraw) {
+            if bytes_eq(sraw, "compact_boundary") {
+                on_compaction(mut sess)
+            }
+        }
+    }
+}
+
+priv fn add_codex_usage_fields(
+    uc: std.json.Cursor,
+    mut turns: u64,
+    mut turn0: u64,
+    mut has_turn0: bool,
+    mut total_in: u64,
+    mut cache_read: u64,
+) -> bool {
+    if !((uc.kind() ?? std.json.Kind.Null) is .Object) {
+        return false
+    }
+    let in_tok: u64 = 0
+    let cached_tok: u64 = 0
+    let out_tok: u64 = 0
+    let obj = uc
+    while true {
+        let nf: Option<std.json.Field> = obj.next_field() ?? Option.None
+        let .Some(f) = nf else { break }
+        if bytes_eq(f.key_raw, "input_tokens") {
+            in_tok = f.value.as_u64() ?? 0u64
+        } else if bytes_eq(f.key_raw, "cached_input_tokens") {
+            cached_tok = f.value.as_u64() ?? 0u64
+        } else if bytes_eq(f.key_raw, "output_tokens") {
+            out_tok = f.value.as_u64() ?? 0u64
+        }
+    }
+    if in_tok == 0 && out_tok == 0 {
+        return false
+    }
+    let tot_in = if in_tok >= cached_tok { in_tok } else { in_tok + cached_tok }
+    turns = turns + 1
+    total_in = total_in + tot_in
+    cache_read = cache_read + cached_tok
+    if !has_turn0 && tot_in > 0 {
+        has_turn0 = true
+        turn0 = tot_in
+    }
+    true
+}
+
+priv fn process_codex_line(
+    mut sess: SessionReplay,
+    mut acc: BenchAccum,
+    raw_line: [u8],
+) needs { std.sys.Clock } {
+    let line = trim_ascii_slice(raw_line)
+    if line.is_empty() || line[0] != 123u8 || line[line.len() - 1] != 125u8 {
+        return
+    }
+    let root = std.json.Cursor.new(line)
+    let type_opt: Option<[u8]> = root.opt_str_raw("type") ?? Option.None
+    let .Some(t_raw) = type_opt else { return }
+
+    if bytes_eq(t_raw, "token_usage_record") {
+        let p_opt: Option<std.json.Cursor> = root.opt_field("payload") ?? Option.None
+        if p_opt is .Some(pc) {
+            let uc_opt: Option<std.json.Cursor> = pc.opt_field("usage") ?? Option.None
+            if uc_opt is .Some(uc) {
+                if add_codex_usage_fields(
+                    uc,
+                    mut sess.codex_tur_turns,
+                    mut sess.codex_tur_turn0,
+                    mut sess.codex_tur_has_turn0,
+                    mut sess.codex_tur_total_in,
+                    mut sess.codex_tur_cache_read,
+                ) {
+                    sess.turns = sess.codex_tur_turns
+                    on_assistant_turn(mut sess)
+                }
+            }
+        }
+    } else if bytes_eq(t_raw, "event_msg") {
+        let p_opt: Option<std.json.Cursor> = root.opt_field("payload") ?? Option.None
+        if p_opt is .Some(pc) && ((pc.kind() ?? std.json.Kind.Null) is .Object) {
+            let pt_opt: Option<[u8]> = pc.opt_str_raw("type") ?? Option.None
+            if pt_opt is .Some(pt_raw) {
+                if bytes_eq(pt_raw, "token_count") {
+                    let ic_opt: Option<std.json.Cursor> = pc.opt_field("info") ?? Option.None
+                    if ic_opt is .Some(ic) {
+                        if (ic.kind() ?? std.json.Kind.Null) is .Object {
+                            let is_dup = false
+                            let tc_opt: Option<std.json.Cursor> = ic.opt_field("total_token_usage") ?? Option.None
+                            if tc_opt is .Some(tc) {
+                                let tin = tc.u64_or("input_tokens", 0) ?? 0u64
+                                let tout = tc.u64_or("output_tokens", 0) ?? 0u64
+                                let tcached = tc.u64_or("cached_input_tokens", 0) ?? 0u64
+                                if sess.codex_tc_has_last
+                                    && sess.codex_tc_last_in == tin
+                                    && sess.codex_tc_last_out == tout
+                                    && sess.codex_tc_last_cached == tcached
+                                {
+                                    is_dup = true
+                                } else {
+                                    sess.codex_tc_has_last = true
+                                    sess.codex_tc_last_in = tin
+                                    sess.codex_tc_last_out = tout
+                                    sess.codex_tc_last_cached = tcached
+                                }
+                            }
+                            if !is_dup {
+                                let lu_opt: Option<std.json.Cursor> = ic.opt_field("last_token_usage") ?? Option.None
+                                if lu_opt is .Some(lu) {
+                                    if add_codex_usage_fields(
+                                        lu,
+                                        mut sess.codex_tc_turns,
+                                        mut sess.codex_tc_turn0,
+                                        mut sess.codex_tc_has_turn0,
+                                        mut sess.codex_tc_total_in,
+                                        mut sess.codex_tc_cache_read,
+                                    ) {
+                                        if sess.codex_tur_turns == 0 {
+                                            sess.turns = sess.codex_tc_turns
+                                            on_assistant_turn(mut sess)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if bytes_eq(pt_raw, "context_compacted") {
+                    on_compaction(mut sess)
+                }
+            }
+        }
+    } else if bytes_eq(t_raw, "response_item") {
+        let p_opt: Option<std.json.Cursor> = root.opt_field("payload") ?? Option.None
+        let .Some(pc) = p_opt else { return }
+        if !((pc.kind() ?? std.json.Kind.Null) is .Object) { return }
+        let pt_opt: Option<[u8]> = pc.opt_str_raw("type") ?? Option.None
+        let .Some(pt_raw) = pt_opt else { return }
+
+        if bytes_eq(pt_raw, "function_call") || bytes_eq(pt_raw, "custom_tool_call") {
+            let name = (pc.opt_str("name") ?? Option.None) ?? ""
+            let cid = (pc.opt_str("call_id") ?? Option.None) ?? ""
+            if cid.is_empty() { return }
+            let arg_opt: Option<std.json.Cursor> = pc.opt_field("arguments") ?? Option.None
+            let src_opt: Option<std.json.Cursor> = if arg_opt is .Some(a) {
+                .Some(a)
+            } else {
+                pc.opt_field("input") ?? Option.None
+            }
+            if is_codex_shell_tool(name) {
+                let cmd = if src_opt is .Some(sc) { extract_cmd_from_codex_input(sc) } else { "" }
+                replay_jit_rules_for_action(mut sess, mut acc, Vec.new(), cmd)
+                sess.shell_cmd_by_id.insert(move cid, move cmd)
+            } else if is_read_tool_name(name) {
+                if src_opt is .Some(sc) {
+                    if extract_read_pending_codex(sc) is .Some(rp) {
+                        replay_jit_rules_for_action(mut sess, mut acc, rp.file_paths, "")
+                        sess.read_by_id.insert(move cid, move rp)
+                    }
+                }
+            }
+        } else if bytes_eq(pt_raw, "function_call_output") || bytes_eq(pt_raw, "custom_tool_call_output") {
+            let cid = (pc.opt_str("call_id") ?? Option.None) ?? ""
+            if cid.is_empty() { return }
+            let out_opt: Option<std.json.Cursor> = pc.opt_field("output") ?? Option.None
+            let .Some(oc) = out_opt else { return }
+            if sess.shell_cmd_by_id.lookup(cid) is .Some(cmd_hint) {
+                let text = extract_text_content(oc)
+                replay_shell_output(mut sess, mut acc, cmd_hint, text)
+            } else if sess.read_by_id.lookup(cid) is .Some(rp) {
+                let text = extract_text_content(oc)
+                replay_read_output(mut sess, mut acc, rp, text)
+            }
+        }
+    } else if bytes_eq(t_raw, "compacted") {
+        on_compaction(mut sess)
+    }
+}
+
+priv fn finalize_session_replay(sess: SessionReplay, mut acc: BenchAccum) {
+    let eff_turns: u64 = 0
+    let eff_turn0: u64 = 0
+    let eff_total_in: u64 = 0
+    let eff_cache_read: u64 = 0
+
+    if sess.is_claude {
+        eff_turns = sess.turns
+        eff_turn0 = sess.turn0_input
+        eff_total_in = sess.total_input
+        eff_cache_read = sess.cache_read
+    } else if sess.codex_tur_turns > 0 {
+        eff_turns = sess.codex_tur_turns
+        eff_turn0 = sess.codex_tur_turn0
+        eff_total_in = sess.codex_tur_total_in
+        eff_cache_read = sess.codex_tur_cache_read
+    } else {
+        eff_turns = sess.codex_tc_turns
+        eff_turn0 = sess.codex_tc_turn0
+        eff_total_in = sess.codex_tc_total_in
+        eff_cache_read = sess.codex_tc_cache_read
+    }
+
+    // Stream 3: Turn-0 JIT savings for this session (bounded by observed Turn-0 input)
+    let provider_trim = if sess.is_claude {
+        acc.claude_turn0_trim + acc.repo_turn0_trim
+    } else {
+        acc.codex_turn0_trim + acc.repo_turn0_trim
+    }
+    let per_turn_trim = if eff_turns > 0 {
+        if eff_turn0 > 0 {
+            std.num.min<u64>(provider_trim, eff_turn0)
+        } else {
+            provider_trim
+        }
+    } else {
+        0u64
+    }
+
+    let raw_turn0_gross = per_turn_trim
+    let raw_turn0_net = if raw_turn0_gross > sess.session_jit_injected_raw {
+        raw_turn0_gross - sess.session_jit_injected_raw
+    } else {
+        0u64
+    }
+    let ctx_turn0_gross = eff_turns * per_turn_trim
+    let ctx_turn0_net = if ctx_turn0_gross > sess.session_jit_injected_ctx {
+        ctx_turn0_gross - sess.session_jit_injected_ctx
+    } else {
+        0u64
+    }
+
+    acc.turn0_raw_saved_gross = acc.turn0_raw_saved_gross + raw_turn0_gross
+    acc.turn0_raw_saved_net = acc.turn0_raw_saved_net + raw_turn0_net
+    acc.turn0_ctx_saved_net = acc.turn0_ctx_saved_net + ctx_turn0_net
+
+    // Ensure context saved for filter/read is at least raw saved (for 1-turn or late-turn outputs)
+    let f_ctx = std.num.max<u64>(sess.session_filter_saved_raw, sess.session_filter_saved_ctx)
+    let r_ctx = std.num.max<u64>(sess.session_read_saved_raw, sess.session_read_saved_ctx)
+    acc.filter_ctx_saved = acc.filter_ctx_saved + f_ctx
+    acc.read_ctx_saved = acc.read_ctx_saved + r_ctx
+
+    let sess_ctx_total = f_ctx + r_ctx + ctx_turn0_net
+
+    if sess.is_claude {
+        acc.claude.sessions = acc.claude.sessions + 1
+        acc.claude.turns = acc.claude.turns + eff_turns
+        acc.claude.total_input_context = acc.claude.total_input_context + eff_total_in
+        acc.claude.cache_read = acc.claude.cache_read + eff_cache_read
+        acc.claude.filter_saved_raw = acc.claude.filter_saved_raw + sess.session_filter_saved_raw
+        acc.claude.read_saved_raw = acc.claude.read_saved_raw + sess.session_read_saved_raw
+        acc.claude.turn0_net_raw = acc.claude.turn0_net_raw + raw_turn0_net
+        acc.claude.ctx_saved = acc.claude.ctx_saved + sess_ctx_total
+    } else {
+        acc.codex.sessions = acc.codex.sessions + 1
+        acc.codex.turns = acc.codex.turns + eff_turns
+        acc.codex.total_input_context = acc.codex.total_input_context + eff_total_in
+        acc.codex.cache_read = acc.codex.cache_read + eff_cache_read
+        acc.codex.filter_saved_raw = acc.codex.filter_saved_raw + sess.session_filter_saved_raw
+        acc.codex.read_saved_raw = acc.codex.read_saved_raw + sess.session_read_saved_raw
+        acc.codex.turn0_net_raw = acc.codex.turn0_net_raw + raw_turn0_net
+        acc.codex.ctx_saved = acc.codex.ctx_saved + sess_ctx_total
+    }
+}
+
+priv fn stream_session_file(
+    path: str,
+    is_claude: bool,
+    mut buf: std.bytes.Bytes,
+    mut acc: BenchAccum,
+) needs { std.sys.Fs, std.sys.Clock } {
+    let fd_res = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    let sess = new_session_replay(is_claude)
+    buf.clear()
+    let scan_from: u64 = 0
+    let skipping_oversized = false
+    let file_bytes: u64 = 0
+
+    while true {
+        let got = try {
+            std.sys.Fs.read_some(fd_res, mut buf)?
+        } catch {
+            std.sys.IoError { .. } => break
+        }
+        if got == 0 {
+            break
+        }
+        file_bytes = file_bytes + got
+
+        let consumed: u64 = 0
+        let search_at = scan_from
+        while true {
+            let nl = find_newline(buf.view_of(), search_at)
+            let .Some(nl_pos) = nl else { break }
+            if skipping_oversized {
+                skipping_oversized = false
+            } else {
+                let line_slice = buf.view_of()[consumed..nl_pos]
+                if is_claude {
+                    process_claude_line(mut sess, mut acc, line_slice)
+                } else {
+                    process_codex_line(mut sess, mut acc, line_slice)
+                }
+            }
+            consumed = nl_pos + 1
+            search_at = consumed
+        }
+        if consumed > 0 {
+            buf.consume(consumed)
+            scan_from = buf.len()
+        } else if buf.len() > MAX_SINGLE_LINE_BYTES {
+            buf.clear()
+            scan_from = 0
+            skipping_oversized = true
+        } else {
+            scan_from = buf.len()
+        }
+    }
+
+    if !skipping_oversized && buf.len() > 0 {
+        let tail = buf.view_of()
+        if is_claude {
+            process_claude_line(mut sess, mut acc, tail)
+        } else {
+            process_codex_line(mut sess, mut acc, tail)
+        }
+    }
+
+    std.sys.Fs.close_quiet(move fd_res)
+    acc.bytes_scanned = acc.bytes_scanned + file_bytes
+    finalize_session_replay(sess, mut acc)
+}
+
+priv fn collect_jsonl_files(
+    dir: str,
+    cutoff_ns: Option<i64>,
+    mut out: Vec<FileCandidate>,
+) needs { std.sys.Fs } {
+    if dir.is_empty() || !(std.sys.Fs.exists(dir) ?? false) {
+        return
+    }
+    let stack: Vec<str> = Vec.new()
+    stack.push(dir.clone())
+    while !stack.is_empty() {
+        let cur = try { stack.pop()? } catch { std.NotFound { .. } => break }
+        let entries = try {
+            std.sys.Fs.list(cur)?
+        } catch {
+            std.sys.IoError { .. } => continue
+        }
+        for e in entries {
+            let full = std.path.join(cur, e.name)
+            match e.kind {
+                .Dir => stack.push(move full),
+                .File => {
+                    if e.name.ends_with(".jsonl") {
+                        let st_opt: Option<std.sys.Stat> = try {
+                            .Some(std.sys.Fs.stat(full)?)
+                        } catch {
+                            std.sys.IoError { .. } => .None
+                        }
+                        if st_opt is .Some(st) {
+                            let keep = if cutoff_ns is .Some(cut) {
+                                st.modified.ns >= cut
+                            } else {
+                                true
+                            }
+                            if keep {
+                                out.push(FileCandidate {
+                                    path: move full,
+                                    modified_ns: st.modified.ns,
+                                })
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+}
+
+priv fn scan_provider(
+    dir: str,
+    is_claude: bool,
+    cutoff_ns: Option<i64>,
+    limit: u64,
+    mut buf: std.bytes.Bytes,
+    mut acc: BenchAccum,
+) needs { std.sys.Fs, std.sys.Clock } {
+    if dir.is_empty() {
+        return
+    }
+    let files: Vec<FileCandidate> = Vec.new()
+    collect_jsonl_files(dir, cutoff_ns, mut files)
+    files.sort_by { (a: FileCandidate, b: FileCandidate) -> std.Ordering =>
+        if a.modified_ns > b.modified_ns {
+            std.Ordering.Less
+        } else if a.modified_ns < b.modified_ns {
+            std.Ordering.Greater
+        } else {
+            a.path.cmp(b.path)
+        }
+    }
+    let count = if limit > 0 && files.len() > limit { limit } else { files.len() }
+    for i in 0..count {
+        stream_session_file(files[i].path, is_claude, mut buf, mut acc)
+    }
+}
+
+// ============================================================================
+// Prefix-Cache Append-Only Verification (0 Prefix-Cache Busts)
+// ============================================================================
+
+priv fn hash_prefix(turns: Vec<str>, count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = std.num.min<u64>(count, turns.len())
+    for i in 0..n {
+        b.push_u64_le(turns[i].len())
+        b.push_str(turns[i])
+        b.push_byte(0u8)
+    }
+    bcomp.read_cache.sha256_hex(b.view_of())
+}
+
+pub fn verify_zero_prefix_cache_busts(
+    rules: Vec<bcomp.rules.Rule>,
+) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let busts: u64 = 0
+    let turns: Vec<str> = Vec.new()
+    turns.push("SYSTEM: Immutable Turn-0 Core prefix (cache-locked).")
+    turns.push("USER: Inspect module and run tests.")
+
+    // Step 1: append JIT rules at tail
+    let p0 = hash_prefix(turns, turns.len())
+    let seen: Set<str> = Set.new()
+    let check_rules = if rules.is_empty() {
+        let fallback: Vec<bcomp.rules.Rule> = Vec.new()
+        let g: Vec<str> = Vec.new()
+        g.push("*.blood")
+        let c: Vec<str> = Vec.new()
+        c.push("blood test*")
+        fallback.push(bcomp.rules.Rule {
+            id: "verify-blood-rule",
+            priority: 90,
+            globs: move g,
+            commands: move c,
+            always: false,
+            body: "Run blood check and blood test after edits.",
+            source: "synthetic",
+        })
+        fallback
+    } else {
+        rules
+    }
+    let fvec: Vec<str> = Vec.new()
+    fvec.push("main.blood")
+    let _ = bcomp.rules.append_jit_rules_turn(mut turns, check_rules, fvec, "blood test", 800, mut seen)
+    if hash_prefix(turns, 2) != p0 {
+        busts = busts + 1
+    }
+
+    // Step 2: append filtered tool output at tail
+    let n_before_tool = turns.len()
+    let p1 = hash_prefix(turns, n_before_tool)
+    let noisy = std.bytes.Bytes.new()
+    for i in 0..45 {
+        noisy.push_str("test mod.case_")
+        noisy.push_u64(i)
+        noisy.push_str(" ... ok\n")
+    }
+    noisy.push_str("45 passed; 0 failed\n")
+    let _ = bcomp.filter.append_filtered_tool_turn(
+        mut turns,
+        noisy.view_of(),
+        bcomp.filter.FilterOptions {
+            kind: bcomp.filter.FilterKind.Auto,
+            cmd_hint: "blood test",
+            save_raw: false,
+            boundary: bcomp.filter.FilterBoundary.ToolResult,
+        },
+    )
+    if hash_prefix(turns, n_before_tool) != p1 {
+        busts = busts + 1
+    }
+
+    // Step 3: append duplicate-read stub at tail
+    let n_before_stub = turns.len()
+    let p2 = hash_prefix(turns, n_before_stub)
+    turns.push("HIT: unchanged since turn 1 (sha256 match, skip re-reading ~2400 tokens)")
+    if hash_prefix(turns, n_before_stub) != p2 {
+        busts = busts + 1
+    }
+    busts
+}
+
+// ============================================================================
+// Statistics & Public Entry Point
+// ============================================================================
+
+priv fn pct_f64(part: u64, whole: u64) -> f64 {
+    if whole == 0 {
+        return 0.0
+    }
+    (part.to_f64() * 100.0) / whole.to_f64()
+}
+
+priv fn percentile_ns_to_us(sorted: Vec<u64>, pct: u64) -> f64 {
+    let n = sorted.len()
+    if n == 0 {
+        return 0.0
+    }
+    let rank = (n * pct + 99) / 100
+    let idx = if rank == 0 { 0u64 } else { rank - 1 }
+    let clamped = if idx >= n { n - 1 } else { idx }
+    sorted[clamped].to_f64() / 1000.0
+}
+
+priv fn build_latency(mut samples_ns: Vec<u64>) -> LatencySummary {
+    let n = samples_ns.len()
+    if n == 0 {
+        return LatencySummary {}
+    }
+    samples_ns.sort()
+    let sum: u64 = 0
+    for i in 0..n {
+        sum = sum + samples_ns[i]
+    }
+    LatencySummary {
+        samples: n,
+        p50_us: percentile_ns_to_us(samples_ns, 50),
+        p95_us: percentile_ns_to_us(samples_ns, 95),
+        max_us: samples_ns[n - 1].to_f64() / 1000.0,
+        mean_us: (sum.to_f64() / n.to_f64()) / 1000.0,
+    }
+}
+
+priv fn scope_jit_tokens(plan: bcomp.turn0.Turn0PlanReport, scope: str) -> u64 {
+    for i in 0..plan.by_scope.len() {
+        if plan.by_scope[i].scope == scope {
+            return plan.by_scope[i].jit_tokens
+        }
+    }
+    0u64
+}
+
+pub fn run_bench(opts: BenchOptions) -> BenchReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let start_ns = std.sys.Clock.now()
+    let home = std.sys.Env.var("HOME") ?? ""
+
+    let claude_dir = if !opts.claude_dir.is_empty() {
+        opts.claude_dir.clone()
+    } else if !home.is_empty() {
+        std.path.join(std.path.join(home, ".claude"), "projects")
+    } else {
+        ""
+    }
+    let codex_dir = if !opts.codex_dir.is_empty() {
+        opts.codex_dir.clone()
+    } else if !home.is_empty() {
+        std.path.join(std.path.join(home, ".codex"), "sessions")
+    } else {
+        ""
+    }
+
+    // Isolate Turn-0 config inspection when custom transcript dirs are supplied in tests
+    let claude_cfg = if !opts.claude_config_dir.is_empty() {
+        opts.claude_config_dir.clone()
+    } else if opts.claude_dir.is_empty() && !home.is_empty() {
+        std.path.join(home, ".claude")
+    } else if !opts.claude_dir.is_empty() {
+        opts.claude_dir.clone()
+    } else {
+        "none"
+    }
+    let codex_cfg = if !opts.codex_config_dir.is_empty() {
+        opts.codex_config_dir.clone()
+    } else if opts.codex_dir.is_empty() && !home.is_empty() {
+        std.path.join(home, ".codex")
+    } else if !opts.codex_dir.is_empty() {
+        opts.codex_dir.clone()
+    } else {
+        "none"
+    }
+
+    let plan = bcomp.turn0.analyze_turn0(bcomp.turn0.Turn0PlanOptions {
+        repo_dir: opts.repo_dir.clone(),
+        claude_dir: move claude_cfg,
+        codex_dir: move codex_cfg,
+        as_json: false,
+    })
+    let claude_trim = scope_jit_tokens(plan, "claude")
+    let codex_trim = scope_jit_tokens(plan, "codex")
+    let repo_trim = scope_jit_tokens(plan, "repo")
+    let jit_rules = bcomp.turn0.synthesize_jit_rules_from_plan(plan)
+
+    let cutoff_ns: Option<i64> = if opts.days > 0 {
+        let wall_ns = std.sys.Clock.wall().ns
+        .Some(wall_ns - (opts.days.to_i64() * DAY_NS))
+    } else {
+        .None
+    }
+
+    let acc = BenchAccum {
+        bytes_scanned: 0,
+        filter_calls: 0,
+        filter_compressed: 0,
+        filter_passthrough: 0,
+        filter_raw_tok: 0,
+        filter_out_tok: 0,
+        filter_ctx_saved: 0,
+        filter_lat_ns: Vec.new(),
+        read_total: 0,
+        read_first: 0,
+        read_dup_hits: 0,
+        read_changed: 0,
+        read_raw_tok: 0,
+        read_out_tok: 0,
+        read_ctx_saved: 0,
+        read_lat_ns: Vec.new(),
+        claude_turn0_trim: claude_trim,
+        codex_turn0_trim: codex_trim,
+        repo_turn0_trim: repo_trim,
+        jit_rules: jit_rules.clone(),
+        rules_evals: 0,
+        rules_injected_events: 0,
+        rules_injected_tok: 0,
+        turn0_raw_saved_gross: 0,
+        turn0_raw_saved_net: 0,
+        turn0_ctx_saved_net: 0,
+        rules_lat_ns: Vec.new(),
+        claude: new_provider_agg(),
+        codex: new_provider_agg(),
+    }
+
+    let buf = std.bytes.Bytes.with_capacity(STREAM_BUF_CAP)
+    scan_provider(claude_dir, true, cutoff_ns, opts.limit, mut buf, mut acc)
+    scan_provider(codex_dir, false, cutoff_ns, opts.limit, mut buf, mut acc)
+
+    let prefix_busts = verify_zero_prefix_cache_busts(jit_rules)
+
+    // Combine all latency samples for overall p50/p95
+    let total_lat_count = acc.filter_lat_ns.len() + acc.read_lat_ns.len() + acc.rules_lat_ns.len()
+    let all_lat: Vec<u64> = Vec.with_capacity(total_lat_count)
+    for i in 0..acc.filter_lat_ns.len() { all_lat.push(acc.filter_lat_ns[i]) }
+    for i in 0..acc.read_lat_ns.len() { all_lat.push(acc.read_lat_ns[i]) }
+    for i in 0..acc.rules_lat_ns.len() { all_lat.push(acc.rules_lat_ns[i]) }
+
+    let filter_saved = if acc.filter_raw_tok > acc.filter_out_tok {
+        acc.filter_raw_tok - acc.filter_out_tok
+    } else {
+        0u64
+    }
+    let read_saved = if acc.read_raw_tok > acc.read_out_tok {
+        acc.read_raw_tok - acc.read_out_tok
+    } else {
+        0u64
+    }
+
+    let combined_raw_saved = filter_saved + read_saved + acc.turn0_raw_saved_net
+    let projected_ctx_saved = acc.filter_ctx_saved + acc.read_ctx_saved + acc.turn0_ctx_saved_net
+    let total_ctx_in = acc.claude.total_input_context + acc.codex.total_input_context
+    let total_cache_read = acc.claude.cache_read + acc.codex.cache_read
+
+    // Conservative billed-equivalent savings:
+    // 1.0x for direct first-entry raw savings + 0.10x (cached prompt-read rate) for extra turn replays
+    let extra_cached_replays = if projected_ctx_saved > combined_raw_saved {
+        projected_ctx_saved - combined_raw_saved
+    } else {
+        0u64
+    }
+    let billed_equiv_saved = combined_raw_saved + (extra_cached_replays / 10u64)
+
+    let end_ns = std.sys.Clock.now()
+    let elapsed_ms = if end_ns >= start_ns { (end_ns - start_ns) / 1000000u64 } else { 0u64 }
+
+    let claude_combined_raw = acc.claude.filter_saved_raw + acc.claude.read_saved_raw + acc.claude.turn0_net_raw
+    let codex_combined_raw = acc.codex.filter_saved_raw + acc.codex.read_saved_raw + acc.codex.turn0_net_raw
+
+    BenchReport {
+        version: bcomp.version(),
+        read_only: true,
+        elapsed_ms: elapsed_ms,
+        sessions_scanned: acc.claude.sessions + acc.codex.sessions,
+        bytes_scanned: acc.bytes_scanned,
+        total_turns: acc.claude.turns + acc.codex.turns,
+        total_input_context_tokens: total_ctx_in,
+        observed_cache_hit_pct: pct_f64(total_cache_read, total_ctx_in),
+        days_filter: opts.days,
+        limit_per_provider: opts.limit,
+        filter_stream: FilterStreamStats {
+            calls: acc.filter_calls,
+            compressed_calls: acc.filter_compressed,
+            passthrough_calls: acc.filter_passthrough,
+            raw_tokens: acc.filter_raw_tok,
+            out_tokens: acc.filter_out_tok,
+            saved_tokens: filter_saved,
+            saved_pct: pct_f64(filter_saved, acc.filter_raw_tok),
+            context_saved_tokens: acc.filter_ctx_saved,
+            latency: build_latency(mut acc.filter_lat_ns),
+        },
+        read_check_stream: ReadCheckStreamStats {
+            total_reads: acc.read_total,
+            first_reads: acc.read_first,
+            duplicate_hits: acc.read_dup_hits,
+            changed_reads: acc.read_changed,
+            raw_tokens: acc.read_raw_tok,
+            out_tokens: acc.read_out_tok,
+            saved_tokens: read_saved,
+            saved_pct: pct_f64(read_saved, acc.read_raw_tok),
+            context_saved_tokens: acc.read_ctx_saved,
+            latency: build_latency(mut acc.read_lat_ns),
+        },
+        turn0_jit_stream: Turn0JitStreamStats {
+            claude_turn0_reducible_per_turn: claude_trim,
+            codex_turn0_reducible_per_turn: codex_trim,
+            repo_turn0_reducible_per_turn: repo_trim,
+            rules_synthesized: acc.jit_rules.len(),
+            rules_evals: acc.rules_evals,
+            rules_injected_events: acc.rules_injected_events,
+            rules_injected_tokens: acc.rules_injected_tok,
+            raw_turn0_saved_tokens: acc.turn0_raw_saved_gross,
+            raw_net_saved_tokens: acc.turn0_raw_saved_net,
+            context_net_saved_tokens: acc.turn0_ctx_saved_net,
+            prefix_cache_busts: prefix_busts,
+            prefix_cache_verified: prefix_busts == 0,
+            latency: build_latency(mut acc.rules_lat_ns),
+        },
+        combined_raw_saved_tokens: combined_raw_saved,
+        projected_context_saved_tokens: projected_ctx_saved,
+        projected_context_saved_pct: pct_f64(projected_ctx_saved, total_ctx_in),
+        projected_billed_equiv_saved_tokens: billed_equiv_saved,
+        overall_latency: build_latency(mut all_lat),
+        claude: ProviderBenchSummary {
+            provider: "claude",
+            sessions_scanned: acc.claude.sessions,
+            total_turns: acc.claude.turns,
+            total_input_context_tokens: acc.claude.total_input_context,
+            observed_cache_hit_pct: pct_f64(acc.claude.cache_read, acc.claude.total_input_context),
+            filter_saved_tokens: acc.claude.filter_saved_raw,
+            read_check_saved_tokens: acc.claude.read_saved_raw,
+            turn0_net_saved_tokens: acc.claude.turn0_net_raw,
+            combined_raw_saved_tokens: claude_combined_raw,
+            projected_context_saved_tokens: acc.claude.ctx_saved,
+        },
+        codex: ProviderBenchSummary {
+            provider: "codex",
+            sessions_scanned: acc.codex.sessions,
+            total_turns: acc.codex.turns,
+            total_input_context_tokens: acc.codex.total_input_context,
+            observed_cache_hit_pct: pct_f64(acc.codex.cache_read, acc.codex.total_input_context),
+            filter_saved_tokens: acc.codex.filter_saved_raw,
+            read_check_saved_tokens: acc.codex.read_saved_raw,
+            turn0_net_saved_tokens: acc.codex.turn0_net_raw,
+            combined_raw_saved_tokens: codex_combined_raw,
+            projected_context_saved_tokens: acc.codex.ctx_saved,
+        },
+    }
+}
+
+// ============================================================================
+// Human-Readable & JSON Formatters (Anonymized Aggregate Stats Only)
+// ============================================================================
+
+priv fn fmt_f64_1(v: f64) -> str {
+    let x10 = (v * 10.0 + 0.5).to_u64()
+    bcomp.filter.fmt_pct_tenths(x10)
+}
+
+priv fn fmt_mb(bytes: u64) -> str {
+    let mb_x10 = (bytes * 10u64) / 1048576u64
+    bcomp.filter.fmt_pct_tenths(mb_x10)
+}
+
+pub fn format_text_report(r: BenchReport) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bcomp bench — End-to-End 3-Stream Historical Replay Benchmark (Read-Only)\n")
+    b.push_str("=========================================================================\n")
+    b.push_str("Dataset: ${bcomp.filter.fmt_u64_commas(r.sessions_scanned)} sessions (${fmt_mb(r.bytes_scanned)} MB, ${bcomp.filter.fmt_u64_commas(r.total_turns)} turns) in ${bcomp.filter.fmt_u64_commas(r.elapsed_ms)} ms\n")
+    b.push_str("Observed context input: ${bcomp.filter.fmt_u64_commas(r.total_input_context_tokens)} tok | Observed cache hit: ${fmt_f64_1(r.observed_cache_hit_pct)}%\n")
+    b.push_str("Prefix-cache preservation: ${r.turn0_jit_stream.prefix_cache_busts} busts (verified=${if r.turn0_jit_stream.prefix_cache_verified { "PASS" } else { "FAIL" }})\n")
+
+    b.push_str("\nStream 1 — Shell Output Compressor (`bcomp filter` on Bash/exec):\n")
+    b.push_str("  Calls:   ${bcomp.filter.fmt_u64_commas(r.filter_stream.calls)} (${bcomp.filter.fmt_u64_commas(r.filter_stream.compressed_calls)} compressed, ${bcomp.filter.fmt_u64_commas(r.filter_stream.passthrough_calls)} passthrough)\n")
+    b.push_str("  Raw:     ${bcomp.filter.fmt_u64_commas(r.filter_stream.raw_tokens)} -> ${bcomp.filter.fmt_u64_commas(r.filter_stream.out_tokens)} tok (-${bcomp.filter.fmt_u64_commas(r.filter_stream.saved_tokens)} tok, -${fmt_f64_1(r.filter_stream.saved_pct)}%)\n")
+    b.push_str("  Context: -${bcomp.filter.fmt_u64_commas(r.filter_stream.context_saved_tokens)} cumulative turn tokens saved\n")
+    b.push_str("  Latency: p50=${fmt_f64_1(r.filter_stream.latency.p50_us)} us | p95=${fmt_f64_1(r.filter_stream.latency.p95_us)} us | max=${fmt_f64_1(r.filter_stream.latency.max_us)} us\n")
+
+    b.push_str("\nStream 2 — Duplicate-Read Blocker (`bcomp read-check` on Read/code_read):\n")
+    b.push_str("  Reads:   ${bcomp.filter.fmt_u64_commas(r.read_check_stream.total_reads)} (${bcomp.filter.fmt_u64_commas(r.read_check_stream.duplicate_hits)} unchanged HITs, ${bcomp.filter.fmt_u64_commas(r.read_check_stream.changed_reads)} CHANGED, ${bcomp.filter.fmt_u64_commas(r.read_check_stream.first_reads)} MISS)\n")
+    b.push_str("  Raw:     ${bcomp.filter.fmt_u64_commas(r.read_check_stream.raw_tokens)} -> ${bcomp.filter.fmt_u64_commas(r.read_check_stream.out_tokens)} tok (-${bcomp.filter.fmt_u64_commas(r.read_check_stream.saved_tokens)} tok, -${fmt_f64_1(r.read_check_stream.saved_pct)}%)\n")
+    b.push_str("  Context: -${bcomp.filter.fmt_u64_commas(r.read_check_stream.context_saved_tokens)} cumulative turn tokens saved\n")
+    b.push_str("  Latency: p50=${fmt_f64_1(r.read_check_stream.latency.p50_us)} us | p95=${fmt_f64_1(r.read_check_stream.latency.p95_us)} us | max=${fmt_f64_1(r.read_check_stream.latency.max_us)} us\n")
+
+    b.push_str("\nStream 3 — Turn-0 JIT Rule Slimmer (`bcomp turn0-plan` + `bcomp rules`):\n")
+    b.push_str("  Trim/turn: claude=${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.claude_turn0_reducible_per_turn)} tok, codex=${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.codex_turn0_reducible_per_turn)} tok, repo=${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.repo_turn0_reducible_per_turn)} tok\n")
+    b.push_str("  JIT evals: ${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.rules_evals)} evals (${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.rules_injected_events)} injections, +${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.rules_injected_tokens)} tail tok across ${r.turn0_jit_stream.rules_synthesized} rules)\n")
+    b.push_str("  Raw net:   -${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.raw_net_saved_tokens)} Turn-0 tokens saved (gross ${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.raw_turn0_saved_tokens)})\n")
+    b.push_str("  Context:   -${bcomp.filter.fmt_u64_commas(r.turn0_jit_stream.context_net_saved_tokens)} cumulative turn tokens saved\n")
+    b.push_str("  Latency:   p50=${fmt_f64_1(r.turn0_jit_stream.latency.p50_us)} us | p95=${fmt_f64_1(r.turn0_jit_stream.latency.p95_us)} us | max=${fmt_f64_1(r.turn0_jit_stream.latency.max_us)} us\n")
+
+    b.push_str("\nCombined 3-Stream Totals:\n")
+    b.push_str("  Combined raw tokens saved:            ${bcomp.filter.fmt_u64_commas(r.combined_raw_saved_tokens)} tok\n")
+    b.push_str("  Projected context-window saved:       ${bcomp.filter.fmt_u64_commas(r.projected_context_saved_tokens)} tok (-${fmt_f64_1(r.projected_context_saved_pct)}% of observed context input)\n")
+    b.push_str("  Projected billed-equiv input saved:   ${bcomp.filter.fmt_u64_commas(r.projected_billed_equiv_saved_tokens)} tok (1.0x fresh + 0.1x cached replay)\n")
+    b.push_str("  Overall per-op latency (n=${bcomp.filter.fmt_u64_commas(r.overall_latency.samples)}): p50=${fmt_f64_1(r.overall_latency.p50_us)} us | p95=${fmt_f64_1(r.overall_latency.p95_us)} us | max=${fmt_f64_1(r.overall_latency.max_us)} us\n")
+
+    b.push_str("\nBy Provider:\n")
+    b.push_str("  Claude: ${bcomp.filter.fmt_u64_commas(r.claude.sessions_scanned)} sessions, ${bcomp.filter.fmt_u64_commas(r.claude.total_turns)} turns, cache ${fmt_f64_1(r.claude.observed_cache_hit_pct)}% | raw saved ${bcomp.filter.fmt_u64_commas(r.claude.combined_raw_saved_tokens)} tok | ctx saved ${bcomp.filter.fmt_u64_commas(r.claude.projected_context_saved_tokens)} tok\n")
+    b.push_str("  Codex:  ${bcomp.filter.fmt_u64_commas(r.codex.sessions_scanned)} sessions, ${bcomp.filter.fmt_u64_commas(r.codex.total_turns)} turns, cache ${fmt_f64_1(r.codex.observed_cache_hit_pct)}% | raw saved ${bcomp.filter.fmt_u64_commas(r.codex.combined_raw_saved_tokens)} tok | ctx saved ${bcomp.filter.fmt_u64_commas(r.codex.projected_context_saved_tokens)} tok\n")
+    b.to_str() ?? ""
+}
+
+pub fn format_json_report(r: BenchReport) -> str {
+    std.json.encode(r)
+}

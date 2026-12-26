@@ -1,0 +1,1414 @@
+namespace bcomp.rules
+
+// Just-In-Time Rule Injector (`bcomp rules match`).
+// Declarative TOML / Markdown rule index, <1 ms glob + command matching,
+// per-session deduplication, strict --budget enforcement, tail-only append,
+// and instant BCOMP_OFF=1 kill switch.
+
+pub const DEFAULT_BUDGET_TOKENS: u64 = 800
+pub const DEFAULT_PRIORITY: u64 = 50
+
+priv const DEDUP_MAGIC_0: u8 = 66u8 // 'B'
+priv const DEDUP_MAGIC_1: u8 = 67u8 // 'C'
+priv const DEDUP_MAGIC_2: u8 = 82u8 // 'R'
+priv const DEDUP_MAGIC_3: u8 = 76u8 // 'L'
+priv const DEDUP_VERSION: u32 = 1u32
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct Rule {
+    pub id: str,
+    pub priority: u64 = DEFAULT_PRIORITY,
+    pub globs: Vec<str>,
+    pub commands: Vec<str>,
+    pub always: bool = false,
+    pub body: str,
+    pub source: str = "",
+}
+
+pub struct RulesMatchOptions {
+    pub rules_path: str = "",
+    pub files: Vec<str>,
+    pub cmd: str = "",
+    pub session: str = "",
+    pub cache_dir: str = "",
+    pub budget: u64 = DEFAULT_BUDGET_TOKENS,
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MatchedRuleSummary {
+    pub id: str,
+    pub priority: u64,
+    pub est_tokens: u64,
+    pub reason: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct RulesMatchResult {
+    pub ok: bool = true,
+    pub disabled: bool = false,
+    pub error: str = "",
+    pub rules_loaded: u64 = 0,
+    pub matched_total: u64 = 0,
+    pub skipped_dedup: u64 = 0,
+    pub skipped_budget: u64 = 0,
+    pub injected_count: u64 = 0,
+    pub budget_tokens: u64 = DEFAULT_BUDGET_TOKENS,
+    pub est_tokens: u64 = 0,
+    pub elapsed_us: f64 = 0.0,
+    pub session: str = "",
+    pub injected: Vec<MatchedRuleSummary>,
+    pub skipped_dedup_ids: Vec<str>,
+    pub skipped_budget_ids: Vec<str>,
+    pub rendered: str = "",
+}
+
+// ============================================================================
+// ASCII / String & Glob Helpers
+// ============================================================================
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn to_ascii_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        out.push_byte(ascii_lower_byte(s.byte(i)))
+    }
+    out.to_str() ?? s
+}
+
+priv fn normalize_slashes(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b == 92u8 { // '\'
+            out.push_byte(47u8) // '/'
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let norm = out.to_str() ?? s.clone()
+    let trimmed = norm.trim()
+    let p = trimmed.clone()
+    while p.starts_with("./") {
+        p = p[2..p.len()].clone()
+    }
+    p
+}
+
+priv fn basename_of(path: str) -> str {
+    let n = path.len()
+    if n == 0 {
+        return ""
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..n {
+        if path.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => {
+            if idx + 1 >= n { "" } else { path[idx + 1..n].clone() }
+        },
+        .None => path.clone(),
+    }
+}
+
+priv fn stem_of_filename(path: str) -> str {
+    let base = basename_of(path)
+    let dot_pos: Option<u64> = .None
+    for i in 0..base.len() {
+        if base.byte(i) == 46u8 {
+            dot_pos = .Some(i)
+        }
+    }
+    match dot_pos {
+        .Some(idx) => {
+            if idx == 0 { base } else { base[0..idx].clone() }
+        },
+        .None => base,
+    }
+}
+
+// Segment-aware glob matcher supporting `*` (non-`/`), `**` (cross-`/`), and `?` (single non-`/`).
+// When `slash_wild` is true, `*` and `?` match any byte (used for command patterns).
+priv fn glob_match_impl(pat: [u8], pi: u64, txt: [u8], ti: u64, slash_wild: bool) -> bool {
+    let plen = pat.len
+    let tlen = txt.len
+    let p = pi
+    let t = ti
+
+    while p < plen {
+        let pb = pat[p]
+        if pb == 42u8 { // '*'
+            // Check for '**'
+            let is_double = !slash_wild && (p + 1 < plen) && pat[p + 1] == 42u8
+            if is_double {
+                // Skip consecutive '*'
+                while p < plen && pat[p] == 42u8 {
+                    p = p + 1
+                }
+                // Optional '/' right after '**' so 'a/**/b' also matches 'a/b'
+                let skip_slash = (p < plen) && pat[p] == 47u8
+                if skip_slash {
+                    if glob_match_impl(pat, p + 1, txt, t, slash_wild) {
+                        return true
+                    }
+                }
+                if p == plen {
+                    return true
+                }
+                let k = t
+                while k <= tlen {
+                    if glob_match_impl(pat, p, txt, k, slash_wild) {
+                        return true
+                    }
+                    if skip_slash && k < tlen && txt[k] == 47u8 {
+                        if glob_match_impl(pat, p + 1, txt, k + 1, slash_wild) {
+                            return true
+                        }
+                    }
+                    k = k + 1
+                }
+                return false
+            } else {
+                // Single '*' (or command wildcard)
+                while p < plen && pat[p] == 42u8 {
+                    p = p + 1
+                }
+                let k = t
+                while k <= tlen {
+                    if glob_match_impl(pat, p, txt, k, slash_wild) {
+                        return true
+                    }
+                    if k < tlen {
+                        if !slash_wild && txt[k] == 47u8 {
+                            break
+                        }
+                    }
+                    k = k + 1
+                }
+                return false
+            }
+        } else if pb == 63u8 { // '?'
+            if t >= tlen {
+                return false
+            }
+            if !slash_wild && txt[t] == 47u8 {
+                return false
+            }
+            p = p + 1
+            t = t + 1
+        } else {
+            if t >= tlen || txt[t] != pb {
+                return false
+            }
+            p = p + 1
+            t = t + 1
+        }
+    }
+    t == tlen
+}
+
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let pb = std.bytes.of_str(pattern)
+    let tb = std.bytes.of_str(text)
+    glob_match_impl(pb.view_of(), 0, tb.view_of(), 0, false)
+}
+
+pub fn match_file_glob(pattern: str, file_path: str) -> bool {
+    let pat = normalize_slashes(pattern)
+    let fp = normalize_slashes(file_path)
+    if pat.is_empty() || fp.is_empty() {
+        return false
+    }
+    if glob_match(pat, fp) {
+        return true
+    }
+    if !pat.contains("/") {
+        let base = basename_of(fp)
+        if !base.is_empty() && glob_match(pat, base) {
+            return true
+        }
+    } else {
+        // Allow relative path patterns like `src/**/*.py` to match `/abs/repo/src/a/b.py`
+        let n = fp.len()
+        for i in 0..n {
+            if fp.byte(i) == 47u8 && i + 1 < n {
+                let sub = fp[i + 1..n]
+                if glob_match(pat, sub) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn is_word_boundary_byte(b: u8) -> bool {
+    let is_alnum = (b >= 48u8 && b <= 57u8)
+        || (b >= 65u8 && b <= 90u8)
+        || (b >= 97u8 && b <= 122u8)
+        || b == 95u8 // '_'
+    !is_alnum
+}
+
+priv fn split_shell_segments(cmd: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = cmd.len()
+    let seg_start: u64 = 0
+    let in_sq = false
+    let in_dq = false
+    let i: u64 = 0
+    while i < n {
+        let b = cmd.byte(i)
+        if b == 92u8 && in_dq && i + 1 < n {
+            i = i + 2
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            i = i + 1
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            i = i + 1
+            continue
+        }
+        if !in_sq && !in_dq {
+            let sep_len: u64 = 0
+            if b == 59u8 || b == 10u8 { // ';' or '\n'
+                sep_len = 1
+            } else if b == 38u8 && i + 1 < n && cmd.byte(i + 1) == 38u8 { // '&&'
+                sep_len = 2
+            } else if b == 124u8 { // '|' or '||'
+                sep_len = if i + 1 < n && cmd.byte(i + 1) == 124u8 { 2u64 } else { 1u64 }
+            }
+            if sep_len > 0 {
+                let piece = cmd[seg_start..i].trim()
+                if !piece.is_empty() {
+                    out.push(move piece)
+                }
+                i = i + sep_len
+                seg_start = i
+                continue
+            }
+        }
+        i = i + 1
+    }
+    if seg_start < n {
+        let tail = cmd[seg_start..n].trim()
+        if !tail.is_empty() {
+            out.push(move tail)
+        }
+    }
+    out
+}
+
+priv fn find_str(s: str, needle: str) -> Option<u64> {
+    try {
+        Option.Some(s.find(needle)?)
+    } catch {
+        std.NotFound => Option.None
+    }
+}
+
+priv fn strip_cmd_prefixes(seg: str) -> str {
+    let s = seg.trim()
+    let progressed = true
+    while progressed {
+        progressed = false
+        // Strip leading VAR=val tokens
+        let sp_idx: Option<u64> = .None
+        for i in 0..s.len() {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 {
+                sp_idx = .Some(i)
+                break
+            }
+        }
+        if sp_idx is .Some(idx) {
+            let first = s[0..idx]
+            let rest = s[idx + 1..s.len()].trim()
+            if first == "sudo" || first == "env" || first == "time" || first == "nohup" {
+                s = move rest
+                progressed = true
+            } else if first.contains("=") && !first.starts_with("-") && !first.starts_with("=") {
+                s = move rest
+                progressed = true
+            } else if first == "bcomp" && rest.starts_with("run ") {
+                if find_str(rest, "--") is .Some(dd) {
+                    s = rest[dd + 2..rest.len()].trim()
+                    progressed = true
+                }
+            }
+        }
+    }
+    s
+}
+
+priv fn contains_word_bounded(hay: str, needle: str) -> bool {
+    let hlen = hay.len()
+    let nlen = needle.len()
+    if nlen == 0 || nlen > hlen {
+        return false
+    }
+    let last = hlen - nlen
+    for i in 0..=last {
+        let eq = for j in 0..nlen {
+            if hay.byte(i + j) != needle.byte(j) {
+                break false
+            }
+        } else {
+            true
+        }
+        if eq {
+            let left_ok = i == 0 || is_word_boundary_byte(hay.byte(i - 1))
+            let right_ok = (i + nlen == hlen) || is_word_boundary_byte(hay.byte(i + nlen))
+            if left_ok && right_ok {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn match_command_pattern(pattern: str, cmd: str) -> bool {
+    let pat = to_ascii_lower(pattern.trim())
+    let raw_cmd = to_ascii_lower(cmd.trim())
+    if pat.is_empty() || raw_cmd.is_empty() {
+        return false
+    }
+
+    let has_wild = pat.contains("*") || pat.contains("?")
+    let segments = split_shell_segments(raw_cmd)
+
+    if has_wild {
+        let pb = std.bytes.of_str(pat)
+        let full_b = std.bytes.of_str(raw_cmd)
+        if glob_match_impl(pb.view_of(), 0, full_b.view_of(), 0, true) {
+            return true
+        }
+        for i in 0..segments.len() {
+            let cleaned = strip_cmd_prefixes(segments[i])
+            let cb = std.bytes.of_str(cleaned)
+            if glob_match_impl(pb.view_of(), 0, cb.view_of(), 0, true) {
+                return true
+            }
+        }
+        return false
+    }
+
+    for i in 0..segments.len() {
+        let cleaned = strip_cmd_prefixes(segments[i])
+        if cleaned == pat {
+            return true
+        }
+        if cleaned.starts_with(pat) && cleaned.len() > pat.len() {
+            let next_b = cleaned.byte(pat.len())
+            if is_word_boundary_byte(next_b) {
+                return true
+            }
+        }
+        if contains_word_bounded(cleaned, pat) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Declarative Rule Parsers (TOML & Markdown Frontmatter)
+// ============================================================================
+
+priv fn strip_toml_inline_comment(s: str) -> str {
+    let n = s.len()
+    let in_dq = false
+    let in_sq = false
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 && in_dq && i + 1 < n {
+            i = i + 2
+            continue
+        }
+        if b == 34u8 && !in_sq {
+            in_dq = !in_dq
+            i = i + 1
+            continue
+        }
+        if b == 39u8 && !in_dq {
+            in_sq = !in_sq
+            i = i + 1
+            continue
+        }
+        if b == 35u8 && !in_dq && !in_sq { // '#'
+            return s[0..i].trim()
+        }
+        i = i + 1
+    }
+    s.trim()
+}
+
+priv fn unescape_basic_string(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1 < n {
+            let nxt = s.byte(i + 1)
+            if nxt == 110u8 { // \n
+                out.push_byte(10u8)
+            } else if nxt == 114u8 { // \r
+                out.push_byte(13u8)
+            } else if nxt == 116u8 { // \t
+                out.push_byte(9u8)
+            } else if nxt == 34u8 { // \"
+                out.push_byte(34u8)
+            } else if nxt == 92u8 { // \\
+                out.push_byte(92u8)
+            } else {
+                out.push_byte(nxt)
+            }
+            i = i + 2
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    out.to_str() ?? s
+}
+
+priv fn parse_quoted_or_bare_scalar(raw: str) -> str {
+    let s = raw.trim()
+    let n = s.len()
+    if n >= 2 && s.byte(0) == 34u8 && s.byte(n - 1) == 34u8 {
+        let inner = s[1..n - 1].clone()
+        return unescape_basic_string(inner)
+    }
+    if n >= 2 && s.byte(0) == 39u8 && s.byte(n - 1) == 39u8 {
+        return s[1..n - 1].clone()
+    }
+    s.clone()
+}
+
+priv fn parse_string_array_expr(expr: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let s = expr.trim().clone()
+    if s.is_empty() {
+        return out
+    }
+    if s.starts_with("[") {
+        let end_idx = s.len()
+        if end_idx >= 2 && s.byte(end_idx - 1) == 93u8 { // ']'
+            s = s[1..end_idx - 1].clone()
+        } else {
+            s = s[1..end_idx].clone()
+        }
+    } else {
+        let item = parse_quoted_or_bare_scalar(s)
+        if !item.is_empty() {
+            out.push(move item)
+        }
+        return out
+    }
+
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        // Skip whitespace, commas, newlines, comments
+        while i < n {
+            let b = s.byte(i)
+            if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 || b == 44u8 {
+                i = i + 1
+            } else if b == 35u8 { // '#' comment inside multiline array
+                while i < n && s.byte(i) != 10u8 {
+                    i = i + 1
+                }
+            } else {
+                break
+            }
+        }
+        if i >= n {
+            break
+        }
+        let b = s.byte(i)
+        if b == 34u8 { // '"'
+            i = i + 1
+            let start = i
+            while i < n {
+                if s.byte(i) == 92u8 && i + 1 < n {
+                    i = i + 2
+                } else if s.byte(i) == 34u8 {
+                    break
+                } else {
+                    i = i + 1
+                }
+            }
+            let item = unescape_basic_string(s[start..i].clone())
+            if !item.is_empty() {
+                out.push(move item)
+            }
+            if i < n && s.byte(i) == 34u8 {
+                i = i + 1
+            }
+        } else if b == 39u8 { // '\''
+            i = i + 1
+            let start = i
+            while i < n && s.byte(i) != 39u8 {
+                i = i + 1
+            }
+            let item = s[start..i].clone()
+            if !item.is_empty() {
+                out.push(move item)
+            }
+            if i < n && s.byte(i) == 39u8 {
+                i = i + 1
+            }
+        } else {
+            let start = i
+            while i < n && s.byte(i) != 44u8 && s.byte(i) != 10u8 && s.byte(i) != 13u8 {
+                i = i + 1
+            }
+            let item = s[start..i].trim().clone()
+            if !item.is_empty() {
+                out.push(move item)
+            }
+        }
+    }
+    out
+}
+
+priv fn finalize_rule_builder(
+    has_rule: bool,
+    id: str,
+    priority: u64,
+    globs: Vec<str>,
+    commands: Vec<str>,
+    always: bool,
+    body: str,
+    source: str,
+    mut out: Vec<Rule>,
+) {
+    if !has_rule {
+        return
+    }
+    let clean_id = id.trim()
+    let clean_body = body.trim()
+    if clean_id.is_empty() || clean_body.is_empty() {
+        return
+    }
+    out.push(Rule {
+        id: clean_id.clone(),
+        priority: priority,
+        globs: globs.clone(),
+        commands: commands.clone(),
+        always: always,
+        body: clean_body.clone(),
+        source: source.clone(),
+    })
+}
+
+pub fn parse_toml_rules(content: str, source: str) -> Vec<Rule> {
+    let out: Vec<Rule> = Vec.new()
+    let lines = content.lines()
+    let n = lines.len()
+
+    let has_rule = false
+    let cur_id: str = ""
+    let cur_prio: u64 = DEFAULT_PRIORITY
+    let cur_globs: Vec<str> = Vec.new()
+    let cur_cmds: Vec<str> = Vec.new()
+    let cur_always = false
+    let cur_body: str = ""
+
+    let i: u64 = 0
+    while i < n {
+        let raw_line = lines[i]
+        let trimmed = raw_line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            i = i + 1
+            continue
+        }
+        if trimmed == "[[rules]]" || trimmed == "[[rule]]" {
+            finalize_rule_builder(
+                has_rule,
+                cur_id,
+                cur_prio,
+                cur_globs,
+                cur_cmds,
+                cur_always,
+                cur_body,
+                source,
+                mut out,
+            )
+            has_rule = true
+            cur_id = ""
+            cur_prio = DEFAULT_PRIORITY
+            cur_globs = Vec.new()
+            cur_cmds = Vec.new()
+            cur_always = false
+            cur_body = ""
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("[") {
+            // Other table header ends current rule block if not [[rules]]/[[rule]]
+            finalize_rule_builder(
+                has_rule,
+                cur_id,
+                cur_prio,
+                cur_globs,
+                cur_cmds,
+                cur_always,
+                cur_body,
+                source,
+                mut out,
+            )
+            has_rule = false
+            i = i + 1
+            continue
+        }
+
+        if find_str(trimmed, "=") is .Some(eq_pos) {
+            let key = trimmed[0..eq_pos].trim()
+            let val_raw = trimmed[eq_pos + 1..trimmed.len()].trim()
+            if !has_rule && (key == "id" || key == "body" || key == "globs" || key == "commands") {
+                // Allow single-rule TOML without explicit [[rules]] header
+                has_rule = true
+            }
+            if !has_rule {
+                i = i + 1
+                continue
+            }
+
+            if key == "body" && (val_raw.starts_with("\"\"\"") || val_raw.starts_with("'''")) {
+                let is_basic = val_raw.starts_with("\"\"\"")
+                let delim = if is_basic { "\"\"\"" } else { "'''" }
+                let rest = val_raw[3..val_raw.len()]
+                let body_buf = std.bytes.Bytes.new()
+                if find_str(rest, delim) is .Some(end_pos) {
+                    body_buf.push_str(rest[0..end_pos])
+                    i = i + 1
+                } else {
+                    if !rest.is_empty() {
+                        body_buf.push_str(rest)
+                        body_buf.push_byte(10u8)
+                    }
+                    i = i + 1
+                    while i < n {
+                        let ln = lines[i]
+                        if find_str(ln, delim) is .Some(end_pos) {
+                            body_buf.push_str(ln[0..end_pos])
+                            i = i + 1
+                            break
+                        } else {
+                            body_buf.push_str(ln)
+                            body_buf.push_byte(10u8)
+                            i = i + 1
+                        }
+                    }
+                }
+                let raw_body = body_buf.to_str() ?? ""
+                cur_body = if is_basic { unescape_basic_string(raw_body) } else { move raw_body }
+                continue
+            }
+
+            if (key == "globs" || key == "commands") && val_raw.starts_with("[") && !strip_toml_inline_comment(val_raw).ends_with("]") {
+                // Multi-line array
+                let arr_buf = std.bytes.Bytes.new()
+                arr_buf.push_str(val_raw)
+                arr_buf.push_byte(10u8)
+                i = i + 1
+                while i < n {
+                    let ln = lines[i]
+                    arr_buf.push_str(ln)
+                    arr_buf.push_byte(10u8)
+                    let stripped = strip_toml_inline_comment(ln)
+                    i = i + 1
+                    if stripped.ends_with("]") {
+                        break
+                    }
+                }
+                let arr_items = parse_string_array_expr(arr_buf.to_str() ?? "")
+                if key == "globs" {
+                    cur_globs = move arr_items
+                } else {
+                    cur_cmds = move arr_items
+                }
+                continue
+            }
+
+            let clean_val = strip_toml_inline_comment(val_raw)
+            if key == "id" {
+                cur_id = parse_quoted_or_bare_scalar(clean_val)
+            } else if key == "priority" {
+                let parsed = try {
+                    std.num.parse_u64(clean_val)?
+                } catch {
+                    std.Malformed { .. } | std.Overflow { .. } => DEFAULT_PRIORITY
+                }
+                cur_prio = parsed
+            } else if key == "always" {
+                cur_always = clean_val == "true"
+            } else if key == "globs" {
+                cur_globs = parse_string_array_expr(clean_val)
+            } else if key == "commands" {
+                cur_cmds = parse_string_array_expr(clean_val)
+            } else if key == "body" {
+                cur_body = parse_quoted_or_bare_scalar(clean_val)
+            }
+        }
+        i = i + 1
+    }
+
+    finalize_rule_builder(
+        has_rule,
+        cur_id,
+        cur_prio,
+        cur_globs,
+        cur_cmds,
+        cur_always,
+        cur_body,
+        source,
+        mut out,
+    )
+    out
+}
+
+pub fn parse_markdown_rules(content: str, source: str) -> Vec<Rule> {
+    let out: Vec<Rule> = Vec.new()
+    let lines = content.lines()
+    let n = lines.len()
+    let i: u64 = 0
+    let rule_idx: u64 = 0
+
+    // Skip leading blank lines
+    while i < n && lines[i].trim().is_empty() {
+        i = i + 1
+    }
+    if i >= n {
+        return out
+    }
+
+    // Parse one or more `--- ... ---` frontmatter + body blocks
+    while i < n {
+        if lines[i].trim() != "---" {
+            // Plain markdown file without frontmatter: treat as single rule only if first block
+            if rule_idx == 0 {
+                let body_buf = std.bytes.Bytes.new()
+                while i < n {
+                    body_buf.push_str(lines[i])
+                    body_buf.push_byte(10u8)
+                    i = i + 1
+                }
+                let fallback_id = stem_of_filename(source)
+                if !fallback_id.is_empty() {
+                    finalize_rule_builder(
+                        true,
+                        fallback_id,
+                        DEFAULT_PRIORITY,
+                        Vec.new(),
+                        Vec.new(),
+                        true,
+                        body_buf.to_str() ?? "",
+                        source,
+                        mut out,
+                    )
+                }
+            }
+            break
+        }
+
+        i = i + 1 // consume opening '---'
+        let cur_id: str = ""
+        let cur_prio: u64 = DEFAULT_PRIORITY
+        let cur_globs: Vec<str> = Vec.new()
+        let cur_cmds: Vec<str> = Vec.new()
+        let cur_always = false
+        let active_list: str = "" // "globs" | "commands" | ""
+
+        while i < n && lines[i].trim() != "---" {
+            let trimmed = lines[i].trim()
+            if trimmed.is_empty() || trimmed.starts_with("#") {
+                i = i + 1
+                continue
+            }
+            if trimmed.starts_with("- ") && !active_list.is_empty() {
+                let item = parse_quoted_or_bare_scalar(trimmed[2..trimmed.len()].trim())
+                if !item.is_empty() {
+                    if active_list == "globs" {
+                        cur_globs.push(move item)
+                    } else if active_list == "commands" {
+                        cur_cmds.push(move item)
+                    }
+                }
+                i = i + 1
+                continue
+            }
+            active_list = ""
+            if find_str(trimmed, ":") is .Some(col_pos) {
+                let key = trimmed[0..col_pos].trim()
+                let val_raw = trimmed[col_pos + 1..trimmed.len()].trim()
+                if key == "id" {
+                    cur_id = parse_quoted_or_bare_scalar(val_raw)
+                } else if key == "priority" {
+                    let parsed = try {
+                        std.num.parse_u64(val_raw)?
+                    } catch {
+                        std.Malformed { .. } | std.Overflow { .. } => DEFAULT_PRIORITY
+                    }
+                    cur_prio = parsed
+                } else if key == "always" {
+                    cur_always = to_ascii_lower(val_raw) == "true"
+                } else if key == "globs" {
+                    if val_raw.is_empty() {
+                        active_list = "globs"
+                    } else {
+                        cur_globs = parse_string_array_expr(val_raw)
+                    }
+                } else if key == "commands" {
+                    if val_raw.is_empty() {
+                        active_list = "commands"
+                    } else {
+                        cur_cmds = parse_string_array_expr(val_raw)
+                    }
+                }
+            }
+            i = i + 1
+        }
+        if i < n && lines[i].trim() == "---" {
+            i = i + 1 // consume closing '---'
+        }
+
+        // Collect body until next frontmatter block (`---` followed by key: value) or EOF
+        let body_buf = std.bytes.Bytes.new()
+        while i < n {
+            if lines[i].trim() == "---" && i + 1 < n {
+                // Look ahead for a frontmatter key
+                let nxt = lines[i + 1].trim()
+                if nxt.starts_with("id:")
+                    || nxt.starts_with("priority:")
+                    || nxt.starts_with("globs:")
+                    || nxt.starts_with("commands:")
+                    || nxt.starts_with("always:")
+                {
+                    break
+                }
+            }
+            body_buf.push_str(lines[i])
+            body_buf.push_byte(10u8)
+            i = i + 1
+        }
+
+        if cur_id.is_empty() {
+            let stem = stem_of_filename(source)
+            cur_id = if rule_idx == 0 { stem } else { "${stem}-${rule_idx + 1}" }
+        }
+        finalize_rule_builder(
+            true,
+            cur_id,
+            cur_prio,
+            cur_globs,
+            cur_cmds,
+            cur_always,
+            body_buf.to_str() ?? "",
+            source,
+            mut out,
+        )
+        rule_idx = rule_idx + 1
+    }
+    out
+}
+
+priv fn collect_rule_files(dir: str, mut files: Vec<str>) needs { std.sys.Fs } {
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return
+    }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if e.name.starts_with(".") {
+            continue
+        }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => collect_rule_files(full, mut files),
+            .File => {
+                if e.name.ends_with(".toml") || e.name.ends_with(".md") || e.name.ends_with(".markdown") {
+                    files.push(move full)
+                }
+            },
+            _ => {},
+        }
+    }
+}
+
+priv fn load_rules_from_file(path: str, mut out: Vec<Rule>) -> Result<bool, str> needs { std.sys.Fs } {
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot read rules file '${path}': ${std.sys.IoKind.message(kind)}")
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of())
+    let parsed: Vec<Rule> = if path.ends_with(".toml") {
+        parse_toml_rules(text, path)
+    } else if path.ends_with(".md") || path.ends_with(".markdown") {
+        parse_markdown_rules(text, path)
+    } else if text.contains("[[rules]]") || text.contains("[[rule]]") {
+        parse_toml_rules(text, path)
+    } else {
+        parse_markdown_rules(text, path)
+    }
+    for i in 0..parsed.len() {
+        out.push(parsed[i].clone())
+    }
+    .Ok(true)
+}
+
+pub fn load_rules(rules_path: str) -> Result<Vec<Rule>, str> needs { std.sys.Fs } {
+    if rules_path.trim().is_empty() {
+        return .Err("--rules path is required")
+    }
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(rules_path))?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Err("cannot stat rules path '${rules_path}': ${std.sys.IoKind.message(kind)}")
+    }
+
+    let out: Vec<Rule> = Vec.new()
+    match st.kind {
+        .File => {
+            match load_rules_from_file(rules_path, mut out) {
+                .Ok(_) => .Ok(out),
+                .Err(msg) => .Err(msg),
+            }
+        },
+        .Dir => {
+            let files: Vec<str> = Vec.new()
+            collect_rule_files(rules_path, mut files)
+            files.sort()
+            for i in 0..files.len() {
+                let _ = load_rules_from_file(files[i], mut out)
+            }
+            .Ok(out)
+        },
+        _ => .Err("rules path '${rules_path}' is neither a file nor a directory"),
+    }
+}
+
+// ============================================================================
+// Per-Session Binary Deduplication Store
+// ============================================================================
+
+priv fn hash_str_u64(s: str) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(s).view_of(), 0x9e3779b97f4a7c15u64)
+}
+
+priv fn dedup_store_path(cache_dir: str, session_id: str) -> str {
+    let dir = std.path.join(cache_dir, "rules")
+    let fname = "sess_${bcomp.read_cache.hex_u64(hash_str_u64(session_id))}.bin"
+    std.path.join(dir, fname)
+}
+
+priv fn read_u32_le(data: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > data.len {
+        return .None
+    }
+    let b0 = data[pos].to_u32()
+    let b1 = data[pos + 1].to_u32() << 8u32
+    let b2 = data[pos + 2].to_u32() << 16u32
+    let b3 = data[pos + 3].to_u32() << 24u32
+    .Some(b0 | b1 | b2 | b3)
+}
+
+priv fn load_session_injected_ids(path: str) -> Set<str> needs { std.sys.Fs } {
+    let seen: Set<str> = Set.new()
+    if !(std.sys.Fs.exists(path) ?? false) {
+        return seen
+    }
+    let raw = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        std.sys.IoError { .. } => return seen
+    }
+    let data = raw.view_of()
+    if data.len < 12 {
+        return seen
+    }
+    if data[0] != DEDUP_MAGIC_0 || data[1] != DEDUP_MAGIC_1 || data[2] != DEDUP_MAGIC_2 || data[3] != DEDUP_MAGIC_3 {
+        return seen
+    }
+    let .Some(ver) = read_u32_le(data, 4) else { return seen }
+    if ver != DEDUP_VERSION {
+        return seen
+    }
+    let .Some(cnt32) = read_u32_le(data, 8) else { return seen }
+    let cnt = cnt32.to_u64()
+    let pos: u64 = 12
+    let idx: u64 = 0
+    while idx < cnt {
+        let .Some(slen32) = read_u32_le(data, pos) else { return seen }
+        let slen = slen32.to_u64()
+        pos = pos + 4
+        if pos + slen > data.len {
+            return seen
+        }
+        let s = try {
+            std.text.from_utf8_slice(data[pos..pos + slen])?
+        } catch {
+            std.Malformed { .. } => return seen
+        }
+        pos = pos + slen
+        seen.insert(move s)
+        idx = idx + 1
+    }
+    seen
+}
+
+priv fn save_session_injected_ids(path: str, seen: Set<str>) needs { std.sys.Fs, std.sys.Clock } {
+    let parent_dir = std.path.parent(path) ?? "."
+    if !parent_dir.is_empty() && parent_dir != "." {
+        let mk_ok = try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !mk_ok {
+            return
+        }
+    }
+
+    let items: Vec<str> = Vec.new()
+    let keys = seen.items_view()
+    for k in keys {
+        items.push(k.clone())
+    }
+    items.sort()
+
+    let b = std.bytes.Bytes.with_capacity(12 + items.len() * 32)
+    b.push_byte(DEDUP_MAGIC_0)
+    b.push_byte(DEDUP_MAGIC_1)
+    b.push_byte(DEDUP_MAGIC_2)
+    b.push_byte(DEDUP_MAGIC_3)
+    b.push_u32_le(DEDUP_VERSION)
+    b.push_u32_le(items.len().to_u32())
+    for i in 0..items.len() {
+        let raw = std.bytes.of_str(items[i])
+        b.push_u32_le(raw.len().to_u32())
+        b.push_bytes(raw.view_of())
+    }
+
+    let payload = std.bytes.Bytes.into_vec(move b)
+    let tmp_path = "${path}.tmp.${std.time.wall_ns().to_u64()}"
+    let wrote_tmp = try {
+        let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
+        let w_ok = try {
+            std.sys.Fs.write_all(fd, payload.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        std.sys.Fs.close_quiet(move fd)
+        w_ok
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if wrote_tmp {
+        let renamed = try {
+            std.sys.Fs.rename(tmp_path, path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !renamed {
+            let _ = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = try {
+                let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
+                let _ = try {
+                    std.sys.Fs.write_all(fd, payload.view_of())?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false
+                }
+                std.sys.Fs.close_quiet(move fd)
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Core Matching, Ranking, Dedup & Budget Packing
+// ============================================================================
+
+priv struct RuleMatchCandidate {
+    rule: Rule,
+    reason: str,
+}
+
+priv fn rule_match_reason(rule: Rule, files: Vec<str>, cmd: str) -> Option<str> {
+    if rule.always {
+        return .Some("always")
+    }
+    if !files.is_empty() && !rule.globs.is_empty() {
+        for fi in 0..files.len() {
+            let f = files[fi]
+            for gi in 0..rule.globs.len() {
+                if match_file_glob(rule.globs[gi], f) {
+                    return .Some("glob:${rule.globs[gi]}")
+                }
+            }
+        }
+    }
+    if !cmd.trim().is_empty() && !rule.commands.is_empty() {
+        for ci in 0..rule.commands.len() {
+            if match_command_pattern(rule.commands[ci], cmd) {
+                return .Some("cmd:${rule.commands[ci]}")
+            }
+        }
+    }
+    .None
+}
+
+priv fn format_rule_entry(rule: Rule, reason: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("- [")
+    b.push_str(rule.id)
+    b.push_str("] (p=")
+    b.push_u64(rule.priority)
+    b.push_str(", ")
+    b.push_str(reason)
+    b.push_str(")\n")
+    let lines = rule.body.lines()
+    for i in 0..lines.len() {
+        let ln = lines[i]
+        if ln.trim().is_empty() {
+            b.push_byte(10u8)
+        } else {
+            b.push_str("  ")
+            b.push_str(ln)
+            b.push_byte(10u8)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn render_rules_block(entries: Vec<str>, budget: u64) -> (str, u64) {
+    if entries.is_empty() {
+        return ("", 0u64)
+    }
+    let body_buf = std.bytes.Bytes.new()
+    for i in 0..entries.len() {
+        body_buf.push_str(entries[i])
+    }
+    let body_str = body_buf.to_str() ?? ""
+    // Two-pass exact token count including header
+    let hdr_draft = "[bcomp rules | injected=${entries.len()} | ~0/${budget} tok]\n"
+    let est1 = bcomp.filter.est_tokens(hdr_draft.len() + body_str.len())
+    let hdr_final = "[bcomp rules | injected=${entries.len()} | ~${est1}/${budget} tok]\n"
+    let final_str = "${hdr_final}${body_str}"
+    let final_tok = bcomp.filter.est_tokens(final_str.len())
+    // Re-sync if digit count shifted est_tokens by 1
+    let hdr_exact = "[bcomp rules | injected=${entries.len()} | ~${final_tok}/${budget} tok]\n"
+    let exact_str = "${hdr_exact}${body_str}"
+    let exact_tok = bcomp.filter.est_tokens(exact_str.len())
+    (move exact_str, exact_tok)
+}
+
+pub fn match_rules_in_memory(
+    rules: Vec<Rule>,
+    files: Vec<str>,
+    cmd: str,
+    budget: u64,
+    mut seen_ids: Set<str>,
+    session: str,
+    start_ns: u64,
+    end_ns: u64,
+) -> RulesMatchResult {
+    let eff_budget = if budget == 0 { DEFAULT_BUDGET_TOKENS } else { budget }
+
+    let candidates: Vec<RuleMatchCandidate> = Vec.new()
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if rule_match_reason(r, files, cmd) is .Some(reason) {
+            candidates.push(RuleMatchCandidate {
+                rule: r.clone(),
+                reason: move reason,
+            })
+        }
+    }
+
+    // Deterministic ordering: priority descending, then id ascending
+    candidates.sort_by { (a: RuleMatchCandidate, b: RuleMatchCandidate) -> std.Ordering =>
+        if a.rule.priority > b.rule.priority {
+            std.Ordering.Less
+        } else if a.rule.priority < b.rule.priority {
+            std.Ordering.Greater
+        } else {
+            a.rule.id.cmp(b.rule.id)
+        }
+    }
+
+    let matched_total = candidates.len()
+    let skipped_dedup_ids: Vec<str> = Vec.new()
+    let skipped_budget_ids: Vec<str> = Vec.new()
+    let injected: Vec<MatchedRuleSummary> = Vec.new()
+    let rendered_entries: Vec<str> = Vec.new()
+
+    for i in 0..candidates.len() {
+        let c = candidates[i]
+        if seen_ids.contains(c.rule.id) {
+            skipped_dedup_ids.push(c.rule.id.clone())
+            continue
+        }
+
+        let entry_text = format_rule_entry(c.rule, c.reason)
+        let trial_entries: Vec<str> = rendered_entries.clone()
+        trial_entries.push(entry_text.clone())
+        let (_, trial_tok) = render_rules_block(trial_entries, eff_budget)
+
+        if trial_tok <= eff_budget {
+            let entry_tok = bcomp.filter.est_tokens(entry_text.len())
+            rendered_entries.push(move entry_text)
+            seen_ids.insert(c.rule.id.clone())
+            injected.push(MatchedRuleSummary {
+                id: c.rule.id.clone(),
+                priority: c.rule.priority,
+                est_tokens: entry_tok,
+                reason: c.reason.clone(),
+            })
+        } else {
+            skipped_budget_ids.push(c.rule.id.clone())
+        }
+    }
+
+    let (rendered, final_tok) = render_rules_block(rendered_entries, eff_budget)
+    let elapsed_us = if end_ns >= start_ns { (end_ns - start_ns).to_f64() / 1000.0 } else { 0.0 }
+
+    RulesMatchResult {
+        ok: true,
+        disabled: false,
+        error: "",
+        rules_loaded: rules.len(),
+        matched_total: matched_total,
+        skipped_dedup: skipped_dedup_ids.len(),
+        skipped_budget: skipped_budget_ids.len(),
+        injected_count: injected.len(),
+        budget_tokens: eff_budget,
+        est_tokens: final_tok,
+        elapsed_us: elapsed_us,
+        session: session.clone(),
+        injected: move injected,
+        skipped_dedup_ids: move skipped_dedup_ids,
+        skipped_budget_ids: move skipped_budget_ids,
+        rendered: move rendered,
+    }
+}
+
+pub fn run_rules_match(opts: RulesMatchOptions) -> RulesMatchResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    // Instant kill switch: BCOMP_OFF=1 outputs nothing, writes nothing, exits 0.
+    if bcomp.filter.is_bcomp_off() {
+        return RulesMatchResult {
+            ok: true,
+            disabled: true,
+            budget_tokens: if opts.budget == 0 { DEFAULT_BUDGET_TOKENS } else { opts.budget },
+            session: opts.session.clone(),
+            injected: Vec.new(),
+            skipped_dedup_ids: Vec.new(),
+            skipped_budget_ids: Vec.new(),
+        }
+    }
+
+    let t0 = std.sys.Clock.now()
+    let loaded = match load_rules(opts.rules_path) {
+        .Ok(r) => r,
+        .Err(msg) => {
+            return RulesMatchResult {
+                ok: false,
+                disabled: false,
+                error: move msg,
+                budget_tokens: if opts.budget == 0 { DEFAULT_BUDGET_TOKENS } else { opts.budget },
+                session: opts.session.clone(),
+                injected: Vec.new(),
+                skipped_dedup_ids: Vec.new(),
+                skipped_budget_ids: Vec.new(),
+            }
+        },
+    }
+
+    let use_session = !opts.session.trim().is_empty()
+    let store_path: str = ""
+    let seen_ids: Set<str> = if use_session {
+        let cdir = bcomp.read_cache.resolve_cache_dir(opts.cache_dir)
+        store_path = dedup_store_path(cdir, opts.session)
+        load_session_injected_ids(store_path)
+    } else {
+        Set.new()
+    }
+
+    let eff_budget = if opts.budget == 0 { DEFAULT_BUDGET_TOKENS } else { opts.budget }
+    let t_before_save = std.sys.Clock.now()
+    let res = match_rules_in_memory(
+        loaded,
+        opts.files,
+        opts.cmd,
+        eff_budget,
+        mut seen_ids,
+        opts.session,
+        t0,
+        t_before_save,
+    )
+
+    if use_session && res.injected_count > 0 {
+        save_session_injected_ids(store_path, seen_ids)
+    }
+
+    let t1 = std.sys.Clock.now()
+    res.elapsed_us = if t1 >= t0 { (t1 - t0).to_f64() / 1000.0 } else { 0.0 }
+    res
+}
+
+// Tail-only append helper verifying prompt-cache prefix immutability:
+// prior turns [0..old_len] are never modified; matched JIT rules append cleanly at the tail.
+pub fn append_jit_rules_turn(
+    mut turns: Vec<str>,
+    rules: Vec<Rule>,
+    files: Vec<str>,
+    cmd: str,
+    budget: u64,
+    mut seen_ids: Set<str>,
+) -> RulesMatchResult {
+    let res = match_rules_in_memory(rules, files, cmd, budget, mut seen_ids, "", 0, 0)
+    if res.injected_count > 0 && !res.rendered.is_empty() {
+        turns.push(res.rendered.clone())
+    }
+    res
+}
+
+pub fn format_text_result(res: RulesMatchResult) -> str {
+    if res.disabled || res.rendered.is_empty() {
+        return ""
+    }
+    res.rendered.clone()
+}
+
+pub fn format_json_result(res: RulesMatchResult) -> str {
+    std.json.encode(res)
+}

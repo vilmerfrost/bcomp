@@ -1,7 +1,7 @@
 # bcomp Status
 
 - **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 2 (`bcomp pack`, `bcomp read-check`, `bcomp mcp`) Complete** — ready for **Slice 3 (`bcomp rules`)**
+- **Status:** **Slice 3 (`bcomp rules`, `bcomp turn0-plan`, `bcomp bench`) Complete** — all planned slices (Slice 0 -> Slice 3) implemented & verified
 
 ## Milestones
 
@@ -11,7 +11,52 @@
 | **Slice 0:** `bcomp audit` read-only Claude/Codex session & Turn-0 token profiler | Done | Streaming Blood JSONL scanner (`audit.blood`, `main.blood`, `audit_tests.blood`); `0` lint findings, release binary scans multi-GB logs at `~1.1 GB/s` |
 | **Slice 1:** `bcomp filter` `<1 ms` shell/test/diff/build/json output compressor + `bcomp run --` + `bcomp filter-bench` | Done | Pure-Blood compressors (`filter.blood`, `filter_bench.blood`, `filter_tests.blood`); `0` lint findings, `19/19` tests passing, `22/22` adversarial failure cases (`0` dropped errors), sub-millisecond `p50`/`p95` latency on 83.8k replayed shell calls |
 | **Slice 2:** `bcomp pack` `<15 ms` hard-budgeted task capsule compiler + duplicate-read blocker + MCP | Done | Pure-Blood symbol/dependency graph, split `.idx`/`.det` binary cache (`pack.blood`), per-session read cache (`read_cache.blood`), and stdio JSON-RPC 2.0 MCP server (`mcp.blood`); `0` lint findings, `26/26` tests passing, `~10.8 ms` warm pack on a ~3k-file repo (`-96.3%` tokens) |
-| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + slim Turn-0 + replay benchmark (`bcomp bench`) | Next | Targets #3 measured leak (Claude Turn-0 gap) while preserving `96%+` prompt cache hits |
+| **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + read-only Turn-0 profiler (`bcomp turn0-plan`) + 3-stream replay benchmark (`bcomp bench`) | Done | Pure-Blood JIT rule engine (`rules.blood`), Turn-0 slimmer profiler (`turn0.blood`), 3-stream historical replay benchmark (`bench.blood`), MCP `bcomp_rules_match`, and unit suite (`rules_tests.blood`); `0` lint findings, `39/39` tests passing, `4/4` torture checks passing, `<1 ms` rule match & `0` prefix-cache busts |
+
+---
+
+## Slice 3 Summary (`bcomp rules`, `bcomp turn0-plan`, `bcomp bench`)
+
+### Implemented
+- **Just-In-Time Rule Injector (`rules.blood`):**
+  - Declarative rule index supporting both TOML (`[[rules]]` / `[[rule]]` with multi-line strings and arrays) and Markdown frontmatter (`--- ... ---` with inline arrays or YAML block lists) across single files or recursively scanned directories.
+  - Each rule supports `id`, `priority`, `globs` (segment-aware `*`, `**`, `?` file path matching across relative and absolute paths), `commands` (chained shell segment splitting, env/wrapper prefix stripping, word-bounded literal and wildcard triggers), `always`, and concise `body`.
+  - CLI: `bcomp rules match --rules PATH [--file PATH]... [--cmd "..."] [--session ID] [--cache-dir PATH] [--budget 800] [--json]`.
+  - Per-session binary deduplication store (`<cache-dir>/rules/sess_<hash>.bin` via fast atomic temp+rename) tracks only injected `rule_id`s so repeated triggers never re-inject the same rule in a session, while budget-skipped rules remain eligible later.
+  - Strict `--budget` token enforcement (`est_tokens(rendered) <= budget`), deterministic `(priority desc, id asc)` ordering, tail-only append helper (`append_jit_rules_turn`) preserving 100% prompt-cache prefix immutability, and instant `BCOMP_OFF=1` kill switch (zero output, zero disk writes, exit `0`).
+  - Exposed `bcomp_rules_match` in `mcp.blood` alongside `bcomp_pack`, `bcomp_read_check`, and `bcomp_filter`.
+- **Read-Only Turn-0 Slimmer Profiler (`turn0.blood`):**
+  - CLI: `bcomp turn0-plan [--repo PATH] [--claude-dir PATH] [--codex-dir PATH] [--json]` (100% read-only; zero live config files modified).
+  - Inspects repo-local and user global instruction files (`CLAUDE.md`, `AGENTS.md`, `skills/`, `settings.json` hooks), splits Markdown sections cleanly (respecting fenced code blocks), and classifies each item into **Immutable Core** (cache-locked in Turn-0 prefix) vs **JIT Candidate** (movable into `bcomp rules` with suggested `globs` and `commands`), estimating exact `before -> after` Turn-0 token savings.
+- **End-to-End 3-Stream Historical Replay Benchmark (`bench.blood`):**
+  - CLI: `bcomp bench [--claude-dir PATH] [--codex-dir PATH] [--repo PATH] [--days N] [--limit N] [--json]` (100% read-only).
+  - Streams real Claude and Codex transcripts in a single pass combining:
+    1. **`bcomp filter`** savings on real `Bash`/`exec` outputs,
+    2. **`bcomp read-check`** savings on real duplicate unchanged same-file/range reads (`Read`/`code_read` with SHA-256 verification and `<system-reminder>` stripping),
+    3. **Turn-0 JIT-rule** net savings per turn with real in-memory `bcomp rules match` latency measurement and explicit `0` prefix-cache bust verification.
+  - Reports combined raw tokens saved, compaction-aware projected context-window savings, conservative billed-equivalent input savings (`1.0x` fresh + `0.1x` cached replay), and per-stream/overall `p50`/`p95` latency (`µs`).
+- **Verification (`rules_tests.blood`):**
+  - `39/39` total tests passing (`blood test`), `0` lint findings (`blood lint`), clean release binary (`blood build --release -o ./bcomp`), and `4/4` adversarial checks passing (`./bcomp torture-check`).
+  - Verified sub-millisecond CLI rule matching (`344.1 µs` cold first-write with session dedup persistence, `76.0 µs` warm dedup hit, `44.2 µs` stateless match) and `BCOMP_OFF=1` silent passthrough (`0` bytes, exit `0`).
+
+### Live Read-Only Benchmarks (Anonymized Aggregate)
+- **Turn-0 Slimmer Profiler (`./bcomp turn0-plan`, 0 files modified):**
+  - **Inspected:** `26` files, `98` sections (`34` Immutable Core, `64` JIT Candidates), `22` skills (`~45,323` full-body tok), `32` hooks.
+  - **Estimated Turn-0 Reduction:** `10,028 -> 2,305 tok` (**`-7,723 tok`**, **`-77.0%`** overall while keeping Immutable Core locked in prefix):
+    - Claude global config: `6,817 -> 1,346 tok` (**`-80.3%`**)
+    - Codex global config: `3,148 -> 896 tok` (**`-71.5%`**)
+    - Repo `AGENTS.md`: `63 -> 63 tok` (`0.0%`, compact core kept intact)
+- **End-to-End 14-Day 3-Stream Replay (`./bcomp bench --days 14`, 100% read-only):**
+  - **Dataset:** `1,562` sessions (`4,241.9 MB`, `71,293` turns) in `37.34 s` (`12,247,664,656` observed input context tokens, `97.0%` observed cache hit: Claude `96.0%`, Codex `99.1%`).
+  - **Prefix-Cache Preservation:** **`0` busts** (`verified=PASS`).
+  - **Stream 1 (`bcomp filter` on `Bash`/`exec`):** `83,831` calls (`24,810` compressed) — `101,546,353 -> 56,468,578 tok` (**`-45,077,775` raw tok**, **`-44.4%`**; `-1,266,764,511` cumulative context tok; `p50 = 39.9 µs`, `p95 = 453.9 µs`).
+  - **Stream 2 (`bcomp read-check` on `Read`/`code_read`):** `7,848` reads (`24` unchanged SHA-256 HITs, `336` genuinely modified CHANGED, `7,488` MISS) — **`-12,446` raw tok** (`-179,522` cumulative context tok; `p50 = 3.2 µs`, `p95 = 16.8 µs`).
+  - **Stream 3 (Turn-0 JIT Rules):** `91,772` rule evaluations across `64` rules (`56,761` deduped injections, `+1,878,346` tail tok) — **`-5,811,335` net raw Turn-0 tok** (gross `7,689,681`; `-212,364,003` cumulative context tok; `p50 = 165.8 µs`, `p95 = 698.7 µs`).
+  - **Combined 3-Stream Totals:**
+    - **Combined raw tokens saved:** **`50,901,556 tok`** (Claude `45,097,973`, Codex `5,803,583`).
+    - **Projected context-window saved:** **`1,479,308,036 tok`** (**`-12.1%`** of observed context input).
+    - **Projected billed-equivalent input saved:** **`193,742,204 tok`** (`1.0x` fresh + `0.1x` cached replay).
+    - **Overall per-op latency (`n=183,451`):** **`p50 = 87.0 µs`**, **`p95 = 554.9 µs`**.
 
 ---
 

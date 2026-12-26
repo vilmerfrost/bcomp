@@ -1,0 +1,609 @@
+namespace bcomp.rules_tests
+
+priv layer BcompOffEnv: std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "BCOMP_OFF" { .Some("1") } else { .None }
+    }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> {
+        if name == "BCOMP_OFF" {
+            let b = std.bytes.Bytes.new()
+            b.push_str("1")
+            .Some(b)
+        } else {
+            .None
+        }
+    }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { Vec.new() }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+priv fn has_id(items: Vec<bcomp.rules.MatchedRuleSummary>, id: str) -> bool {
+    for i in 0..items.len() {
+        if items[i].id == id {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_str(items: Vec<str>, val: str) -> bool {
+    for i in 0..items.len() {
+        if items[i] == val {
+            return true
+        }
+    }
+    false
+}
+
+priv fn hash_turns(turns: Vec<str>, count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let n = std.num.min<u64>(count, turns.len())
+    for i in 0..n {
+        b.push_u64_le(turns[i].len())
+        b.push_str(turns[i])
+        b.push_byte(0u8)
+    }
+    bcomp.read_cache.sha256_hex(b.view_of())
+}
+
+// ============================================================================
+// 1. Glob & Command Matching
+// ============================================================================
+
+test "rules_glob_and_command_matching" {
+    // Basename, single-segment *, single-char ?, and recursive ** globs
+    assert(bcomp.rules.match_file_glob("*.blood", "main.blood"))
+    assert(bcomp.rules.match_file_glob("*.blood", "/workspace/proj/src/rules.blood"))
+    assert(!bcomp.rules.match_file_glob("*.blood", "src/rules.py"))
+    assert(bcomp.rules.match_file_glob("src/**/*.py", "src/a.py"))
+    assert(bcomp.rules.match_file_glob("src/**/*.py", "src/nested/deep/a.py"))
+    assert(bcomp.rules.match_file_glob("src/**/*.py", "/abs/repo/src/nested/a.py"))
+    assert(!bcomp.rules.match_file_glob("src/*.py", "src/nested/a.py"))
+    assert(bcomp.rules.match_file_glob("v?.toml", "v1.toml"))
+    assert(!bcomp.rules.match_file_glob("v?.toml", "v12.toml"))
+    assert(bcomp.rules.match_file_glob("Dockerfile*", "deploy/Dockerfile.prod"))
+
+    // Shell command matching: exact, flags, chained commands, env/wrapper prefixes, globs, word boundaries
+    assert(bcomp.rules.match_command_pattern("git push", "git push origin main"))
+    assert(bcomp.rules.match_command_pattern("git push*", "cd repo && FOO=1 git push -u origin feat"))
+    assert(bcomp.rules.match_command_pattern("pytest", "ENV=ci pytest -q tests/test_auth.py"))
+    assert(bcomp.rules.match_command_pattern("cargo test", "bcomp run -- cargo test --release"))
+    assert(bcomp.rules.match_command_pattern("blood check", "blood check && blood test"))
+    assert(!bcomp.rules.match_command_pattern("git", "echo digital_signature"))
+    assert(!bcomp.rules.match_command_pattern("git push", "git status"))
+}
+
+// ============================================================================
+// 2. TOML & Markdown Rule Parsing (File + Directory)
+// ============================================================================
+
+test "rules_parse_toml_and_markdown_dir" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-rules-parse-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let rules_dir = std.path.join(tmp.path(), "rules")
+        std.sys.Fs.make_dir_all(rules_dir)?
+
+        let toml_src = "# Sample TOML rules\n[[rules]]\nid = \"blood-verify\"\npriority = 100\nglobs = [\n  \"*.blood\",\n  \"package.blood\",\n]\ncommands = [\"blood check\", \"blood test*\"]\nalways = false\nbody = \"\"\"\nRun blood check and blood test after edits.\nEnsure 0 lint findings.\n\"\"\"\n\n[[rules]]\nid = \"always-hygiene\"\npriority = 20\nalways = true\nbody = \"Never commit secrets or private paths.\"\n"
+        std.sys.write_text(std.path.join(rules_dir, "01_core.toml"), toml_src)?
+
+        let md_src = "---\nid: git-push-guard\npriority: 95\ncommands:\n  - \"git push*\"\n  - \"gh pr merge*\"\nalways: false\n---\nNever force-push or use --admin merge without explicit approval.\n---\nid: sql-migrations\npriority: 85\nglobs: [\"*.sql\", \"migrations/**\"]\n---\nVerify downgrade path before applying SQL migrations.\n"
+        std.sys.write_text(std.path.join(rules_dir, "02_ops.md"), md_src)?
+
+        let loaded: Vec<bcomp.rules.Rule> = match bcomp.rules.load_rules(rules_dir) {
+            .Ok(r) => r,
+            .Err(_) => {
+                assert(false)
+                Vec.new()
+            },
+        }
+        assert(loaded.len() == 4)
+
+        let files: Vec<str> = Vec.new()
+        files.push("src/rules.blood")
+        let res = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rules_dir.clone(),
+            files: move files,
+            cmd: "git push origin main",
+            budget: 800,
+        })
+        assert(res.ok)
+        assert(!res.disabled)
+        assert(res.rules_loaded == 4)
+        // blood-verify (p=100), git-push-guard (p=95), always-hygiene (p=20) match; sql-migrations does NOT match
+        assert(res.injected_count == 3)
+        assert(res.injected[0].id == "blood-verify")
+        assert(res.injected[1].id == "git-push-guard")
+        assert(res.injected[2].id == "always-hygiene")
+        assert(!has_id(res.injected, "sql-migrations"))
+        assert(res.est_tokens <= 800)
+        assert(res.rendered.contains("[bcomp rules | injected=3"))
+    }
+}
+
+// ============================================================================
+// 3. Priority Ordering, Strict --budget Capping & Session Dedup
+// ============================================================================
+
+test "rules_priority_budget_and_session_dedup" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-rules-budget-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let rules_file = std.path.join(tmp.path(), "rules.toml")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+
+        // Build 3 rules matching *.py:
+        //   r-high (p=100, small ~25 tok)
+        //   r-mid-huge (p=70, ~140 tok - exceeds tight budget=70)
+        //   r-low-small (p=40, small ~20 tok - still fits inside budget=70!)
+        let huge_buf = std.bytes.Bytes.new()
+        for i in 0..16 {
+            huge_buf.push_str("Verbose migration checklist item ")
+            huge_buf.push_u64(i)
+            huge_buf.push_str(" with extra explanation text. ")
+        }
+        let huge_body = huge_buf.to_str() ?? ""
+
+        let toml = "[[rules]]\nid = \"r-low-small\"\npriority = 40\nglobs = [\"*.py\"]\nbody = \"Keep Python imports sorted.\"\n\n[[rules]]\nid = \"r-mid-huge\"\npriority = 70\nglobs = [\"*.py\"]\nbody = \"${huge_body}\"\n\n[[rules]]\nid = \"r-high\"\npriority = 100\nglobs = [\"*.py\"]\nbody = \"Run pytest on changed modules.\"\n"
+        std.sys.write_text(rules_file, toml)?
+
+        // Call 1 with tight budget=70 in session "s1":
+        // Expect r-high + r-low-small injected; r-mid-huge skipped for budget (NOT marked injected!)
+        let f1: Vec<str> = Vec.new()
+        f1.push("app/auth.py")
+        let r1 = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rules_file.clone(),
+            files: move f1,
+            session: "s1",
+            cache_dir: cache_dir.clone(),
+            budget: 70,
+        })
+        assert(r1.ok)
+        assert(r1.injected_count == 2)
+        assert(r1.injected[0].id == "r-high")
+        assert(r1.injected[1].id == "r-low-small")
+        assert(r1.skipped_budget == 1)
+        assert(has_str(r1.skipped_budget_ids, "r-mid-huge"))
+        assert(r1.est_tokens <= 70)
+        assert(bcomp.filter.est_tokens(r1.rendered.len()) <= 70)
+
+        // Call 2 with same tight budget=70 in same session "s1":
+        // r-high and r-low-small are deduped; r-mid-huge still doesn't fit in 70 -> 0 injected!
+        let f2: Vec<str> = Vec.new()
+        f2.push("app/auth.py")
+        let r2 = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rules_file.clone(),
+            files: move f2,
+            session: "s1",
+            cache_dir: cache_dir.clone(),
+            budget: 70,
+        })
+        assert(r2.ok)
+        assert(r2.injected_count == 0)
+        assert(r2.skipped_dedup == 2)
+        assert(r2.skipped_budget == 1)
+        assert(r2.rendered.is_empty())
+
+        // Call 3 with larger budget=400 in same session "s1":
+        // r-high & r-low-small stay deduped, while previously budget-skipped r-mid-huge NOW injects!
+        let f3: Vec<str> = Vec.new()
+        f3.push("app/auth.py")
+        let r3 = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rules_file.clone(),
+            files: move f3,
+            session: "s1",
+            cache_dir: cache_dir.clone(),
+            budget: 400,
+        })
+        assert(r3.ok)
+        assert(r3.injected_count == 1)
+        assert(r3.injected[0].id == "r-mid-huge")
+        assert(r3.skipped_dedup == 2)
+        assert(r3.est_tokens <= 400)
+
+        // Call 4 in brand-new session "s2" gets all 3 rules in strict priority order
+        let f4: Vec<str> = Vec.new()
+        f4.push("app/auth.py")
+        let r4 = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rules_file.clone(),
+            files: move f4,
+            session: "s2",
+            cache_dir: cache_dir.clone(),
+            budget: 800,
+        })
+        assert(r4.ok)
+        assert(r4.injected_count == 3)
+        assert(r4.injected[0].id == "r-high")
+        assert(r4.injected[1].id == "r-mid-huge")
+        assert(r4.injected[2].id == "r-low-small")
+
+        // JSON round-trip check
+        let encoded = bcomp.rules.format_json_result(r4)
+        let decoded = std.json.decode<bcomp.rules.RulesMatchResult>(encoded)?
+        assert(decoded.injected_count == 3)
+        assert(decoded.session == "s2")
+    }
+}
+
+// ============================================================================
+// 4. Tail-Append Prompt-Cache Prefix Immutability & BCOMP_OFF=1 Kill Switch
+// ============================================================================
+
+test "rules_tail_append_prefix_immutability_and_bcomp_off" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-rules-off-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let rules_file = std.path.join(tmp.path(), "rules.toml")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.write_text(
+            rules_file,
+            "[[rules]]\nid = \"blood-rule\"\npriority = 100\nglobs = [\"*.blood\"]\nbody = \"Run blood test.\"\n",
+        )?
+
+        // Verify tail-only append leaves prior turns 100% SHA-256 identical
+        let loaded: Vec<bcomp.rules.Rule> = match bcomp.rules.load_rules(rules_file) {
+            .Ok(r) => r,
+            .Err(_) => Vec.new(),
+        }
+        let turns: Vec<str> = Vec.new()
+        turns.push("SYSTEM: Immutable Turn-0 cached prefix.")
+        turns.push("USER: Edit main.blood")
+        let p_before = hash_turns(turns, 2)
+        let seen: Set<str> = Set.new()
+        let fl: Vec<str> = Vec.new()
+        fl.push("main.blood")
+        let tail_res = bcomp.rules.append_jit_rules_turn(mut turns, loaded, fl, "", 800, mut seen)
+        assert(tail_res.injected_count == 1)
+        assert(turns.len() == 3)
+        assert(hash_turns(turns, 2) == p_before)
+        assert(turns[2].contains("blood-rule"))
+
+        // Verify BCOMP_OFF=1 disables output AND does not pollute session dedup cache
+        provide { BcompOffEnv } {
+            let f_off: Vec<str> = Vec.new()
+            f_off.push("main.blood")
+            let off_res = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+                rules_path: rules_file.clone(),
+                files: move f_off,
+                session: "sess-off-test",
+                cache_dir: cache_dir.clone(),
+                budget: 800,
+            })
+            assert(off_res.ok)
+            assert(off_res.disabled)
+            assert(off_res.injected_count == 0)
+            assert(off_res.rendered.is_empty())
+            assert(bcomp.rules.format_text_result(off_res).is_empty())
+        }
+
+        // Now with normal env, same session MUST still get the rule (proving BCOMP_OFF didn't mark it seen)
+        let f_on: Vec<str> = Vec.new()
+        f_on.push("main.blood")
+        let on_res = bcomp.rules.run_rules_match(bcomp.rules.RulesMatchOptions {
+            rules_path: rules_file.clone(),
+            files: move f_on,
+            session: "sess-off-test",
+            cache_dir: cache_dir.clone(),
+            budget: 800,
+        })
+        assert(on_res.ok)
+        assert(!on_res.disabled)
+        assert(on_res.injected_count == 1)
+    }
+}
+
+// ============================================================================
+// 5. MCP `bcomp_rules_match` Exposure & Lifecycle
+// ============================================================================
+
+test "mcp_rules_match_tool_roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-mcp-rules-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let rules_file = std.path.join(tmp.path(), "rules.toml")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.write_text(
+            rules_file,
+            "[[rules]]\nid = \"mcp-blood\"\npriority = 90\nglobs = [\"*.blood\"]\ncommands = [\"blood test*\"]\nbody = \"Verify with blood check and blood test.\"\n",
+        )?
+
+        // tools/list must advertise all 4 tools including bcomp_rules_match
+        let list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}"
+        let list_resp = bcomp.mcp.handle_jsonrpc_message(list_req, cache_dir) ?? ""
+        assert(list_resp.contains("\"bcomp_pack\""))
+        assert(list_resp.contains("\"bcomp_read_check\""))
+        assert(list_resp.contains("\"bcomp_filter\""))
+        assert(list_resp.contains("\"bcomp_rules_match\""))
+
+        // First tools/call injects rule
+        let call_req = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_rules_match\",\"arguments\":{\"rules\":${std.json.encode(rules_file)},\"files\":[\"src/mcp.blood\"],\"session\":\"mcp-s1\",\"budget\":400}}}"
+        let r1 = bcomp.mcp.handle_jsonrpc_message(call_req, cache_dir) ?? ""
+        assert(r1.contains("\"isError\":false"))
+        assert(r1.contains("mcp-blood"))
+
+        // Second tools/call in same session deduplicates to empty string
+        let r2 = bcomp.mcp.handle_jsonrpc_message(call_req, cache_dir) ?? ""
+        assert(r2.contains("\"isError\":false"))
+        assert(!r2.contains("mcp-blood"))
+
+        // Missing required rules arg returns tool error
+        let bad_req = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_rules_match\",\"arguments\":{\"cmd\":\"git status\"}}}"
+        let r_bad = bcomp.mcp.handle_jsonrpc_message(bad_req, cache_dir) ?? ""
+        assert(r_bad.contains("\"isError\":true"))
+    }
+}
+
+// ============================================================================
+// 6. Read-Only Turn-0 Slimmer Profiler (`bcomp turn0-plan`)
+// ============================================================================
+
+test "turn0_plan_classification_readonly_and_json" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-turn0-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        let claude_dir = std.path.join(tmp.path(), "claude")
+        let codex_dir = std.path.join(tmp.path(), "codex")
+        std.sys.Fs.make_dir_all(repo_dir)?
+        std.sys.Fs.make_dir_all(std.path.join(claude_dir, "skills/docker-deploy"))?
+        std.sys.Fs.make_dir_all(codex_dir)?
+
+        let repo_agents = "This is a Blood package. Run `blood check` and `blood test` after edits.\n"
+        let repo_agents_path = std.path.join(repo_dir, "AGENTS.md")
+        std.sys.write_text(repo_agents_path, repo_agents)?
+
+        let claude_md = "# Core Safety Rules\nNever bypass access controls or leak secrets. Ask before destructive operations.\n\n## Docker Deployment Workflow\nWhen editing Dockerfile or docker-compose.yml, run `docker build` and verify container healthchecks across staging images and clean unused layers.\n\n## Python Testing & Lint\nAlways run `pytest -q`, `ruff check`, and `mypy` on modified `.py` files before opening a PR.\n"
+        let claude_md_path = std.path.join(claude_dir, "CLAUDE.md")
+        std.sys.write_text(claude_md_path, claude_md)?
+
+        let settings_json = "{\"hooks\":{\"SessionStart\":[{\"matcher\":\"\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo startup\"}]}],\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":\"command\",\"command\":\"echo guard\"}]}]}}\n"
+        let settings_path = std.path.join(claude_dir, "settings.json")
+        std.sys.write_text(settings_path, settings_json)?
+
+        let skill_md = "# Docker Deploy Skill\nSteps for building Dockerfile containers and pushing images with docker compose.\n"
+        std.sys.write_text(std.path.join(claude_dir, "skills/docker-deploy/SKILL.md"), skill_md)?
+
+        let codex_agents = "# Identity\nConcise engineering assistant.\n\n## Git Commit Habits\nUse conventional commit messages when running `git commit` or `gh pr create`.\n"
+        std.sys.write_text(std.path.join(codex_dir, "AGENTS.md"), codex_agents)?
+
+        let report = bcomp.turn0.analyze_turn0(bcomp.turn0.Turn0PlanOptions {
+            repo_dir: repo_dir.clone(),
+            claude_dir: claude_dir.clone(),
+            codex_dir: codex_dir.clone(),
+            as_json: false,
+        })
+
+        assert(report.read_only)
+        assert(report.prefix_cache_preserved)
+        assert(report.files_inspected >= 5)
+        assert(report.immutable_core_sections >= 2)
+        assert(report.jit_candidate_sections >= 4)
+        assert(report.before_tokens == report.after_tokens + report.reducible_tokens)
+        assert(report.reducible_tokens > 0)
+        assert(report.reduction_pct > 0.0)
+        assert(report.skills_total_count == 1)
+        assert(report.hooks_total_count == 2)
+
+        // Verify 100% read-only: files completely untouched on disk
+        assert(std.text.from_utf8_lossy(std.sys.Fs.read(claude_md_path)?.view_of()) == claude_md)
+        assert(std.text.from_utf8_lossy(std.sys.Fs.read(settings_path)?.view_of()) == settings_json)
+
+        // Text report and JSON round-trip
+        let txt = bcomp.turn0.format_text_report(report)
+        assert(txt.contains("Immutable Core"))
+        assert(txt.contains("JIT Candidates"))
+        let encoded = bcomp.turn0.format_json_report(report)
+        let decoded = std.json.decode<bcomp.turn0.Turn0PlanReport>(encoded)?
+        assert(decoded.before_tokens == report.before_tokens)
+        assert(decoded.reducible_tokens == report.reducible_tokens)
+    }
+}
+
+// ============================================================================
+// 7. End-to-End 3-Stream Replay Benchmark (`bcomp bench`) + JSON Round-Trip
+// ============================================================================
+
+test "bench_synthetic_3stream_and_json_roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-bench-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let claude_proj = std.path.join(tmp.path(), "claude_projects")
+        let codex_sess = std.path.join(tmp.path(), "codex_sessions")
+        let claude_cfg = std.path.join(tmp.path(), "claude_cfg")
+        let codex_cfg = std.path.join(tmp.path(), "codex_cfg")
+        let repo_dir = std.path.join(tmp.path(), "repo")
+        std.sys.Fs.make_dir_all(claude_proj)?
+        std.sys.Fs.make_dir_all(codex_sess)?
+        std.sys.Fs.make_dir_all(claude_cfg)?
+        std.sys.Fs.make_dir_all(codex_cfg)?
+        std.sys.Fs.make_dir_all(repo_dir)?
+
+        // Synthetic CLAUDE.md with a substantial JIT candidate section (~200+ tok)
+        let jit_pad = std.bytes.Bytes.new()
+        jit_pad.push_str("# Core Invariants\nNever leak secrets.\n\n## Python Test & Git Procedures\n")
+        for i in 0..25 {
+            jit_pad.push_str("- When editing `.py` files or running `pytest` / `git diff`, follow guideline #")
+            jit_pad.push_u64(i)
+            jit_pad.push_str(" for clean test isolation and reproducible fixtures.\n")
+        }
+        std.sys.write_text(std.path.join(claude_cfg, "CLAUDE.md"), jit_pad.to_str() ?? "")?
+
+        // Build noisy pytest output (> 600 bytes) for Bash / exec
+        let noisy_test = std.bytes.Bytes.new()
+        for i in 0..55 {
+            noisy_test.push_str("tests/test_engine.py::test_case_")
+            noisy_test.push_u64(i)
+            noisy_test.push_str(" PASSED [ 90%]\n")
+        }
+        noisy_test.push_str("55 passed in 0.88s\n")
+        let noisy_json_str = std.json.encode(noisy_test.to_str() ?? "")
+
+        // Build ~1,600-byte file body read twice identically, then once modified
+        let file_buf = std.bytes.Bytes.new()
+        for i in 0..40 {
+            file_buf.push_str("def handler_")
+            file_buf.push_u64(i)
+            file_buf.push_str("(req: dict) -> dict:\n    return {\"ok\": True}\n")
+        }
+        let file_body_v1 = std.json.encode(file_buf.to_str() ?? "")
+        file_buf.push_str("# edited line\n")
+        let file_body_v2 = std.json.encode(file_buf.to_str() ?? "")
+
+        // Synthetic Claude transcript: 4 turns, 1 noisy Bash, 2 identical Reads (1 HIT), 1 changed Read (CHANGED)
+        let c_lines = std.bytes.Bytes.new()
+        c_lines.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":100,\"cache_creation_input_tokens\":5000,\"cache_read_input_tokens\":0,\"output_tokens\":80},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_bash\",\"name\":\"Bash\",\"input\":{\"command\":\"pytest -v\"}}]}}\n")
+        c_lines.push_str("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_bash\",\"content\":${noisy_json_str}}]}}\n")
+        c_lines.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":50,\"cache_creation_input_tokens\":400,\"cache_read_input_tokens\":5100,\"output_tokens\":60},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_r1\",\"name\":\"Read\",\"input\":{\"file_path\":\"/repo/app.py\"}}]}}\n")
+        c_lines.push_str("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_r1\",\"content\":${file_body_v1}}]}}\n")
+        c_lines.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m3\",\"usage\":{\"input_tokens\":40,\"cache_creation_input_tokens\":300,\"cache_read_input_tokens\":5550,\"output_tokens\":50},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_r2\",\"name\":\"Read\",\"input\":{\"file_path\":\"/repo/app.py\"}}]}}\n")
+        c_lines.push_str("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_r2\",\"content\":${file_body_v1}}]}}\n")
+        c_lines.push_str("{\"type\":\"assistant\",\"message\":{\"id\":\"m4\",\"usage\":{\"input_tokens\":40,\"cache_creation_input_tokens\":100,\"cache_read_input_tokens\":5890,\"output_tokens\":40},\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_r3\",\"name\":\"Read\",\"input\":{\"file_path\":\"/repo/app.py\"}}]}}\n")
+        c_lines.push_str("{\"type\":\"user\",\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_r3\",\"content\":${file_body_v2}}]}}\n")
+        std.sys.write_text(std.path.join(claude_proj, "session1.jsonl"), c_lines.to_str() ?? "")?
+
+        // Synthetic Codex transcript: 2 turns, 1 noisy exec, 2 identical code_read calls
+        let x_lines = std.bytes.Bytes.new()
+        x_lines.push_str("{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":2000,\"cached_input_tokens\":1500,\"output_tokens\":50}}}\n")
+        x_lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c1\",\"name\":\"exec\",\"arguments\":\"{\\\"cmd\\\":\\\"pytest -v\\\"}\"}}\n")
+        x_lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c1\",\"output\":${noisy_json_str}}}\n")
+        x_lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c2\",\"name\":\"code_read\",\"arguments\":\"{\\\"path\\\":\\\"/repo/app.py\\\"}\"}}\n")
+        x_lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c2\",\"output\":${file_body_v1}}}\n")
+        x_lines.push_str("{\"type\":\"token_usage_record\",\"payload\":{\"usage\":{\"input_tokens\":3000,\"cached_input_tokens\":2600,\"output_tokens\":60}}}\n")
+        x_lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call\",\"call_id\":\"c3\",\"name\":\"code_read\",\"arguments\":\"{\\\"path\\\":\\\"/repo/app.py\\\"}\"}}\n")
+        x_lines.push_str("{\"type\":\"response_item\",\"payload\":{\"type\":\"function_call_output\",\"call_id\":\"c3\",\"output\":${file_body_v1}}}\n")
+        std.sys.write_text(std.path.join(codex_sess, "codex1.jsonl"), x_lines.to_str() ?? "")?
+
+        let report = bcomp.bench.run_bench(bcomp.bench.BenchOptions {
+            claude_dir: claude_proj.clone(),
+            codex_dir: codex_sess.clone(),
+            claude_config_dir: claude_cfg.clone(),
+            codex_config_dir: codex_cfg.clone(),
+            repo_dir: repo_dir.clone(),
+            days: 0,
+            limit: 0,
+            as_json: false,
+        })
+
+        assert(report.read_only)
+        assert(report.sessions_scanned == 2)
+        assert(report.total_turns == 6)
+
+        // Stream 1: 2 shell calls, both compressed
+        assert(report.filter_stream.calls == 2)
+        assert(report.filter_stream.compressed_calls == 2)
+        assert(report.filter_stream.saved_tokens > 0)
+
+        // Stream 2: 5 reads total (2 first MISS, 2 duplicate unchanged HIT, 1 CHANGED)
+        assert(report.read_check_stream.total_reads == 5)
+        assert(report.read_check_stream.first_reads == 2)
+        assert(report.read_check_stream.duplicate_hits == 2)
+        assert(report.read_check_stream.changed_reads == 1)
+        assert(report.read_check_stream.saved_tokens > 0)
+
+        // Stream 3: Turn-0 JIT savings + 0 prefix-cache busts
+        assert(report.turn0_jit_stream.claude_turn0_reducible_per_turn > 0)
+        assert(report.turn0_jit_stream.rules_evals > 0)
+        assert(report.turn0_jit_stream.raw_net_saved_tokens > 0)
+        assert(report.turn0_jit_stream.context_net_saved_tokens > 0)
+        assert(report.turn0_jit_stream.prefix_cache_busts == 0)
+        assert(report.turn0_jit_stream.prefix_cache_verified)
+
+        // Combined totals & latency
+        assert(report.combined_raw_saved_tokens == report.filter_stream.saved_tokens + report.read_check_stream.saved_tokens + report.turn0_jit_stream.raw_net_saved_tokens)
+        assert(report.projected_context_saved_tokens >= report.combined_raw_saved_tokens)
+        assert(report.projected_billed_equiv_saved_tokens >= report.combined_raw_saved_tokens)
+        assert(report.overall_latency.samples > 0)
+
+        // Text & JSON round-trip
+        let txt = bcomp.bench.format_text_report(report)
+        assert(txt.contains("Stream 1"))
+        assert(txt.contains("Stream 2"))
+        assert(txt.contains("Stream 3"))
+        assert(txt.contains("0 busts"))
+
+        let encoded = bcomp.bench.format_json_report(report)
+        let decoded = std.json.decode<bcomp.bench.BenchReport>(encoded)?
+        assert(decoded.sessions_scanned == 2)
+        assert(decoded.combined_raw_saved_tokens == report.combined_raw_saved_tokens)
+        assert(decoded.turn0_jit_stream.prefix_cache_busts == 0)
+    }
+}
+
+// ============================================================================
+// 8. CLI Parsing for Slice 3 Subcommands
+// ============================================================================
+
+test "cli_parse_slice3_subcommands" {
+    let a1: Vec<str> = Vec.new()
+    a1.push("rules")
+    a1.push("match")
+    a1.push("--rules")
+    a1.push("rules.toml")
+    a1.push("--file")
+    a1.push("a.blood")
+    a1.push("--file")
+    a1.push("b.py")
+    a1.push("--cmd")
+    a1.push("blood test")
+    a1.push("--session")
+    a1.push("s1")
+    a1.push("--budget")
+    a1.push("400")
+    a1.push("--json")
+    match bcomp.parse_cli_args(a1) {
+        .RulesMatch { opts } => {
+            assert(opts.rules_path == "rules.toml")
+            assert(opts.files.len() == 2)
+            assert(opts.cmd == "blood test")
+            assert(opts.session == "s1")
+            assert(opts.budget == 400)
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+
+    let a2: Vec<str> = Vec.new()
+    a2.push("turn0-plan")
+    a2.push("--repo")
+    a2.push("/tmp/repo")
+    a2.push("--json")
+    match bcomp.parse_cli_args(a2) {
+        .Turn0Plan { opts } => {
+            assert(opts.repo_dir == "/tmp/repo")
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+
+    let a3: Vec<str> = Vec.new()
+    a3.push("bench")
+    a3.push("--days")
+    a3.push("14")
+    a3.push("--limit")
+    a3.push("25")
+    a3.push("--json")
+    match bcomp.parse_cli_args(a3) {
+        .Bench { opts } => {
+            assert(opts.days == 14)
+            assert(opts.limit == 25)
+            assert(opts.as_json)
+        },
+        _ => assert(false),
+    }
+
+    let a_bad: Vec<str> = Vec.new()
+    a_bad.push("rules")
+    a_bad.push("match")
+    match bcomp.parse_cli_args(a_bad) {
+        .Error { .. } => {},
+        _ => assert(false),
+    }
+}
