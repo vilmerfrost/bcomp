@@ -25,7 +25,7 @@ pub enum CliAction {
 }
 
 pub fn usage_text() -> str {
-    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp filter [OPTIONS]\n  bcomp run [OPTIONS] -- <cmd> [args...]\n  bcomp filter-bench [OPTIONS]\n  bcomp pack --repo PATH --task \"...\" [OPTIONS]\n  bcomp read-check --session ID --file PATH [OPTIONS]\n  bcomp rules match --rules PATH [OPTIONS]\n  bcomp turn0-plan [OPTIONS]\n  bcomp turn0-export --out-dir PATH [OPTIONS]\n  bcomp bench [OPTIONS]\n  bcomp mcp [OPTIONS]\n  bcomp hook --event PreToolUse|PostToolUse|UserPromptSubmit [OPTIONS]\n  bcomp gc [--raw-dir PATH] [--max-age-hours 24] [--json]\n  bcomp torture-check [--round1|--round2|--round3|--all] [--json]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH      Claude transcript root (repeatable; auto-discovers ~/.claude*/projects)\n  --codex-dir PATH       Codex transcript root (repeatable; auto-discovers ~/.codex*/sessions & t3)\n  --antigravity-dir PATH Antigravity transcript root (repeatable; auto-discovers t3 antigravity brain)\n  --droid-dir PATH       Factory Droid transcript root (repeatable; default: ~/.factory/sessions)\n  --muse-dir PATH        Muse transcript root (repeatable; default: ~/.local/share/muse/sessions)\n  --days N               Only scan transcripts modified within the last N days\n  --limit N              Max most-recent sessions to scan per provider\n  --json                 Emit machine-readable JSON report\n\nFilter Options:\n  --kind KIND         auto|test|git|build|json|snapshot|search|mcp|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save redacted 0600 raw logs (default: temp dir)\n  --cmd \"...\"         Command hint for auto-classification\n  --file PATH         Read input from file instead of stdin\n  --boundary MODE     auto|tool-result|pipeline (default: auto; pipes pass verbatim)\n  --verbatim          Force exact verbatim passthrough (aliases: --raw, --exact-context)\n\nRun Options:\n  --kind KIND         auto|test|git|build|json|snapshot|search|mcp|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save redacted 0600 raw logs (default: temp dir)\n  --boundary MODE     auto|tool-result|pipeline (default: tool-result; compresses even without TTY)\n  --verbatim          Force exact verbatim passthrough (aliases: --raw, --exact-context)\n\nFilter-Bench Options (read-only):\n  --claude-dir PATH      Claude transcript root (repeatable)\n  --codex-dir PATH       Codex transcript root (repeatable)\n  --antigravity-dir PATH Antigravity transcript root (repeatable)\n  --droid-dir PATH       Factory Droid transcript root (repeatable)\n  --muse-dir PATH        Muse transcript root (repeatable)\n  --days N               Only replay transcripts modified within the last N days\n  --limit N              Max most-recent sessions to replay per provider\n  --json                 Emit machine-readable JSON report\n\nPack Options (read-only):\n  --repo PATH         Target repository root (default: .)\n  --task \"...\"        Task description / relevance query\n  --files f1,f2       Comma-separated priority files\n  --budget N          Strict maximum output tokens (default: 4000)\n  --cache-dir PATH    Local index cache directory (default: ~/.cache/bcomp)\n  --json              Emit machine-readable JSON report\n\nRead-Check Options:\n  --session ID        Session identifier\n  --file PATH         Path to file to check\n  --range L1:L2       Optional 1-indexed inclusive line range\n  --force             Force verbatim re-read even if sha256 matches\n  --cache-dir PATH    Local read-cache directory (default: ~/.cache/bcomp)\n  --json              Emit machine-readable JSON result\n\nRules Match Options:\n  --rules PATH        Path to TOML/Markdown rule file or rules directory\n  --file PATH         Target file path (repeatable)\n  --cmd \"...\"         Shell command trigger to match\n  --session ID        Session ID for per-session rule deduplication\n  --cache-dir PATH    Local rule-dedup cache directory (default: ~/.cache/bcomp)\n  --budget N          Strict maximum injected tokens (default: 800)\n  --json              Emit machine-readable JSON result\n\nTurn0-Plan Options (read-only):\n  --repo PATH         Target repository root (default: .)\n  --claude-dir PATH   Claude config root (default: ~/.claude; 'none' to skip)\n  --codex-dir PATH    Codex config root (default: ~/.codex; 'none' to skip)\n  --json              Emit machine-readable JSON report\n\nTurn0-Export Options (strictly read-only on live configs; writes ONLY into --out-dir):\n  --out-dir PATH      Output directory for rules.toml, slim_preview.md, export_report.json\n  --repo PATH         Target repository root (default: .)\n  --claude-dir PATH   Claude config root (default: ~/.claude; 'none' to skip)\n  --codex-dir PATH    Codex config root (default: ~/.codex; 'none' to skip)\n  --json              Emit machine-readable JSON report\n\nBench Options (read-only):\n  --claude-dir PATH      Claude transcript root (repeatable)\n  --codex-dir PATH       Codex transcript root (repeatable)\n  --antigravity-dir PATH Antigravity transcript root (repeatable)\n  --droid-dir PATH       Factory Droid transcript root (repeatable)\n  --muse-dir PATH        Muse transcript root (repeatable)\n  --repo PATH            Target repository root for Turn-0 rules (default: .)\n  --days N               Only replay transcripts modified within the last N days\n  --limit N              Max most-recent sessions to replay per provider\n  --json                 Emit machine-readable JSON report\n\nMCP Options:\n  --cache-dir PATH    Default cache directory for MCP tool calls\n\nHook Options (100% fail-open, <1 ms Claude Code hook):\n  --event EVENT       PreToolUse|PostToolUse|UserPromptSubmit\n  --rules PATH        Path to TOML/Markdown rule file or rules directory\n  --cache-dir PATH    Local cache directory for rules dedup & read-check\n  --raw-dir PATH      Directory for redacted 0600 raw escape logs\n  --budget N          Strict maximum injected rule tokens (default: 800)\n\nGC Options:\n  --raw-dir PATH      Raw escape log directory (default: <temp>/bcomp-raw)\n  --max-age-hours N   Delete bcomp-*.log files older than N hours (default: 24)\n  --json              Emit machine-readable JSON report\n\nTorture-Check Options:\n  --round1            Run Round-1 adversarial torture tests (4 tests)\n  --round2            Run Round-2 production-hardening torture tests (4 tests)\n  --round3            Run Round-3 multi-provider, MCP/snapshot/search & turn0-export torture tests (4 tests)\n  --all               Run all Round-1 + Round-2 + Round-3 torture tests (12 tests, default)\n  --json              Emit machine-readable JSON torture report\n\nEnvironment:\n  BCOMP_OFF=1         Immediate raw passthrough / zero rule injection / hook no-op\n  BCOMP_BOUNDARY      tool-result|pipeline (default auto: TTY-or-opt-in)\n  BCOMP_CACHE_DIR     Override default local cache directory\n"
+    "bcomp 0.1.0 — Blood dynamic context-window compiler\n\nUsage:\n  bcomp audit [OPTIONS]\n  bcomp filter [OPTIONS]\n  bcomp run [OPTIONS] -- <cmd> [args...]\n  bcomp filter-bench [OPTIONS]\n  bcomp pack --repo PATH --task \"...\" [OPTIONS]\n  bcomp read-check --session ID --file PATH [OPTIONS]\n  bcomp rules match --rules PATH [OPTIONS]\n  bcomp turn0-plan [OPTIONS]\n  bcomp turn0-export --out-dir PATH [OPTIONS]\n  bcomp bench [OPTIONS]\n  bcomp mcp [OPTIONS]\n  bcomp hook --event PreToolUse|PostToolUse|UserPromptSubmit [OPTIONS]\n  bcomp gc [--raw-dir PATH] [--max-age-hours 24] [--json]\n  bcomp torture-check [--round1|--round2|--round3|--all] [--json]\n  bcomp --version\n  bcomp --help\n\nAudit Options:\n  --claude-dir PATH      Claude transcript root (repeatable; auto-discovers ~/.claude*/projects)\n  --codex-dir PATH       Codex transcript root (repeatable; auto-discovers ~/.codex*/sessions & t3)\n  --antigravity-dir PATH Antigravity transcript root (repeatable; auto-discovers t3 antigravity brain)\n  --droid-dir PATH       Factory Droid transcript root (repeatable; default: ~/.factory/sessions)\n  --muse-dir PATH        Muse transcript root (repeatable; default: ~/.local/share/muse/sessions)\n  --days N               Only scan transcripts modified within the last N days\n  --limit N              Max most-recent sessions to scan per provider\n  --json                 Emit machine-readable JSON report\n\nFilter Options:\n  --kind KIND         auto|test|git|build|json|snapshot|search|mcp|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save redacted 0600 raw logs (default: temp dir)\n  --cmd \"...\"         Command hint for auto-classification\n  --file PATH         Read input from file instead of stdin\n  --boundary MODE     auto|tool-result|pipeline (default: auto; pipes pass verbatim)\n  --verbatim          Force exact verbatim passthrough (aliases: --raw, --exact-context)\n  --json              Emit structured JSON (output, raw_tokens, compressed_tokens, saved_pct, lines_in, lines_out, kind, elapsed_ms)\n\nRun Options:\n  --kind KIND         auto|test|git|build|json|snapshot|search|mcp|generic (default: auto)\n  --max-lines N       Target line cap for non-error lines (default: 80)\n  --save-raw-dir PATH Directory to save redacted 0600 raw logs (default: temp dir)\n  --boundary MODE     auto|tool-result|pipeline (default: tool-result; compresses even without TTY)\n  --verbatim          Force exact verbatim passthrough (aliases: --raw, --exact-context)\n\nFilter-Bench Options (read-only):\n  --claude-dir PATH      Claude transcript root (repeatable)\n  --codex-dir PATH       Codex transcript root (repeatable)\n  --antigravity-dir PATH Antigravity transcript root (repeatable)\n  --droid-dir PATH       Factory Droid transcript root (repeatable)\n  --muse-dir PATH        Muse transcript root (repeatable)\n  --days N               Only replay transcripts modified within the last N days\n  --limit N              Max most-recent sessions to replay per provider\n  --json                 Emit machine-readable JSON report\n\nPack Options (read-only):\n  --repo PATH         Target repository root (default: .)\n  --task \"...\"        Task description / relevance query\n  --files f1,f2       Comma-separated priority files\n  --budget N          Strict maximum output tokens (default: 4000)\n  --cache-dir PATH    Local index cache directory (default: ~/.cache/bcomp)\n  --json              Emit machine-readable JSON report\n\nRead-Check Options:\n  --session ID        Session identifier\n  --file PATH         Path to file to check\n  --range L1:L2       Optional 1-indexed inclusive line range\n  --force             Force verbatim re-read even if sha256 matches\n  --cache-dir PATH    Local read-cache directory (default: ~/.cache/bcomp)\n  --json              Emit machine-readable JSON result\n\nRules Match Options:\n  --rules PATH        Path to TOML/Markdown rule file or rules directory\n  --file PATH         Target file path (repeatable)\n  --cmd \"...\"         Shell command trigger to match\n  --session ID        Session ID for per-session rule deduplication\n  --cache-dir PATH    Local rule-dedup cache directory (default: ~/.cache/bcomp)\n  --budget N          Strict maximum injected tokens (default: 800)\n  --json              Emit machine-readable JSON result\n\nTurn0-Plan Options (read-only):\n  --repo PATH         Target repository root (default: .)\n  --claude-dir PATH   Claude config root (default: ~/.claude; 'none' to skip)\n  --codex-dir PATH    Codex config root (default: ~/.codex; 'none' to skip)\n  --json              Emit machine-readable JSON report\n\nTurn0-Export Options (strictly read-only on live configs; writes ONLY into --out-dir):\n  --out-dir PATH      Output directory for rules.toml, slim_preview.md, export_report.json\n  --repo PATH         Target repository root (default: .)\n  --claude-dir PATH   Claude config root (default: ~/.claude; 'none' to skip)\n  --codex-dir PATH    Codex config root (default: ~/.codex; 'none' to skip)\n  --json              Emit machine-readable JSON report\n\nBench Options (read-only):\n  --claude-dir PATH      Claude transcript root (repeatable)\n  --codex-dir PATH       Codex transcript root (repeatable)\n  --antigravity-dir PATH Antigravity transcript root (repeatable)\n  --droid-dir PATH       Factory Droid transcript root (repeatable)\n  --muse-dir PATH        Muse transcript root (repeatable)\n  --repo PATH            Target repository root for Turn-0 rules (default: .)\n  --days N               Only replay transcripts modified within the last N days\n  --limit N              Max most-recent sessions to replay per provider\n  --json                 Emit machine-readable JSON report\n\nMCP Options:\n  --cache-dir PATH    Default cache directory for MCP tool calls\n\nHook Options (100% fail-open, <1 ms Claude Code hook):\n  --event EVENT       PreToolUse|PostToolUse|UserPromptSubmit\n  --rules PATH        Path to TOML/Markdown rule file or rules directory\n  --cache-dir PATH    Local cache directory for rules dedup & read-check\n  --raw-dir PATH      Directory for redacted 0600 raw escape logs\n  --budget N          Strict maximum injected rule tokens (default: 800)\n\nGC Options:\n  --raw-dir PATH      Raw escape log directory (default: <temp>/bcomp-raw)\n  --max-age-hours N   Delete bcomp-*.log files older than N hours (default: 24)\n  --json              Emit machine-readable JSON report\n\nTorture-Check Options:\n  --round1            Run Round-1 adversarial torture tests (4 tests)\n  --round2            Run Round-2 production-hardening torture tests (4 tests)\n  --round3            Run Round-3 multi-provider, MCP/snapshot/search & turn0-export torture tests (4 tests)\n  --all               Run all Round-1 + Round-2 + Round-3 torture tests (12 tests, default)\n  --json              Emit machine-readable JSON torture report\n\nEnvironment:\n  BCOMP_OFF=1         Immediate raw passthrough / zero rule injection / hook no-op\n  BCOMP_BOUNDARY      tool-result|pipeline (default auto: TTY-or-opt-in)\n  BCOMP_CACHE_DIR     Override default local cache directory\n"
 }
 
 priv fn parse_audit_args(args: Vec<str>) -> CliAction {
@@ -121,7 +121,9 @@ priv fn parse_filter_args(args: Vec<str>) -> CliAction {
     let cmd_hint: str = ""
     let file_path: str = ""
     let boundary = bcomp.filter.FilterBoundary.Auto
+    let boundary_explicit = false
     let verbatim = false
+    let as_json = false
 
     let i: u64 = 1
     let n = args.len()
@@ -129,6 +131,9 @@ priv fn parse_filter_args(args: Vec<str>) -> CliAction {
         let arg = args[i]
         if arg == "-h" || arg == "--help" {
             return .Help
+        } else if arg == "--json" {
+            as_json = true
+            i = i + 1
         } else if arg == "--kind" {
             if i + 1 >= n { return .Error { message: "missing value for --kind" } }
             let raw = args[i + 1]
@@ -145,6 +150,7 @@ priv fn parse_filter_args(args: Vec<str>) -> CliAction {
                 return .Error { message: "invalid --boundary value: ${raw} (expected auto|tool-result|pipeline)" }
             }
             boundary = b
+            boundary_explicit = true
             i = i + 2
         } else if arg == "--verbatim" || arg == "--raw" || arg == "--exact-context" {
             verbatim = true
@@ -179,6 +185,12 @@ priv fn parse_filter_args(args: Vec<str>) -> CliAction {
         }
     }
 
+    let eff_boundary = if as_json && !boundary_explicit {
+        bcomp.filter.FilterBoundary.ToolResult
+    } else {
+        boundary
+    }
+
     .Filter {
         opts: bcomp.filter.FilterOptions {
             kind: kind,
@@ -187,8 +199,9 @@ priv fn parse_filter_args(args: Vec<str>) -> CliAction {
             cmd_hint: move cmd_hint,
             file_path: move file_path,
             save_raw: true,
-            boundary: boundary,
+            boundary: eff_boundary,
             verbatim: verbatim,
+            as_json: as_json,
         },
     }
 }
@@ -1064,6 +1077,8 @@ pub fn main() -> u8 {
                 0
             },
             .Filter { opts } => {
+                let t0 = std.perf.now_ns()
+                let want_json = opts.as_json
                 let raw: Vec<u8> = if !opts.file_path.is_empty() {
                     try {
                         std.sys.Fs.read(opts.file_path)?
@@ -1087,12 +1102,25 @@ pub fn main() -> u8 {
                 let fopts = opts
                 fopts.stdout_is_tty = std.sys.Stdio.is_tty(1i32)
                 let res = bcomp.filter.filter_bytes(raw.view_of(), fopts)
-                try {
-                    std.sys.Stdio.write_out(res.output.view_of())?
-                } catch {
-                    e => {
-                        std.sys.Stdio.eprintln("bcomp filter: write failed: $e")
-                        return 1
+                let elapsed_ms = (std.perf.now_ns() - t0).to_f64() / 1000000.0
+                if want_json {
+                    let js = bcomp.filter.format_filter_json(raw.view_of(), res, elapsed_ms)
+                    try {
+                        std.sys.Stdio.write_out(std.bytes.of_str("${js}\n"))?
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("bcomp filter: write failed: $e")
+                            return 1
+                        }
+                    }
+                } else {
+                    try {
+                        std.sys.Stdio.write_out(res.output.view_of())?
+                    } catch {
+                        e => {
+                            std.sys.Stdio.eprintln("bcomp filter: write failed: $e")
+                            return 1
+                        }
                     }
                 }
                 0

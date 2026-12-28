@@ -115,6 +115,59 @@ pub struct FilterOptions {
     pub boundary: FilterBoundary = FilterBoundary.ToolResult,
     pub stdout_is_tty: bool = true,
     pub verbatim: bool = false,
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct FilterJsonOutput {
+    pub output: str,
+    pub raw_tokens: u64,
+    pub compressed_tokens: u64,
+    pub saved_pct: f64,
+    pub lines_in: u64,
+    pub lines_out: u64,
+    pub kind: str,
+    pub compressed: bool,
+    pub raw_path: str,
+    pub elapsed_ms: f64,
+}
+
+priv fn count_bytes_lines(data: [u8]) -> u64 {
+    if data.len == 0 {
+        return 0
+    }
+    let lines: u64 = 1
+    for i in 0..data.len {
+        if data[i] == 10u8 {
+            lines = lines + 1
+        }
+    }
+    if data[data.len - 1] == 10u8 {
+        lines - 1
+    } else {
+        lines
+    }
+}
+
+pub fn format_filter_json(raw: [u8], res: FilterResult, elapsed_ms: f64) -> str {
+    let saved_pct = if res.raw_tokens > 0 && res.out_tokens < res.raw_tokens {
+        ((res.raw_tokens - res.out_tokens).to_f64() * 100.0) / res.raw_tokens.to_f64()
+    } else {
+        0.0
+    }
+    let payload = FilterJsonOutput {
+        output: std.text.from_utf8_lossy(res.output.view_of()),
+        raw_tokens: res.raw_tokens,
+        compressed_tokens: res.out_tokens,
+        saved_pct: saved_pct,
+        lines_in: count_bytes_lines(raw),
+        lines_out: count_bytes_lines(res.output.view_of()),
+        kind: filter_kind_name(res.kind),
+        compressed: res.compressed,
+        raw_path: res.raw_path.clone(),
+        elapsed_ms: elapsed_ms,
+    }
+    std.json.encode(payload)
 }
 
 pub struct FilterResult {

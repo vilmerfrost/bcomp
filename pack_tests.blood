@@ -491,3 +491,52 @@ test "cli_parses_pack_read_check_and_mcp" {
         _ => assert(false),
     }
 }
+
+test "bm25_idf_small_focused_file_beats_giant_noisy_file" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-bm25-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "tools/fast_vcs/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "lib"))?
+
+        // Create 10 background files mentioning common words ("dir", "macos") so IDF distinguishes rare terms
+        for k in 0..10 {
+            let bg = "def helper_dir_${k}(base_dir: str, macos_flag: bool) -> str:\n    return base_dir\n"
+            std.sys.write_text(std.path.join(repo, "lib/common_${k}.py"), bg)?
+        }
+
+        // Giant 3,000-line noisy file repeating common terms ("dir", "macos") and interior substrings ("close", "redirect")
+        let giant = std.bytes.Bytes.with_capacity(96000)
+        for i in 0..150 {
+            giant.push_str("def close_redirect_dir_macos_handler_")
+            giant.push_u64(i)
+            giant.push_str("(out_dir: str, macos_path: str) -> str:\n")
+            for j in 0..19 {
+                giant.push_str("    # boilerplate line ")
+                giant.push_u64(j)
+                giant.push_str(" dir macos close redirect\n")
+            }
+            giant.push_str("    return out_dir\n")
+        }
+        std.sys.write_text(std.path.join(repo, "lib/giant_monolith.py"), giant.to_str() ?? "")?
+
+        // Small focused 40-line Blood file with namespace `fvcs.work`, method `Tree.untracked`, and `ignorecase`
+        let focused = "namespace fvcs.work\n\npub struct Tree {\n    pub icase: bool,\n}\n\npub fn Tree.untracked(dir: str, ignorecase: bool) -> Vec<str> {\n    // scan untracked dir under ignorecase rules\n    Vec.new()\n}\n"
+        std.sys.write_text(std.path.join(repo, "tools/fast_vcs/src/work.blood"), focused)?
+
+        let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "fix fvcs macOS ignorecase untracked dir",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(res.ok)
+        assert(!res.target_files.is_empty())
+        // Focused small file with rare terms MUST rank #1 ahead of the 3,000-line monolith!
+        assert(res.target_files[0].path == "tools/fast_vcs/src/work.blood")
+        assert(res.capsule.contains("Tree.untracked"))
+    }
+}

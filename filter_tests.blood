@@ -647,3 +647,36 @@ test "snapshot_search_and_mcp_filter_modes_and_auto_detection" {
     assert(mtxt.contains("MID_ERR_99"))
     assert(mtxt.contains("https://example.test/log/17"))
 }
+
+test "cli_filter_json_flag_and_structured_json_output" {
+    let fargs: Vec<str> = ["filter", "--kind", "test", "--json"]
+    match bcomp.parse_cli_args(fargs) {
+        .Filter { opts } => {
+            assert(opts.as_json)
+            assert(opts.kind is .Test)
+            assert(opts.boundary is .ToolResult)
+        },
+        _ => assert(false),
+    }
+
+    let noisy = std.bytes.Bytes.new()
+    for i in 0..45 {
+        noisy.push_str("test suite_case_")
+        noisy.push_u64(i)
+        noisy.push_str(" ... ok\n")
+    }
+    noisy.push_str("FAILED test_boom: AssertionError: 1 != 2\n")
+    let res = filter_in_memory(noisy.view_of(), FilterOptions { kind: FilterKind.Test, save_raw: false, as_json: true })
+    assert(res.compressed)
+    let json_s = format_filter_json(noisy.view_of(), res, 0.42)
+    let decoded = std.json.decode<FilterJsonOutput>(json_s)?
+    assert(decoded.kind == "test")
+    assert(decoded.compressed)
+    assert(decoded.raw_tokens > decoded.compressed_tokens)
+    assert(decoded.saved_pct > 0.0)
+    assert(decoded.lines_in == 46)
+    assert(decoded.lines_out > 0)
+    assert(decoded.lines_out < decoded.lines_in)
+    assert(decoded.output.contains("AssertionError: 1 != 2"))
+    assert(decoded.elapsed_ms >= 0.0)
+}

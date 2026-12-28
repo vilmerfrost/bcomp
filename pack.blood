@@ -7,7 +7,7 @@ pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
 pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
 pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
 pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
-pub const PACK_CACHE_VERSION: u32 = 5u32
+pub const PACK_CACHE_VERSION: u32 = 6u32
 
 pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB
@@ -52,6 +52,7 @@ pub struct IndexedFile {
     pub is_test: bool,
     pub namespace_name: str,
     pub sym_index_text: str,
+    pub content_terms: str,
     pub detail_offset: u32,
     pub detail_len: u32,
     pub detail_loaded: bool,
@@ -130,6 +131,7 @@ pub struct PackResult {
 priv struct ScoredIdx {
     idx: u64,
     score: u64,
+    structural: bool,
 }
 
 // ============================================================================
@@ -971,7 +973,11 @@ pub fn extract_blood_outline(text: str) -> (str, Vec<SymbolOutline>, Vec<str>) {
             }
 
             if !kind.is_empty() {
-                let name = extract_first_ident(core, name_off)
+                let name = if kind == "fn" {
+                    extract_blood_fn_name(core, name_off)
+                } else {
+                    extract_first_ident(core, name_off)
+                }
                 if !name.is_empty() {
                     let is_single = kind == "const" || kind == "type"
                     let (sig, sig_end) = if is_single {
@@ -1133,7 +1139,11 @@ pub fn extract_tsjs_outline(text: str) -> (Vec<SymbolOutline>, Vec<str>) {
             }
 
             if !kind.is_empty() {
-                let name = extract_first_ident(core, name_off)
+                let name = if kind == "fn" {
+                    extract_blood_fn_name(core, name_off)
+                } else {
+                    extract_first_ident(core, name_off)
+                }
                 if !name.is_empty() {
                     let (sig, _) = if is_single {
                         (collapse_ws_bounded(trimmed, MAX_SIG_CHARS), i)
@@ -1234,6 +1244,24 @@ priv fn count_lines_fast(data: [u8]) -> u64 {
     }
 }
 
+priv fn extract_blood_fn_name(s: str, start: u64) -> str {
+    let i = start
+    while i < s.len() && is_space_byte(s.byte(i)) {
+        i = i + 1
+    }
+    let begin = i
+    while i < s.len() && is_ident_byte(s.byte(i)) {
+        i = i + 1
+    }
+    if i > begin && i + 1 < s.len() && s.byte(i) == 46u8 && is_ident_start_byte(s.byte(i + 1)) {
+        i = i + 1
+        while i < s.len() && is_ident_byte(s.byte(i)) {
+            i = i + 1
+        }
+    }
+    if i > begin { s[begin..i].clone() } else { "" }
+}
+
 priv fn build_sym_index_text(symbols: Vec<SymbolOutline>) -> str {
     if symbols.is_empty() {
         return ""
@@ -1246,6 +1274,113 @@ priv fn build_sym_index_text(symbols: Vec<SymbolOutline>) -> str {
         b.push_str(symbols[i].name)
     }
     b.to_str() ?? ""
+}
+
+priv fn is_content_noise_word(w: str) -> bool {
+    w.len() < 3
+        || w == "the" || w == "and" || w == "for" || w == "with" || w == "from"
+        || w == "that" || w == "this" || w == "into" || w == "not" || w == "are"
+        || w == "def" || w == "return" || w == "self" || w == "true" || w == "false"
+        || w == "none" || w == "null" || w == "pub" || w == "priv" || w == "let"
+        || w == "mut" || w == "move" || w == "const" || w == "struct" || w == "enum"
+        || w == "impl" || w == "match" || w == "import" || w == "class" || w == "function"
+        || w == "var" || w == "else" || w == "elif" || w == "while" || w == "break"
+        || w == "continue" || w == "try" || w == "catch" || w == "fail" || w == "fails"
+        || w == "needs" || w == "str" || w == "bool" || w == "u64" || w == "i64"
+        || w == "u32" || w == "i32" || w == "f64" || w == "vec" || w == "map"
+        || w == "set" || w == "option" || w == "result" || w == "std" || w == "sys"
+        || w == "string" || w == "number" || w == "void" || w == "any" || w == "async"
+        || w == "await" || w == "export" || w == "default" || w == "type" || w == "pass"
+        || w == "assert" || w == "len" || w == "new" || w == "clone" || w == "push"
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return true
+    }
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch < 48u8 || ch > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn build_content_terms(symbols: Vec<SymbolOutline>, text: str) -> str {
+    let seen: Set<str> = Set.new()
+    let out = std.bytes.Bytes.with_capacity(512)
+    let max_bytes: u64 = 2048
+    let max_terms: u64 = 240
+
+    // Scan symbol signatures first so parameter/type terms are guaranteed priority
+    for s in 0..symbols.len() {
+        collect_terms_from_slice(symbols[s].signature, mut seen, mut out, max_bytes, max_terms)
+        if out.len() >= max_bytes || seen.len() >= max_terms {
+            return out.to_str() ?? ""
+        }
+    }
+    // Scan non-import body lines so imported module names stay in the dependency graph
+    let lines = text.lines()
+    for li in 0..lines.len() {
+        let tr = lines[li].trim()
+        if tr.is_empty() || tr.starts_with("import ") || tr.starts_with("from ") || tr.starts_with("#include ") {
+            continue
+        }
+        collect_terms_from_slice(tr, mut seen, mut out, max_bytes, max_terms)
+        if out.len() >= max_bytes || seen.len() >= max_terms {
+            break
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn collect_terms_from_slice(
+    src: str,
+    mut seen: Set<str>,
+    mut out: std.bytes.Bytes,
+    max_bytes: u64,
+    max_terms: u64,
+) {
+    let n = src.len()
+    let i: u64 = 0
+    let tok_buf = std.bytes.Bytes.with_capacity(32)
+    while i < n && out.len() < max_bytes && seen.len() < max_terms {
+        let ch = src.byte(i)
+        let is_alnum = (ch >= 97u8 && ch <= 122u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 48u8 && ch <= 57u8)
+        if is_alnum {
+            if tok_buf.len() < 32 {
+                tok_buf.push_byte(to_ascii_lower_byte(ch))
+            }
+        } else if tok_buf.len() > 0 {
+            let tok = tok_buf.to_str() ?? ""
+            tok_buf.clear()
+            if tok.len() >= 3 && tok.len() <= 32 && !is_all_digits(tok) && !is_content_noise_word(tok) && !seen.contains(tok) {
+                let need = tok.len() + (if out.len() > 0 { 1 } else { 0 })
+                if out.len() + need <= max_bytes {
+                    if out.len() > 0 {
+                        out.push_byte(32u8)
+                    }
+                    out.push_str(tok)
+                    let _ = seen.insert(move tok)
+                }
+            }
+        }
+        i = i + 1
+    }
+    if tok_buf.len() > 0 && out.len() < max_bytes && seen.len() < max_terms {
+        let tok = tok_buf.to_str() ?? ""
+        if tok.len() >= 3 && tok.len() <= 32 && !is_all_digits(tok) && !is_content_noise_word(tok) && !seen.contains(tok) {
+            let need = tok.len() + (if out.len() > 0 { 1 } else { 0 })
+            if out.len() + need <= max_bytes {
+                if out.len() > 0 {
+                    out.push_byte(32u8)
+                }
+                out.push_str(tok)
+                let _ = seen.insert(move tok)
+            }
+        }
+    }
 }
 
 priv fn is_c_control_keyword(name: str) -> bool {
@@ -1678,6 +1813,7 @@ priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u
     }
 
     let sym_idx = build_sym_index_text(symbols)
+    let c_terms = build_content_terms(symbols, text)
     IndexedFile {
         rel_path: rel_path.clone(),
         lang: lang,
@@ -1688,6 +1824,7 @@ priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u
         is_test: is_test_path(rel_path),
         namespace_name: move ns_name,
         sym_index_text: move sym_idx,
+        content_terms: move c_terms,
         detail_offset: 0u32,
         detail_len: 0u32,
         detail_loaded: true,
@@ -1880,6 +2017,7 @@ priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs
         pos = pos + 8
         let .Some(ns_name) = read_len_str(data, mut pos) else { return .None }
         let .Some(sym_idx) = read_len_str(data, mut pos) else { return .None }
+        let .Some(c_terms) = read_len_str(data, mut pos) else { return .None }
         let .Some(det_off) = read_u32_le(data, pos) else { return .None }
         let .Some(det_len) = read_u32_le(data, pos + 4) else { return .None }
         pos = pos + 8
@@ -1894,6 +2032,7 @@ priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs
             is_test: is_test,
             namespace_name: move ns_name,
             sym_index_text: move sym_idx,
+            content_terms: move c_terms,
             detail_offset: det_off,
             detail_len: det_len,
             detail_loaded: false,
@@ -2053,6 +2192,7 @@ priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob
         b.push_u64_le(f.content_hash)
         push_len_str(mut b, f.namespace_name)
         push_len_str(mut b, f.sym_index_text)
+        push_len_str(mut b, f.content_terms)
         b.push_u32_le(offsets[i])
         b.push_u32_le(lengths[i])
     }
@@ -2840,41 +2980,119 @@ priv fn is_stop_word(w: str) -> bool {
     w.len() < 2 || w == "the" || w == "and" || w == "for" || w == "with" || w == "from" || w == "that" || w == "this" || w == "into" || w == "to" || w == "in" || w == "of" || w == "on" || w == "is" || w == "are" || w == "be" || w == "or" || w == "by" || w == "at" || w == "as" || w == "it" || w == "we" || w == "an" || w == "how" || w == "does" || w == "fix" || w == "add" || w == "use" || w == "make"
 }
 
+priv fn approx_ln(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    let m = x
+    let k: i64 = 0
+    while m >= 1.5 {
+        m = m * 0.5
+        k = k + 1
+    }
+    while m < 0.75 {
+        m = m * 2.0
+        k = k - 1
+    }
+    let y = (m - 1.0) / (m + 1.0)
+    let y2 = y * y
+    let term = y
+    let sum = term
+    term = term * y2
+    sum = sum + term / 3.0
+    term = term * y2
+    sum = sum + term / 5.0
+    term = term * y2
+    sum = sum + term / 7.0
+    term = term * y2
+    sum = sum + term / 9.0
+    term = term * y2
+    sum = sum + term / 11.0
+    2.0 * sum + k.to_f64() * 0.6931471805599453
+}
+
+priv fn is_alnum_ascii(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8)
+}
+
+priv fn is_lower_ascii(b: u8) -> bool {
+    b >= 97u8 && b <= 122u8
+}
+
+priv fn is_upper_ascii(b: u8) -> bool {
+    b >= 65u8 && b <= 90u8
+}
+
+priv fn push_camel_parts(raw_word: str, mut terms: Vec<str>) {
+    let n = raw_word.len()
+    if n == 0 {
+        return
+    }
+    let full_low = to_lower_ascii(raw_word)
+    let parts: Vec<str> = Vec.new()
+    let cur = std.bytes.Bytes.new()
+    for i in 0..n {
+        let ch = raw_word.byte(i)
+        if is_upper_ascii(ch) && cur.len() > 0 && is_lower_ascii(raw_word.byte(i - 1)) {
+            let p = cur.to_str() ?? ""
+            if !p.is_empty() {
+                parts.push(move p)
+            }
+            cur.clear()
+        }
+        cur.push_byte(to_ascii_lower_byte(ch))
+    }
+    if cur.len() > 0 {
+        let p = cur.to_str() ?? ""
+        if !p.is_empty() {
+            parts.push(move p)
+        }
+    }
+    if parts.len() <= 1 {
+        if !is_stop_word(full_low) {
+            push_unique_str(mut terms, full_low)
+        }
+        return
+    }
+    // Check if any camelCase segment is tiny (<=2 chars, e.g. "macOS" -> "mac"+"os", "iOS" -> "i"+"os")
+    let has_tiny = for i in 0..parts.len() {
+        if parts[i].len() <= 2 {
+            break true
+        }
+    } else {
+        false
+    }
+    if has_tiny {
+        if !is_stop_word(full_low) {
+            push_unique_str(mut terms, full_low)
+        }
+    } else {
+        for i in 0..parts.len() {
+            if !is_stop_word(parts[i]) {
+                push_unique_str(mut terms, parts[i])
+            }
+        }
+    }
+}
+
 pub fn tokenize_query(task: str) -> Vec<str> {
     let terms: Vec<str> = Vec.new()
     let cur = std.bytes.Bytes.new()
     for i in 0..task.len() {
         let ch = task.byte(i)
-        let is_alnum = (ch >= 97u8 && ch <= 122u8) || (ch >= 65u8 && ch <= 90u8) || (ch >= 48u8 && ch <= 57u8)
-        let is_upper = ch >= 65u8 && ch <= 90u8
-        if !is_alnum {
+        if !is_alnum_ascii(ch) {
             if cur.len() > 0 {
-                let tok = cur.to_str() ?? ""
-                if !is_stop_word(tok) {
-                    push_unique_str(mut terms, tok)
-                }
+                let raw = cur.to_str() ?? ""
+                push_camel_parts(raw, mut terms)
                 cur.clear()
             }
         } else {
-            // Split camelCase boundary (lower -> Upper)
-            if is_upper && cur.len() > 0 {
-                let prev_b = task.byte(i - 1)
-                if prev_b >= 97u8 && prev_b <= 122u8 {
-                    let tok = cur.to_str() ?? ""
-                    if !is_stop_word(tok) {
-                        push_unique_str(mut terms, tok)
-                    }
-                    cur.clear()
-                }
-            }
-            cur.push_byte(to_ascii_lower_byte(ch))
+            cur.push_byte(ch)
         }
     }
     if cur.len() > 0 {
-        let tok = cur.to_str() ?? ""
-        if !is_stop_word(tok) {
-            push_unique_str(mut terms, tok)
-        }
+        let raw = cur.to_str() ?? ""
+        push_camel_parts(raw, mut terms)
     }
     terms
 }
@@ -2915,15 +3133,18 @@ priv fn query_wants_docs(terms: Vec<str>) -> bool {
     false
 }
 
-priv fn count_ci_hits_bounded(hay: str, lower_needle: str, max_hits: u64) -> u64 {
+// Count token-boundary exact hits and stem/prefix hits without false interior substrings
+// (e.g. "os" inside "close" or "dir" inside "redirect" will NOT match).
+priv fn count_token_hits(hay: str, lower_needle: str, max_hits: u64) -> (u64, u64) {
     let hn = hay.len()
     let nn = lower_needle.len()
     if nn == 0 || nn > hn {
-        return 0
+        return (0, 0)
     }
     let first = lower_needle.byte(0)
     let limit = hn - nn + 1
-    let hits: u64 = 0
+    let exact_hits: u64 = 0
+    let partial_hits: u64 = 0
     let i: u64 = 0
     while i < limit {
         if to_ascii_lower_byte(hay.byte(i)) == first {
@@ -2935,9 +3156,22 @@ priv fn count_ci_hits_bounded(hay: str, lower_needle: str, max_hits: u64) -> u64
                 true
             }
             if ok {
-                hits = hits + 1
-                if hits >= max_hits {
-                    return hits
+                let left_ok = i == 0
+                    || !is_alnum_ascii(hay.byte(i - 1))
+                    || (is_lower_ascii(hay.byte(i - 1)) && is_upper_ascii(hay.byte(i)))
+                let end_pos = i + nn
+                let right_ok = end_pos == hn
+                    || !is_alnum_ascii(hay.byte(end_pos))
+                    || (is_lower_ascii(hay.byte(end_pos - 1)) && is_upper_ascii(hay.byte(end_pos)))
+                if left_ok && right_ok {
+                    exact_hits = exact_hits + 1
+                    if exact_hits >= max_hits {
+                        return (exact_hits, partial_hits)
+                    }
+                } else if left_ok && nn >= 4 && partial_hits < max_hits {
+                    partial_hits = partial_hits + 1
+                } else if nn >= 6 && partial_hits < max_hits {
+                    partial_hits = partial_hits + 1
                 }
                 i = i + nn
                 continue
@@ -2945,21 +3179,91 @@ priv fn count_ci_hits_bounded(hay: str, lower_needle: str, max_hits: u64) -> u64
         }
         i = i + 1
     }
-    hits
+    (exact_hits, partial_hits)
 }
 
-priv fn score_file(
-    f: IndexedFile,
-    terms: Vec<str>,
-    explicit_files: Vec<str>,
-    wants_tests: bool,
-    wants_docs: bool,
-) -> u64 {
-    let explicit = !explicit_files.is_empty() && path_matches_explicit(f.rel_path, explicit_files)
-    let score: u64 = if explicit { 10000 } else { 0 }
+// General snake_case/hyphen abbreviation match on path segments:
+// e.g. segment "blood_git" matches "bgit" (first letter of part 1 + part 2) or "bloodgit".
+priv fn path_segment_matches_abbrev(rel_path: str, lower_needle: str) -> bool {
+    let nn = lower_needle.len()
+    if nn < 3 {
+        return false
+    }
+    let n = rel_path.len()
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= n {
+        if i == n || rel_path.byte(i) == 47u8 {
+            let seg_end = i
+            // Strip extension on the final segment
+            let eff_end = seg_end
+            if i == n {
+                let j = seg_end
+                while j > seg_start {
+                    if rel_path.byte(j - 1) == 46u8 {
+                        eff_end = j - 1
+                        break
+                    }
+                    j = j - 1
+                }
+            }
+            // Look for '_' (95) or '-' (45) splitting the segment into 2 parts
+            let sep: u64 = seg_start
+            while sep < eff_end {
+                let ch = rel_path.byte(sep)
+                if ch == 95u8 || ch == 45u8 {
+                    let p1_len = sep - seg_start
+                    let p2_start = sep + 1
+                    let p2_len = eff_end - p2_start
+                    if p1_len >= 2 && p2_len >= 2 {
+                        // First char of p1 + p2 == lower_needle (e.g. blood_git -> bgit)
+                        if 1 + p2_len == nn && to_ascii_lower_byte(rel_path.byte(seg_start)) == lower_needle.byte(0) {
+                            let eq_tail = for k in 0..p2_len {
+                                if to_ascii_lower_byte(rel_path.byte(p2_start + k)) != lower_needle.byte(1 + k) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if eq_tail {
+                                return true
+                            }
+                        }
+                        // Concatenation p1 + p2 == lower_needle (e.g. ignore_case -> ignorecase)
+                        if p1_len + p2_len == nn {
+                            let eq_p1 = for k in 0..p1_len {
+                                if to_ascii_lower_byte(rel_path.byte(seg_start + k)) != lower_needle.byte(k) {
+                                    break false
+                                }
+                            } else {
+                                true
+                            }
+                            if eq_p1 {
+                                let eq_p2 = for k in 0..p2_len {
+                                    if to_ascii_lower_byte(rel_path.byte(p2_start + k)) != lower_needle.byte(p1_len + k) {
+                                        break false
+                                    }
+                                } else {
+                                    true
+                                }
+                                if eq_p2 {
+                                    return true
+                                }
+                            }
+                        }
+                    }
+                    break
+                }
+                sep = sep + 1
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    false
+}
 
-    let matched_terms: u64 = 0
-    // Find stem slice bounds without allocating
+priv fn file_raw_tf_for_term(f: IndexedFile, q: str) -> (f64, bool) {
     let base_start: u64 = 0
     let bi = f.rel_path.len()
     while bi > 0 {
@@ -2980,43 +3284,181 @@ priv fn score_file(
     }
     let stem_view: view str = f.rel_path[base_start..stem_end]
 
-    for t in 0..terms.len() {
+    let tf: f64 = 0.0
+    let structural = false
+
+    // Path / stem / directory / abbreviation matches
+    if eq_ci_lower(stem_view, q) {
+        tf = tf + 5.0
+        structural = true
+    } else {
+        let (st_ex, st_pt) = count_token_hits(stem_view, q, 2)
+        if st_ex > 0 {
+            tf = tf + 3.5
+            structural = true
+        } else if st_pt > 0 {
+            tf = tf + 1.5
+            structural = true
+        } else {
+            let (p_ex, p_pt) = count_token_hits(f.rel_path, q, 2)
+            if p_ex > 0 {
+                tf = tf + 2.5
+                structural = true
+            } else if path_segment_matches_abbrev(f.rel_path, q) {
+                tf = tf + 2.5
+                structural = true
+            } else if p_pt > 0 {
+                tf = tf + 1.0
+                structural = true
+            }
+        }
+    }
+
+    // Namespace match (e.g. `namespace bgit.work` matches `bgit`)
+    if !f.namespace_name.is_empty() {
+        let (ns_ex, ns_pt) = count_token_hits(f.namespace_name, q, 2)
+        if ns_ex > 0 {
+            tf = tf + 3.5
+            structural = true
+        } else if ns_pt > 0 {
+            tf = tf + 1.2
+            structural = true
+        }
+    }
+
+    // Symbol name matches
+    if !f.sym_index_text.is_empty() {
+        let (sym_ex, sym_pt) = count_token_hits(f.sym_index_text, q, 4)
+        if sym_ex > 0 || sym_pt > 0 {
+            tf = tf + sym_ex.to_f64() * 2.5 + sym_pt.to_f64() * 0.8
+            structural = true
+        }
+    }
+
+    // Content / signature identifier matches (lower weight than path/symbol hits)
+    if !f.content_terms.is_empty() {
+        let (ct_ex, ct_pt) = count_token_hits(f.content_terms, q, 3)
+        tf = tf + ct_ex.to_f64() * 0.65 + ct_pt.to_f64() * 0.2
+    }
+
+    (tf, structural)
+}
+
+priv fn rank_files_bm25(
+    files: Vec<IndexedFile>,
+    terms: Vec<str>,
+    explicit_files: Vec<str>,
+    wants_tests: bool,
+    wants_docs: bool,
+) -> Vec<ScoredIdx> {
+    let n = files.len()
+    let scored: Vec<ScoredIdx> = Vec.new()
+    if n == 0 {
+        return scored
+    }
+
+    // Average document length (lines, floored at 10) for BM25 length normalization
+    let total_dl: f64 = 0.0
+    for i in 0..n {
+        let lc = files[i].line_count
+        total_dl = total_dl + (if lc < 10 { 10.0 } else { lc.to_f64() })
+    }
+    let avgdl = total_dl / n.to_f64()
+    let k1: f64 = 1.2
+    let b: f64 = 0.75
+
+    // Compute document frequency (df) & IDF for each query term across indexed files
+    let t_count = terms.len()
+    let idfs: Vec<f64> = Vec.with_capacity(t_count)
+    let n_f = n.to_f64()
+    for t in 0..t_count {
         let q = terms[t]
-        let term_score: u64 = 0
-        if eq_ci_lower(stem_view, q) {
-            term_score = term_score + 90
-        } else if contains_ci_lower(stem_view, q) {
-            term_score = term_score + 50
-        } else if contains_ci_lower(f.rel_path, q) {
-            term_score = term_score + 25
+        let df: u64 = 0
+        for i in 0..n {
+            let (tf_chk, _) = file_raw_tf_for_term(files[i], q)
+            if tf_chk > 0.0 {
+                df = df + 1
+            }
+        }
+        let df_f = df.to_f64()
+        let raw_idf = ((n_f - df_f + 0.5) / (df_f + 0.5)) + 1.0
+        let idf = if raw_idf > 1.0 { approx_ln(raw_idf) } else { 0.1 }
+        idfs.push(idf)
+    }
+
+    let best_structural_score: u64 = 0
+    for i in 0..n {
+        let f = files[i]
+        let explicit = !explicit_files.is_empty() && path_matches_explicit(f.rel_path, explicit_files)
+        let dl = if f.line_count < 10 { 10.0 } else { f.line_count.to_f64() }
+        let len_norm = 1.0 - b + b * (dl / avgdl)
+
+        let total_score: f64 = 0.0
+        let matched_terms: u64 = 0
+        let matched_idf_sum: f64 = 0.0
+        let any_structural = explicit
+
+        for t in 0..t_count {
+            let (tf, is_struct) = file_raw_tf_for_term(f, terms[t])
+            if tf > 0.0 {
+                let bm25_tf = (tf * (k1 + 1.0)) / (tf + k1 * len_norm)
+                let idf = idfs[t]
+                total_score = total_score + idf * bm25_tf
+                matched_terms = matched_terms + 1
+                matched_idf_sum = matched_idf_sum + idf
+                if is_struct {
+                    any_structural = true
+                }
+            }
         }
 
-        let hits = count_ci_hits_bounded(f.sym_index_text, q, 3)
-        term_score = term_score + hits * 20
+        if matched_terms > 1 && t_count > 0 {
+            let cov = (matched_terms - 1).to_f64() / t_count.to_f64()
+            total_score = total_score + matched_idf_sum * cov * 0.45
+        }
 
-        if term_score > 0 {
-            matched_terms = matched_terms + 1
-            score = score + term_score
+        if !explicit && total_score > 0.0 {
+            if f.is_test && !wants_tests {
+                total_score = total_score * 0.35
+            }
+            if f.lang == LANG_MARKDOWN && !wants_docs {
+                total_score = total_score * 0.45
+            }
+            if f.lang == LANG_TOML && !wants_docs {
+                total_score = total_score * 0.60
+            }
+        }
+
+        let int_score: u64 = if explicit {
+            100000 + (total_score * 100.0).to_u64()
+        } else if total_score > 0.0 {
+            let s = (total_score * 100.0 + 0.5).to_u64()
+            if s == 0 { 1 } else { s }
+        } else {
+            0
+        }
+
+        if int_score > 0 {
+            if any_structural && !explicit && int_score > best_structural_score {
+                best_structural_score = int_score
+            }
+            scored.push(ScoredIdx { idx: i, score: int_score, structural: any_structural })
         }
     }
 
-    if matched_terms > 1 {
-        score = score + matched_terms * matched_terms * 30
+    // Filter out weak body-only mentions when strong path/namespace/symbol hits exist,
+    // so 1-hop caller files stay in callers_callees instead of crowding targets.
+    let filtered: Vec<ScoredIdx> = Vec.with_capacity(scored.len())
+    for i in 0..scored.len() {
+        let item = scored[i]
+        if !item.structural && best_structural_score > 0 && item.score * 100 < best_structural_score * 50 {
+            continue
+        }
+        filtered.push(item)
     }
 
-    if !explicit && score > 0 {
-        if f.is_test && !wants_tests {
-            score = (score * 35) / 100
-        }
-        if f.lang == LANG_MARKDOWN && !wants_docs {
-            score = (score * 45) / 100
-        }
-        if f.lang == LANG_TOML && !wants_docs {
-            score = (score * 60) / 100
-        }
-    }
-
-    score
+    sort_scored_desc(mut filtered, files)
+    filtered
 }
 
 priv fn sort_scored_desc(mut items: Vec<ScoredIdx>, files: Vec<IndexedFile>) {
@@ -3120,27 +3562,20 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
     let wants_tests = query_wants_tests(terms)
     let wants_docs = query_wants_docs(terms)
 
-    // Score all indexed files
-    let scored: Vec<ScoredIdx> = Vec.new()
-    for i in 0..indexed_count {
-        let sc = score_file(cache.files[i], terms, opts.files, wants_tests, wants_docs)
-        if sc > 0 {
-            scored.push(ScoredIdx { idx: i, score: sc })
-        }
-    }
-    sort_scored_desc(mut scored, cache.files)
+    // Score all indexed files with BM25 + IDF + path/symbol/namespace weighting
+    let scored = rank_files_bm25(cache.files, terms, opts.files, wants_tests, wants_docs)
 
     // Fallback if task had no hits (e.g. empty task or generic prompt): pick top non-test code files
     if scored.is_empty() && indexed_count > 0 {
         let cap = std.num.min<u64>(indexed_count, 8)
         for i in 0..indexed_count {
             if !cache.files[i].is_test && scored.len() < cap {
-                scored.push(ScoredIdx { idx: i, score: 1 })
+                scored.push(ScoredIdx { idx: i, score: 1, structural: false })
             }
         }
         if scored.is_empty() {
             for i in 0..cap {
-                scored.push(ScoredIdx { idx: i, score: 1 })
+                scored.push(ScoredIdx { idx: i, score: 1, structural: false })
             }
         }
     }
