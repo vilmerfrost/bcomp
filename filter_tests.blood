@@ -523,10 +523,21 @@ test "cli_arg_parsing_filter_run_and_filter_bench" {
     match bcomp.parse_cli_args(rargs) {
         .Run { opts } => {
             assert(opts.kind is .Test)
+            assert(opts.boundary is .ToolResult)
+            assert(!opts.verbatim)
             assert(opts.program == "pytest")
             assert(opts.args.len() == 2)
             assert(opts.args[0] == "-v")
             assert(opts.args[1] == "--maxfail=1")
+        },
+        _ => assert(false),
+    }
+
+    let rraw: Vec<str> = ["run", "--raw", "--", "echo", "hi"]
+    match bcomp.parse_cli_args(rraw) {
+        .Run { opts } => {
+            assert(opts.verbatim)
+            assert(opts.program == "echo")
         },
         _ => assert(false),
     }

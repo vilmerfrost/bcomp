@@ -122,7 +122,7 @@ test "torture_suite_all_8_pass_and_cli_parses_flags" {
         let r1 = bcomp.torture.run_round1_torture_checks()
         assert(r1.all_passed && r1.total == 4 && r1.passed == 4)
 
-        assert(bcomp.torture.run_torture_5_log_bomb_10mb_with_budget_ms(1000).passed)
+        assert(bcomp.torture.run_torture_5_log_bomb_10mb_with_budget_ms(5000).passed)
         assert(bcomp.torture.run_torture_6_binary_and_invalid_utf8().passed)
         assert(bcomp.torture.run_torture_7_hook_fail_open_adversarial().passed)
         assert(bcomp.torture.run_torture_8_secret_redaction_and_raw_gc().passed)

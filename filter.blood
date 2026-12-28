@@ -134,7 +134,7 @@ pub struct RunOptions {
     pub save_raw_dir: str = "",
     pub program: str = "",
     pub args: Vec<str> = Vec.new(),
-    pub boundary: FilterBoundary = FilterBoundary.Auto,
+    pub boundary: FilterBoundary = FilterBoundary.ToolResult,
     pub verbatim: bool = false,
 }
 

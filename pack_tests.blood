@@ -70,6 +70,88 @@ test "tsjs_markdown_toml_outline_extraction" {
     assert(toml_syms[1].name == "gates")
 }
 
+test "c_h_cpp_vue_bicep_outline_and_pack_indexing" {
+    let h_src = "#pragma once\n#define SHIM_VERSION 2\nstruct BatteryStats {\n    int percent;\n};\nint bfrost_mac_battery(struct BatteryStats *out);\n"
+    let (h_syms, _) = bcomp.pack.extract_c_outline(h_src)
+    assert(has_symbol_name(h_syms, "SHIM_VERSION"))
+    assert(has_symbol_name(h_syms, "BatteryStats"))
+    assert(has_symbol_name(h_syms, "bfrost_mac_battery"))
+
+    let c_src = "#include \"shim.h\"\n#include <stdio.h>\nstatic int clamp_pct(int v) {\n    return v < 0 ? 0 : v;\n}\nint bfrost_mac_battery(struct BatteryStats *out) {\n    out->percent = clamp_pct(95);\n    return 0;\n}\n"
+    let (c_syms, c_imps) = bcomp.pack.extract_c_outline(c_src)
+    assert(has_symbol_name(c_syms, "clamp_pct"))
+    assert(has_symbol_name(c_syms, "bfrost_mac_battery"))
+    assert(has_str(c_imps, "shim.h"))
+
+    let vue_src = "<template><div>{{ total }}</div></template>\n<script setup lang=\"ts\">\nimport { formatPrice } from './pricing'\nconst total = computed(() => formatPrice(42))\nasync function submitOrder(id: string): Promise<boolean> {\n  return id.length > 0\n}\n</script>\n<style scoped>.x { color: red; }</style>\n"
+    let (vue_syms, vue_imps) = bcomp.pack.extract_vue_outline(vue_src)
+    assert(has_symbol_name(vue_syms, "submitOrder"))
+    assert(has_symbol_name(vue_syms, "total"))
+    assert(has_str(vue_imps, "./pricing"))
+
+    let bicep_src = "param location string = resourceGroup().location\nvar vaultName = 'kv-prod'\nresource kv 'Microsoft.KeyVault/vaults@2023-07-01' = {\n  name: vaultName\n  location: location\n}\nmodule net './network.bicep' = {\n  name: 'netDeploy'\n}\noutput vaultId string = kv.id\n"
+    let (b_syms, b_imps) = bcomp.pack.extract_bicep_outline(bicep_src)
+    assert(has_symbol_name(b_syms, "location"))
+    assert(has_symbol_name(b_syms, "vaultName"))
+    assert(has_symbol_name(b_syms, "kv"))
+    assert(has_symbol_name(b_syms, "net"))
+    assert(has_symbol_name(b_syms, "vaultId"))
+    assert(has_str(b_imps, "./network.bicep"))
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-poly-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "native"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "web"))?
+        std.sys.Fs.make_dir_all(std.path.join(repo, "infra"))?
+
+        std.sys.write_text(std.path.join(repo, "native/shim.h"), h_src)?
+        std.sys.write_text(std.path.join(repo, "native/shim.c"), c_src)?
+        std.sys.write_text(std.path.join(repo, "native/helper.hpp"), "class NativePool {\npublic:\n  int acquire();\n};\n")?
+        std.sys.write_text(std.path.join(repo, "native/helper.cpp"), "#include \"helper.hpp\"\nint NativePool::acquire() { return 1; }\n")?
+        std.sys.write_text(std.path.join(repo, "web/pricing.ts"), "export function formatPrice(n: number): string { return String(n) }\n")?
+        std.sys.write_text(std.path.join(repo, "web/OrderCard.vue"), vue_src)?
+        std.sys.write_text(std.path.join(repo, "infra/network.bicep"), "param vnetCidr string = '10.0.0.0/16'\n")?
+        std.sys.write_text(std.path.join(repo, "infra/main.bicep"), bicep_src)?
+
+        let res_c = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "bfrost_mac_battery shim",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(res_c.ok)
+        assert(res_c.indexed_files == 8)
+        assert(res_c.capsule.contains("native/shim.c"))
+        assert(res_c.capsule.contains("bfrost_mac_battery"))
+
+        let res_vue = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "submitOrder OrderCard",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(res_vue.ok)
+        assert(res_vue.capsule.contains("web/OrderCard.vue"))
+        assert(res_vue.capsule.contains("submitOrder"))
+        assert(has_str(res_vue.callers_callees, "web/pricing.ts"))
+
+        let res_bicep = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "keyvault vaultName",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(res_bicep.ok)
+        assert(res_bicep.capsule.contains("infra/main.bicep"))
+        assert(res_bicep.capsule.contains("vaultName"))
+        assert(has_str(res_bicep.callers_callees, "infra/network.bicep"))
+    }
+}
+
 test "pack_ranking_graph_gitignore_budget_and_warm_cache" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-test-")?

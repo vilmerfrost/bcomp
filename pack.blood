@@ -7,7 +7,7 @@ pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
 pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
 pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
 pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
-pub const PACK_CACHE_VERSION: u32 = 4u32
+pub const PACK_CACHE_VERSION: u32 = 5u32
 
 pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB
@@ -20,6 +20,9 @@ pub const LANG_BLOOD: u8 = 2u8
 pub const LANG_TSJS: u8 = 3u8
 pub const LANG_MARKDOWN: u8 = 4u8
 pub const LANG_TOML: u8 = 5u8
+pub const LANG_C: u8 = 6u8
+pub const LANG_VUE: u8 = 7u8
+pub const LANG_BICEP: u8 = 8u8
 
 pub struct PackOptions {
     pub repo: str = ".",
@@ -296,6 +299,12 @@ priv fn detect_lang(rel_path: str) -> u8 {
         LANG_BLOOD
     } else if lower.ends_with(".ts") || lower.ends_with(".tsx") || lower.ends_with(".js") || lower.ends_with(".jsx") || lower.ends_with(".mjs") || lower.ends_with(".cjs") {
         LANG_TSJS
+    } else if lower.ends_with(".c") || lower.ends_with(".h") || lower.ends_with(".cc") || lower.ends_with(".cpp") || lower.ends_with(".cxx") || lower.ends_with(".hpp") || lower.ends_with(".hh") || lower.ends_with(".hxx") {
+        LANG_C
+    } else if lower.ends_with(".vue") {
+        LANG_VUE
+    } else if lower.ends_with(".bicep") {
+        LANG_BICEP
     } else if lower.ends_with(".md") || lower.ends_with(".markdown") {
         LANG_MARKDOWN
     } else if lower.ends_with(".toml") {
@@ -305,13 +314,17 @@ priv fn detect_lang(rel_path: str) -> u8 {
     }
 }
 
+priv fn langs_compatible(a: u8, b: u8) -> bool {
+    a == b || (a == LANG_VUE && b == LANG_TSJS) || (a == LANG_TSJS && b == LANG_VUE)
+}
+
 priv fn is_test_path(rel_path: str) -> bool {
     let lower = to_lower_ascii(rel_path)
     if lower.starts_with("tests/") || lower.starts_with("test/") || lower.contains("/tests/") || lower.contains("/test/") || lower.contains("__tests__/") {
         return true
     }
     let base = basename_of(lower)
-    if base.starts_with("test_") || base.ends_with("_test.py") || base.ends_with("_tests.py") || base.ends_with("_test.blood") || base.ends_with("_tests.blood") || base.ends_with(".test.ts") || base.ends_with(".spec.ts") || base.ends_with(".test.tsx") || base.ends_with(".spec.tsx") || base.ends_with(".test.js") || base.ends_with(".spec.js") || base.ends_with(".test.jsx") || base.ends_with(".spec.jsx") {
+    if base.starts_with("test_") || base.ends_with("_test.py") || base.ends_with("_tests.py") || base.ends_with("_test.blood") || base.ends_with("_tests.blood") || base.ends_with("_test.c") || base.ends_with("_tests.c") || base.ends_with("_test.cc") || base.ends_with("_test.cpp") || base.ends_with(".test.ts") || base.ends_with(".spec.ts") || base.ends_with(".test.tsx") || base.ends_with(".spec.tsx") || base.ends_with(".test.js") || base.ends_with(".spec.js") || base.ends_with(".test.jsx") || base.ends_with(".spec.jsx") || base.ends_with(".test.vue") || base.ends_with(".spec.vue") {
         return true
     }
     false
@@ -1235,6 +1248,396 @@ priv fn build_sym_index_text(symbols: Vec<SymbolOutline>) -> str {
     b.to_str() ?? ""
 }
 
+priv fn is_c_control_keyword(name: str) -> bool {
+    name == "if" || name == "for" || name == "while" || name == "switch"
+        || name == "return" || name == "else" || name == "do" || name == "case"
+        || name == "goto" || name == "sizeof" || name == "typeof" || name == "alignof"
+        || name == "catch" || name == "delete" || name == "new"
+}
+
+priv fn extract_c_func_name_before_paren(line: str) -> str {
+    let paren_pos = try { line.find("(")? } catch { std.NotFound => return "" }
+    if paren_pos == 0 {
+        return ""
+    }
+    // Reject obvious assignments or macros before '('
+    let before = line[0..paren_pos]
+    if before.contains("=") {
+        return ""
+    }
+    let end = paren_pos
+    while end > 0 && is_space_byte(line.byte(end - 1)) {
+        end = end - 1
+    }
+    let start = end
+    while start > 0 && is_ident_byte(line.byte(start - 1)) {
+        start = start - 1
+    }
+    if start >= end || !is_ident_start_byte(line.byte(start)) {
+        return ""
+    }
+    let name = line[start..end].clone()
+    if is_c_control_keyword(name) {
+        return ""
+    }
+    name
+}
+
+priv fn find_c_decl_terminator(lines: Vec<str>, start: u64) -> (u8, u64) {
+    // Returns (123u8 for '{', 59u8 for ';', 0u8 for none) and the line index where found.
+    let limit = std.num.min<u64>(lines.len(), start + 8)
+    let j = start
+    while j < limit {
+        let ln = lines[j].trim()
+        if ln.contains("{") {
+            return (123u8, j)
+        }
+        if ln.contains(";") {
+            return (59u8, j)
+        }
+        j = j + 1
+    }
+    (0u8, start)
+}
+
+pub fn extract_c_outline(text: str) -> (Vec<SymbolOutline>, Vec<str>) {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+    let lines = text.lines()
+    let brace_depth: i64 = 0
+    let in_block_comment = false
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            i = i + 1
+            continue
+        }
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("//") {
+            i = i + 1
+            continue
+        }
+
+        if trimmed.starts_with("#") {
+            let after_hash = trimmed[1..trimmed.len()].trim()
+            if after_hash.starts_with("include") {
+                let inc = extract_quoted_spec(after_hash, 7)
+                if !inc.is_empty() {
+                    push_unique_str(mut imports, inc)
+                }
+            } else if after_hash.starts_with("define ") {
+                let name = extract_first_ident(after_hash, 7)
+                if !name.is_empty() {
+                    symbols.push(SymbolOutline {
+                        line_start: (i + 1).to_u32(),
+                        line_end: (i + 1).to_u32(),
+                        kind: "macro",
+                        name: move name,
+                        signature: collapse_ws_bounded(trimmed, MAX_SIG_CHARS),
+                    })
+                }
+            }
+            i = i + 1
+            continue
+        }
+
+        if brace_depth == 0 {
+            let core = if trimmed.starts_with("typedef ") {
+                trimmed[8..trimmed.len()].trim()
+            } else {
+                trimmed.clone()
+            }
+            let kind: str = ""
+            let name_off: u64 = 0
+            if core.starts_with("struct ") {
+                kind = "struct"
+                name_off = 7
+            } else if core.starts_with("enum ") {
+                kind = "enum"
+                name_off = 5
+            } else if core.starts_with("union ") {
+                kind = "union"
+                name_off = 6
+            } else if core.starts_with("class ") {
+                kind = "class"
+                name_off = 6
+            } else if core.starts_with("namespace ") {
+                kind = "namespace"
+                name_off = 10
+            }
+
+            if !kind.is_empty() && (trimmed.contains("{") || (i + 1 < lines.len() && lines[i + 1].trim().starts_with("{"))) {
+                let name = extract_first_ident(core, name_off)
+                let block_end = find_brace_block_end(lines, i)
+                if name.is_empty() && trimmed.starts_with("typedef ") && block_end < lines.len() {
+                    // typedef struct { ... } AliasName;
+                    let tail = lines[block_end].trim()
+                    let rb = try { tail.find("}")? } catch { std.NotFound => tail.len() }
+                    if rb + 1 < tail.len() {
+                        name = extract_first_ident(tail, rb + 1)
+                    }
+                }
+                if !name.is_empty() {
+                    let (sig, _) = collect_multiline_until(lines, i, 123u8, 4)
+                    symbols.push(SymbolOutline {
+                        line_start: (i + 1).to_u32(),
+                        line_end: (block_end + 1).to_u32(),
+                        kind: move kind,
+                        name: move name,
+                        signature: move sig,
+                    })
+                }
+            } else if trimmed.starts_with("typedef ") && trimmed.ends_with(";") && !trimmed.contains("(") {
+                // Single-line typedef foo bar;
+                let semi = trimmed.len() - 1
+                let end = semi
+                while end > 0 && is_space_byte(trimmed.byte(end - 1)) { end = end - 1 }
+                let st = end
+                while st > 0 && is_ident_byte(trimmed.byte(st - 1)) { st = st - 1 }
+                if st < end && is_ident_start_byte(trimmed.byte(st)) {
+                    let tname = trimmed[st..end].clone()
+                    symbols.push(SymbolOutline {
+                        line_start: (i + 1).to_u32(),
+                        line_end: (i + 1).to_u32(),
+                        kind: "type",
+                        name: move tname,
+                        signature: collapse_ws_bounded(trimmed, MAX_SIG_CHARS),
+                    })
+                }
+            } else if trimmed.contains("(") && !trimmed.starts_with("extern \"C\"") {
+                let fname = extract_c_func_name_before_paren(trimmed)
+                if !fname.is_empty() {
+                    let (term, term_line) = find_c_decl_terminator(lines, i)
+                    if term == 123u8 {
+                        let (sig, _) = collect_multiline_until(lines, i, 123u8, 6)
+                        let block_end = find_brace_block_end(lines, i)
+                        symbols.push(SymbolOutline {
+                            line_start: (i + 1).to_u32(),
+                            line_end: (block_end + 1).to_u32(),
+                            kind: "fn",
+                            name: move fname,
+                            signature: move sig,
+                        })
+                    } else if term == 59u8 {
+                        let (sig, _) = collect_multiline_until(lines, i, 59u8, 6)
+                        symbols.push(SymbolOutline {
+                            line_start: (i + 1).to_u32(),
+                            line_end: (term_line + 1).to_u32(),
+                            kind: "fn",
+                            name: move fname,
+                            signature: move sig,
+                        })
+                    }
+                }
+            }
+        }
+
+        let (delta, _) = count_braces_delta(raw)
+        brace_depth = brace_depth + delta
+        if brace_depth < 0 {
+            brace_depth = 0
+        }
+        i = i + 1
+    }
+
+    (move symbols, move imports)
+}
+
+pub fn extract_vue_outline(text: str) -> (Vec<SymbolOutline>, Vec<str>) {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+    let lines = text.lines()
+    let n = lines.len()
+
+    let i: u64 = 0
+    while i < n {
+        let low = to_lower_ascii(lines[i].trim())
+        if low.starts_with("<script") && !low.starts_with("</script") {
+            let start_line = i + 1
+            let j = start_line
+            let script_buf = std.bytes.Bytes.new()
+            while j < n {
+                let jlow = to_lower_ascii(lines[j].trim())
+                if jlow.starts_with("</script") {
+                    break
+                }
+                script_buf.push_str(lines[j])
+                script_buf.push_byte(10u8)
+                j = j + 1
+            }
+            let script_text = script_buf.to_str() ?? ""
+            let (ts_syms, ts_imps) = extract_tsjs_outline(script_text)
+            let seen_names: Set<str> = Set.new()
+            for s in 0..ts_syms.len() {
+                let sym = ts_syms[s]
+                let _ = seen_names.insert(sym.name.clone())
+                symbols.push(SymbolOutline {
+                    line_start: sym.line_start + start_line.to_u32(),
+                    line_end: sym.line_end + start_line.to_u32(),
+                    kind: sym.kind.clone(),
+                    name: sym.name.clone(),
+                    signature: sym.signature.clone(),
+                })
+            }
+            for m in 0..ts_imps.len() {
+                push_unique_str(mut imports, ts_imps[m])
+            }
+            // Capture Vue Composition API bindings in <script setup> (defineProps/defineEmits/ref/computed/reactive)
+            let k = start_line
+            while k < j {
+                let t = lines[k].trim()
+                if t.starts_with("const ") && (t.contains("defineProps") || t.contains("defineEmits") || t.contains("computed(") || t.contains("ref(") || t.contains("reactive(")) {
+                    let cname = extract_first_ident(t, 6)
+                    if !cname.is_empty() && !seen_names.contains(cname) {
+                        let _ = seen_names.insert(cname.clone())
+                        symbols.push(SymbolOutline {
+                            line_start: (k + 1).to_u32(),
+                            line_end: (k + 1).to_u32(),
+                            kind: "const",
+                            name: move cname,
+                            signature: collapse_ws_bounded(t, MAX_SIG_CHARS),
+                        })
+                    }
+                }
+                k = k + 1
+            }
+            i = j + 1
+            continue
+        }
+        i = i + 1
+    }
+
+    (move symbols, move imports)
+}
+
+pub fn extract_bicep_outline(text: str) -> (Vec<SymbolOutline>, Vec<str>) {
+    let symbols: Vec<SymbolOutline> = Vec.new()
+    let imports: Vec<str> = Vec.new()
+    let lines = text.lines()
+    let brace_depth: i64 = 0
+    let in_block_comment = false
+
+    let i: u64 = 0
+    while i < lines.len() {
+        let raw = lines[i]
+        let trimmed = raw.trim()
+        if trimmed.is_empty() {
+            i = i + 1
+            continue
+        }
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true
+            }
+            i = i + 1
+            continue
+        }
+        if trimmed.starts_with("//") {
+            i = i + 1
+            continue
+        }
+
+        if brace_depth == 0 {
+            let kind: str = ""
+            let name_off: u64 = 0
+            let is_block = false
+            if trimmed.starts_with("param ") {
+                kind = "param"
+                name_off = 6
+            } else if trimmed.starts_with("var ") {
+                kind = "var"
+                name_off = 4
+                is_block = trimmed.contains("{")
+            } else if trimmed.starts_with("resource ") {
+                kind = "resource"
+                name_off = 9
+                is_block = true
+            } else if trimmed.starts_with("module ") {
+                kind = "module"
+                name_off = 7
+                is_block = true
+                let spec = extract_quoted_spec(trimmed, 7)
+                if !spec.is_empty() && (spec.ends_with(".bicep") || spec.starts_with(".")) {
+                    push_unique_str(mut imports, spec)
+                }
+            } else if trimmed.starts_with("output ") {
+                kind = "output"
+                name_off = 7
+                is_block = trimmed.contains("{")
+            } else if trimmed.starts_with("type ") {
+                kind = "type"
+                name_off = 5
+                is_block = trimmed.contains("{")
+            } else if trimmed.starts_with("func ") {
+                kind = "fn"
+                name_off = 5
+                is_block = trimmed.contains("{")
+            } else if trimmed.starts_with("import ") || trimmed.starts_with("using ") {
+                let from_idx = try { trimmed.find(" from ")? } catch { std.NotFound => 0 }
+                let spec = extract_quoted_spec(trimmed, if from_idx > 0 { from_idx + 6 } else { 6 })
+                if !spec.is_empty() && (spec.ends_with(".bicep") || spec.starts_with(".")) {
+                    push_unique_str(mut imports, spec)
+                }
+            }
+
+            if !kind.is_empty() {
+                let name = extract_first_ident(trimmed, name_off)
+                if !name.is_empty() {
+                    let (sig, _) = if is_block && trimmed.contains("{") {
+                        collect_multiline_until(lines, i, 123u8, 4)
+                    } else {
+                        (collapse_ws_bounded(trimmed, MAX_SIG_CHARS), i)
+                    }
+                    let block_end = if is_block && trimmed.contains("{") {
+                        find_brace_block_end(lines, i)
+                    } else {
+                        i
+                    }
+                    symbols.push(SymbolOutline {
+                        line_start: (i + 1).to_u32(),
+                        line_end: (block_end + 1).to_u32(),
+                        kind: move kind,
+                        name: move name,
+                        signature: move sig,
+                    })
+                }
+            }
+        }
+
+        let (delta, _) = count_braces_delta(raw)
+        brace_depth = brace_depth + delta
+        if brace_depth < 0 {
+            brace_depth = 0
+        }
+        i = i + 1
+    }
+
+    (move symbols, move imports)
+}
+
 priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u64, raw: [u8]) -> IndexedFile {
     let content_hash = std.hash.xxh64(raw, 0x243f6a8885a308d3u64)
     let line_count = count_lines_fast(raw)
@@ -1254,6 +1657,18 @@ priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u
         imports = move imps
     } else if lang == LANG_TSJS {
         let (s, imps) = extract_tsjs_outline(text)
+        symbols = move s
+        imports = move imps
+    } else if lang == LANG_C {
+        let (s, imps) = extract_c_outline(text)
+        symbols = move s
+        imports = move imps
+    } else if lang == LANG_VUE {
+        let (s, imps) = extract_vue_outline(text)
+        symbols = move s
+        imports = move imps
+    } else if lang == LANG_BICEP {
+        let (s, imps) = extract_bicep_outline(text)
         symbols = move s
         imports = move imps
     } else if lang == LANG_MARKDOWN {
@@ -2263,7 +2678,7 @@ priv fn build_dep_graph(files: Vec<IndexedFile>, detail_blob: [u8]) -> DepGraph 
             let target_opt: Option<u64> = .None
 
             if imp.starts_with(".") {
-                // Relative TS/JS path
+                // Relative TS/JS/Vue/Bicep/C path
                 let joined = if f_dir.is_empty() { imp.clone() } else { "${f_dir}/${imp}" }
                 let norm = std.path.normalize(joined)
                 let norm_noext = strip_ext(norm)
@@ -2275,37 +2690,45 @@ priv fn build_dep_graph(files: Vec<IndexedFile>, detail_blob: [u8]) -> DepGraph 
                     },
                 }
             } else {
-                // Exact module / path / namespace match
-                match by_module.lookup(imp) {
+                // Exact relative path (e.g. C #include "header.h" or Bicep module 'mod.bicep')
+                let rel_joined = if f_dir.is_empty() { imp.clone() } else { "${f_dir}/${imp}" }
+                let rel_norm = std.path.normalize(rel_joined)
+                match by_rel.lookup(rel_norm) {
                     .Some(t) => target_opt = .Some(t),
-                    .None => match by_noext.lookup(imp) {
+                    .None => match by_rel.lookup(imp) {
                         .Some(t) => target_opt = .Some(t),
-                        .None => {
-                            // Try replacing '.' with '/' or matching unique last segment
-                            let as_path = imp.replace(".", "/")
-                            match by_noext.lookup(as_path) {
+                        .None => match by_module.lookup(imp) {
+                            .Some(t) => target_opt = .Some(t),
+                            .None => match by_noext.lookup(imp) {
                                 .Some(t) => target_opt = .Some(t),
                                 .None => {
-                                    // Try prefix with lib/ or src/
-                                    match by_noext.lookup("lib/${as_path}") {
+                                    // Try replacing '.' with '/' or matching unique last segment
+                                    let as_path = imp.replace(".", "/")
+                                    match by_noext.lookup(as_path) {
                                         .Some(t) => target_opt = .Some(t),
-                                        .None => match by_noext.lookup("src/${as_path}") {
-                                            .Some(t) => target_opt = .Some(t),
-                                            .None => {
-                                                // Last segment unique stem lookup
-                                                let last_seg = basename_of(as_path)
-                                                let low_seg = to_lower_ascii(last_seg)
-                                                if !stem_ambiguous.contains(low_seg) {
-                                                    match by_stem.lookup(low_seg) {
-                                                        .Some(t) => target_opt = .Some(t),
-                                                        .None => {},
-                                                    }
-                                                }
-                                            },
+                                        .None => {
+                                            // Try prefix with lib/ or src/
+                                            match by_noext.lookup("lib/${as_path}") {
+                                                .Some(t) => target_opt = .Some(t),
+                                                .None => match by_noext.lookup("src/${as_path}") {
+                                                    .Some(t) => target_opt = .Some(t),
+                                                    .None => {
+                                                        // Last segment unique stem lookup
+                                                        let last_seg = basename_of(as_path)
+                                                        let low_seg = to_lower_ascii(last_seg)
+                                                        if !stem_ambiguous.contains(low_seg) {
+                                                            match by_stem.lookup(low_seg) {
+                                                                .Some(t) => target_opt = .Some(t),
+                                                                .None => {},
+                                                            }
+                                                        }
+                                                    },
+                                                },
+                                            }
                                         },
                                     }
                                 },
-                            }
+                            },
                         },
                     },
                 }
@@ -2313,7 +2736,7 @@ priv fn build_dep_graph(files: Vec<IndexedFile>, detail_blob: [u8]) -> DepGraph 
 
             match target_opt {
                 .Some(t) => {
-                    if t != i && files[i].lang == files[t].lang {
+                    if t != i && langs_compatible(files[i].lang, files[t].lang) {
                         let _ = try {
                             let ce = std.Vec.take(mut callees, i)?
                             push_unique_u64(mut ce, t)
