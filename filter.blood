@@ -5,6 +5,7 @@ namespace bcomp.filter
 
 pub const DEFAULT_THRESHOLD_BYTES: u64 = 600
 pub const DEFAULT_MAX_LINES: u64 = 80
+pub const DEFAULT_MAX_CAPTURE_BYTES: u64 = 33554432 // 32 MiB per stream
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum FilterKind {
@@ -116,6 +117,8 @@ pub struct FilterOptions {
     pub stdout_is_tty: bool = true,
     pub verbatim: bool = false,
     pub as_json: bool = false,
+    pub capture_drained_bytes: u64 = 0,
+    pub capture_omitted_bytes: u64 = 0,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -189,6 +192,8 @@ pub struct RunOptions {
     pub args: Vec<str> = Vec.new(),
     pub boundary: FilterBoundary = FilterBoundary.ToolResult,
     pub verbatim: bool = false,
+    pub force_compress: bool = false,
+    pub max_capture_bytes: u64 = 0,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -3602,7 +3607,13 @@ priv fn compress_mcp(clean_text: str, lines: Vec<str>, max_lines: u64) -> str {
 // Main In-Memory & Disk-Backed Filter Entry Points
 // ============================================================================
 
-priv fn format_footer(raw_tok: u64, out_tok: u64, raw_path: str) -> str {
+priv fn format_footer(
+    raw_tok: u64,
+    out_tok: u64,
+    raw_path: str,
+    capture_drained_bytes: u64,
+    capture_omitted_bytes: u64,
+) -> str {
     let saved_x10: u64 = if raw_tok > 0 && raw_tok >= out_tok {
         ((raw_tok - out_tok) * 1000u64) / raw_tok
     } else {
@@ -3619,6 +3630,13 @@ priv fn format_footer(raw_tok: u64, out_tok: u64, raw_path: str) -> str {
     if !raw_path.is_empty() {
         out.push_str(" | compressed (0600) | raw: ")
         out.push_str(raw_path)
+    }
+    if capture_omitted_bytes > 0 {
+        out.push_str(" | capture-capped: drained ")
+        out.push_str(fmt_u64_commas(capture_drained_bytes))
+        out.push_str("B (omitted ")
+        out.push_str(fmt_u64_commas(capture_omitted_bytes))
+        out.push_str("B)")
     }
     out.push_str("]\n")
     out.to_str() ?? ""
@@ -4898,6 +4916,29 @@ pub fn filter_bytes(
 
     let res = filter_in_memory(raw, opts)
     if !res.compressed {
+        if opts.capture_omitted_bytes > 0 {
+            let out_buf = std.bytes.Bytes.with_capacity(res.output.len() + 128)
+            out_buf.push_bytes(res.output.view_of())
+            if out_buf.len() > 0 && out_buf.view_of()[out_buf.len() - 1] != 10u8 {
+                out_buf.push_byte(10u8)
+            }
+            out_buf.push_str("[bcomp: capture-capped: drained ")
+            out_buf.push_str(fmt_u64_commas(opts.capture_drained_bytes))
+            out_buf.push_str("B (omitted ")
+            out_buf.push_str(fmt_u64_commas(opts.capture_omitted_bytes))
+            out_buf.push_str("B)]\n")
+            let total_bytes = out_buf.len()
+            return FilterResult {
+                output: std.bytes.Bytes.into_vec(move out_buf),
+                kind: res.kind,
+                compressed: false,
+                raw_bytes: res.raw_bytes,
+                out_bytes: total_bytes,
+                raw_tokens: res.raw_tokens,
+                out_tokens: est_tokens(total_bytes),
+                raw_path: "",
+            }
+        }
         return res
     }
 
@@ -4912,7 +4953,13 @@ pub fn filter_bytes(
     if out_buf.len() > 0 && out_buf.view_of()[out_buf.len() - 1] != 10u8 {
         out_buf.push_byte(10u8)
     }
-    let footer = format_footer(res.raw_tokens, res.out_tokens, raw_path)
+    let footer = format_footer(
+        res.raw_tokens,
+        res.out_tokens,
+        raw_path,
+        opts.capture_drained_bytes,
+        opts.capture_omitted_bytes,
+    )
     out_buf.push_str(footer)
 
     let total_bytes = out_buf.len()
@@ -4968,6 +5015,462 @@ priv fn build_cmd_hint(program: str, args: Vec<str>) -> str {
     out.to_str() ?? program.clone()
 }
 
+pub fn argv_requests_machine_output(args: Vec<str>) -> bool {
+    let n = args.len()
+    for i in 0..n {
+        let a = args[i]
+        if a == "--json"
+            || a == "--porcelain"
+            || a.starts_with("--porcelain=")
+            || a == "--format=json"
+            || a == "--output=json"
+        {
+            return true
+        }
+        if (a == "--format" || a == "--output") && i + 1 < n && args[i + 1] == "json" {
+            return true
+        }
+    }
+    false
+}
+
+pub fn is_valid_json_stdout(raw: [u8]) -> bool {
+    let n = raw.len()
+    let start: u64 = 0
+    while start < n && is_ascii_space(raw[start]) {
+        start = start + 1
+    }
+    let end = n
+    while end > start && is_ascii_space(raw[end - 1]) {
+        end = end - 1
+    }
+    if start >= end {
+        return false
+    }
+    let first = raw[start]
+    if first != 123u8 && first != 91u8 {
+        return false
+    }
+    try {
+        let cur = std.json.Cursor.new(raw)
+        cur.skip_value()?
+        cur.at_end()
+    } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+pub fn resolve_max_capture_bytes(explicit_cap: u64) -> u64 needs { std.sys.Env } {
+    if explicit_cap > 0 {
+        return explicit_cap
+    }
+    let raw = std.sys.Env.var("BCOMP_MAX_CAPTURE_BYTES") ?? ""
+    if !raw.is_empty() {
+        let parsed = try {
+            std.num.parse_u64(raw.trim())?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => 0u64
+        }
+        if parsed > 0 {
+            return parsed
+        }
+    }
+    DEFAULT_MAX_CAPTURE_BYTES
+}
+
+pub struct BoundedStreamCapture {
+    pub cap: u64,
+    pub head_cap: u64,
+    pub tail_cap: u64,
+    pub head: std.bytes.Bytes,
+    pub tail: Vec<u8>,
+    pub tail_pos: u64,
+    pub total_bytes: u64,
+    pub truncated: bool,
+}
+
+pub fn bounded_capture_new(cap: u64) -> BoundedStreamCapture {
+    let eff_cap = if cap < 64 { 64u64 } else { cap }
+    let head_cap = eff_cap / 2
+    let tail_cap = eff_cap - head_cap
+    BoundedStreamCapture {
+        cap: eff_cap,
+        head_cap: head_cap,
+        tail_cap: tail_cap,
+        head: std.bytes.Bytes.new(),
+        tail: Vec.new(),
+        tail_pos: 0,
+        total_bytes: 0,
+        truncated: false,
+    }
+}
+
+pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
+    let n = data.len()
+    if n == 0 {
+        return
+    }
+    b.total_bytes = b.total_bytes + n
+    let off: u64 = 0
+    if b.head.len() < b.head_cap {
+        let need = b.head_cap - b.head.len()
+        let take = if n < need { n } else { need }
+        b.head.push_bytes(data[0..take])
+        off = take
+    }
+    if off >= n {
+        return
+    }
+    let rem_len = n - off
+    if b.tail_cap == 0 {
+        b.truncated = true
+        return
+    }
+    if rem_len >= b.tail_cap {
+        if b.tail.len() > 0 || rem_len > b.tail_cap {
+            b.truncated = true
+        }
+        let start = n - b.tail_cap
+        b.tail.clear()
+        let j = start
+        while j < n {
+            b.tail.push(data[j])
+            j = j + 1
+        }
+        b.tail_pos = 0
+        return
+    }
+    let idx = off
+    while idx < n && b.tail.len() < b.tail_cap {
+        b.tail.push(data[idx])
+        idx = idx + 1
+    }
+    if idx < n {
+        b.truncated = true
+        while idx < n {
+            b.tail[b.tail_pos] = data[idx]
+            b.tail_pos = b.tail_pos + 1
+            if b.tail_pos >= b.tail_cap {
+                b.tail_pos = 0
+            }
+            idx = idx + 1
+        }
+    }
+}
+
+pub fn bounded_capture_omitted_bytes(b: BoundedStreamCapture) -> u64 {
+    if !b.truncated {
+        return 0u64
+    }
+    let kept = b.head.len() + b.tail.len()
+    if b.total_bytes > kept { b.total_bytes - kept } else { 0u64 }
+}
+
+pub fn bounded_capture_assemble(b: BoundedStreamCapture) -> Vec<u8> {
+    if !b.truncated {
+        let out = std.bytes.Bytes.with_capacity(b.head.len() + b.tail.len())
+        out.push_bytes(b.head.view_of())
+        out.push_bytes(b.tail.view_of())
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    let omitted = bounded_capture_omitted_bytes(b)
+    let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(b.total_bytes)} bytes total, omitted ${fmt_u64_commas(omitted)} middle bytes (cap: ${fmt_u64_commas(b.cap)} bytes) ...]\n"
+    let out = std.bytes.Bytes.with_capacity(b.head.len() + b.tail.len() + notice.len())
+    out.push_bytes(b.head.view_of())
+    out.push_str(notice)
+    let tlen = b.tail.len()
+    let tview = b.tail.view_of()
+    if b.tail_pos < tlen {
+        out.push_bytes(tview[b.tail_pos..tlen])
+    }
+    if b.tail_pos > 0 {
+        let end = if b.tail_pos < tlen { b.tail_pos } else { tlen }
+        out.push_bytes(tview[0..end])
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub struct WrappedRunResult {
+    pub exit_code: u8,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub bypassed: bool,
+    pub stdout_drained_bytes: u64,
+    pub stdout_omitted_bytes: u64,
+    pub stderr_drained_bytes: u64,
+    pub stderr_omitted_bytes: u64,
+    pub raw_path: str,
+    pub spawn_error: str,
+}
+
+priv struct CapturedChildOutput {
+    pub status: std.sys.Exit,
+    pub stdout: BoundedStreamCapture,
+    pub stderr: BoundedStreamCapture,
+}
+
+priv fn spawn_and_drain_bounded(
+    cmd: std.sys.Command,
+    max_cap: u64,
+) -> CapturedChildOutput needs { std.sys.Process } fails { std.sys.IoError } {
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Inherit,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        own_group: false,
+        reset_sigpipe: true,
+        detached: false,
+    }
+    let child = std.sys.spawn_io(cmd, spawn_opts)?
+    let out_cap = bounded_capture_new(max_cap)
+    let err_cap = bounded_capture_new(max_cap)
+    let chunk = std.bytes.Bytes.with_capacity(65536)
+    let stdout_open = true
+    let stderr_open = true
+
+    while stdout_open || stderr_open {
+        if stdout_open && stderr_open {
+            let got_any = false
+            chunk.clear()
+            let r_out = try {
+                let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0u64)?
+                if n == 0 {
+                    stdout_open = false
+                } else {
+                    bounded_capture_push(mut out_cap, chunk.view_of())
+                    got_any = true
+                }
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .TimedOut) {
+                        stdout_open = false
+                    }
+                    false
+                }
+            }
+            let _ = r_out
+
+            chunk.clear()
+            let r_err = try {
+                let n = std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0u64)?
+                if n == 0 {
+                    stderr_open = false
+                } else {
+                    bounded_capture_push(mut err_cap, chunk.view_of())
+                    got_any = true
+                }
+                true
+            } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .TimedOut) {
+                        stderr_open = false
+                    }
+                    false
+                }
+            }
+            let _ = r_err
+
+            if !got_any && stdout_open && stderr_open {
+                chunk.clear()
+                let _ = try {
+                    let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, 10000000u64)?
+                    if n == 0 {
+                        stdout_open = false
+                    } else {
+                        bounded_capture_push(mut out_cap, chunk.view_of())
+                    }
+                    true
+                } catch {
+                    std.sys.IoError { kind, .. } => {
+                        if !(kind is .TimedOut) {
+                            stdout_open = false
+                        }
+                        false
+                    }
+                }
+            }
+        } else if stdout_open {
+            chunk.clear()
+            let _ = try {
+                let n = std.sys.IoChild.read_stdout_some(mut child, mut chunk)?
+                if n == 0 {
+                    stdout_open = false
+                } else {
+                    bounded_capture_push(mut out_cap, chunk.view_of())
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    stdout_open = false
+                    false
+                }
+            }
+        } else {
+            chunk.clear()
+            let _ = try {
+                let n = std.sys.IoChild.read_stderr_some(mut child, mut chunk)?
+                if n == 0 {
+                    stderr_open = false
+                } else {
+                    bounded_capture_push(mut err_cap, chunk.view_of())
+                }
+                true
+            } catch {
+                std.sys.IoError { .. } => {
+                    stderr_open = false
+                    false
+                }
+            }
+        }
+    }
+
+    let status = std.sys.IoChild.wait(move child)?
+    CapturedChildOutput {
+        status: status,
+        stdout: move out_cap,
+        stderr: move err_cap,
+    }
+}
+
+pub fn run_wrapped_command_captured(
+    opts: RunOptions,
+    stdout_is_tty: bool,
+) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if opts.program.is_empty() {
+        return WrappedRunResult {
+            exit_code: 1u8,
+            stdout: Vec.new(),
+            stderr: Vec.new(),
+            bypassed: true,
+            stdout_drained_bytes: 0,
+            stdout_omitted_bytes: 0,
+            stderr_drained_bytes: 0,
+            stderr_omitted_bytes: 0,
+            raw_path: "",
+            spawn_error: "bcomp run: missing command (usage: bcomp run -- <cmd> [args...])",
+        }
+    }
+
+    let cmd = std.sys.command(opts.program)
+    for i in 0..opts.args.len() {
+        std.sys.arg(mut cmd, opts.args[i])
+    }
+
+    let max_cap = resolve_max_capture_bytes(opts.max_capture_bytes)
+    let captured = try {
+        spawn_and_drain_bounded(cmd, max_cap)?
+    } catch {
+        std.sys.IoError { kind, path, .. } => {
+            let code = match kind {
+                .NotFound => 127u8,
+                .Denied => 126u8,
+                _ => 1u8,
+            }
+            return WrappedRunResult {
+                exit_code: code,
+                stdout: Vec.new(),
+                stderr: Vec.new(),
+                bypassed: true,
+                stdout_drained_bytes: 0,
+                stdout_omitted_bytes: 0,
+                stderr_drained_bytes: 0,
+                stderr_omitted_bytes: 0,
+                raw_path: "",
+                spawn_error: "bcomp run: failed to execute '${path}': ${std.sys.IoKind.message(kind)}",
+            }
+        }
+    }
+
+    let exit_code = exit_status_to_code(captured.status)
+    let out_drained = captured.stdout.total_bytes
+    let out_omitted = bounded_capture_omitted_bytes(captured.stdout)
+    let err_drained = captured.stderr.total_bytes
+    let err_omitted = bounded_capture_omitted_bytes(captured.stderr)
+    let out_truncated = captured.stdout.truncated
+    let raw_stdout = bounded_capture_assemble(captured.stdout)
+    let raw_stderr = bounded_capture_assemble(captured.stderr)
+
+    let env_boundary = std.sys.Env.var("BCOMP_BOUNDARY") ?? ""
+    let compress_here = !is_bcomp_off()
+        && !opts.verbatim
+        && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
+
+    let auto_bypass = !opts.force_compress
+        && (argv_requests_machine_output(opts.args)
+            || (!out_truncated && is_valid_json_stdout(raw_stdout.view_of())))
+
+    if !compress_here || auto_bypass {
+        return WrappedRunResult {
+            exit_code: exit_code,
+            stdout: move raw_stdout,
+            stderr: move raw_stderr,
+            bypassed: true,
+            stdout_drained_bytes: out_drained,
+            stdout_omitted_bytes: out_omitted,
+            stderr_drained_bytes: err_drained,
+            stderr_omitted_bytes: err_omitted,
+            raw_path: "",
+            spawn_error: "",
+        }
+    }
+
+    let hint = build_cmd_hint(opts.program, opts.args)
+    let out_final: Vec<u8> = Vec.new()
+    let saved_raw_path: str = ""
+    if !raw_stdout.is_empty() {
+        let fopts_out = FilterOptions {
+            kind: opts.kind,
+            max_lines: opts.max_lines,
+            save_raw_dir: opts.save_raw_dir.clone(),
+            cmd_hint: hint.clone(),
+            save_raw: true,
+            boundary: FilterBoundary.ToolResult,
+            stdout_is_tty: stdout_is_tty,
+            verbatim: opts.verbatim,
+            capture_drained_bytes: out_drained,
+            capture_omitted_bytes: out_omitted,
+        }
+        let filtered_out = filter_bytes(raw_stdout.view_of(), fopts_out)
+        saved_raw_path = filtered_out.raw_path.clone()
+        out_final = filtered_out.output
+    }
+
+    let err_final: Vec<u8> = Vec.new()
+    if !raw_stderr.is_empty() {
+        let fopts_err = FilterOptions {
+            kind: opts.kind,
+            max_lines: opts.max_lines,
+            save_raw_dir: opts.save_raw_dir.clone(),
+            cmd_hint: move hint,
+            save_raw: true,
+            boundary: FilterBoundary.ToolResult,
+            stdout_is_tty: stdout_is_tty,
+            verbatim: opts.verbatim,
+            capture_drained_bytes: err_drained,
+            capture_omitted_bytes: err_omitted,
+        }
+        let filtered_err = filter_bytes(raw_stderr.view_of(), fopts_err)
+        if saved_raw_path.is_empty() && !filtered_err.raw_path.is_empty() {
+            saved_raw_path = filtered_err.raw_path.clone()
+        }
+        err_final = filtered_err.output
+    }
+
+    WrappedRunResult {
+        exit_code: exit_code,
+        stdout: move out_final,
+        stderr: move err_final,
+        bypassed: false,
+        stdout_drained_bytes: out_drained,
+        stdout_omitted_bytes: out_omitted,
+        stderr_drained_bytes: err_drained,
+        stderr_omitted_bytes: err_omitted,
+        raw_path: move saved_raw_path,
+        spawn_error: "",
+    }
+}
+
 pub fn run_wrapped_command(
     opts: RunOptions,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
@@ -4976,20 +5479,20 @@ pub fn run_wrapped_command(
         return 1u8
     }
 
-    let cmd = std.sys.command(opts.program)
-    for i in 0..opts.args.len() {
-        std.sys.arg(mut cmd, opts.args[i])
-    }
-
     let stdout_is_tty = std.sys.Stdio.is_tty(1i32)
     let env_boundary = std.sys.Env.var("BCOMP_BOUNDARY") ?? ""
     let compress_here = !is_bcomp_off()
         && !opts.verbatim
         && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
+    let argv_bypass = !opts.force_compress && argv_requests_machine_output(opts.args)
 
-    // BCOMP_OFF=1, --verbatim, or piped downstream (not at final LLM tool-result boundary):
-    // inherit stdio directly so pipes to `jq`, `git apply`, Python, etc. are NEVER mangled.
-    if !compress_here {
+    // BCOMP_OFF=1, --verbatim, piped downstream, or explicit --json/--porcelain/--format=json/--output=json:
+    // inherit stdio directly so machine-readable streams are 100% verbatim with zero overhead.
+    if !compress_here || argv_bypass {
+        let cmd = std.sys.command(opts.program)
+        for i in 0..opts.args.len() {
+            std.sys.arg(mut cmd, opts.args[i])
+        }
         cmd.stdout = std.sys.Stream.Inherit
         cmd.stderr = std.sys.Stream.Inherit
         let out_res = try {
@@ -5007,50 +5510,30 @@ pub fn run_wrapped_command(
         return exit_status_to_code(out_res.status)
     }
 
-    // Capture combined stdout + stderr in chronological order
-    cmd.stdout = std.sys.Stream.Capture
-    cmd.stderr = std.sys.Stream.MergeStdout
-
-    let captured = try {
-        std.sys.run_bytes(cmd, 0)?
-    } catch {
-        std.sys.IoError { kind, path, .. } => {
-            std.sys.Stdio.eprintln("bcomp run: failed to execute '${path}': ${std.sys.IoKind.message(kind)}")
-            return match kind {
-                .NotFound => 127u8,
-                .Denied => 126u8,
-                _ => 1u8,
+    let res = run_wrapped_command_captured(opts, stdout_is_tty)
+    if !res.spawn_error.is_empty() {
+        std.sys.Stdio.eprintln(res.spawn_error)
+        return res.exit_code
+    }
+    if !res.stdout.is_empty() {
+        try {
+            std.sys.Stdio.write_out(res.stdout.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bcomp run: write failed: $e")
             }
         }
     }
-
-    let raw_buf = std.bytes.Bytes.with_capacity(captured.stdout.len() + captured.stderr.len())
-    raw_buf.push_bytes(captured.stdout.view_of())
-    if !captured.stderr.is_empty() {
-        raw_buf.push_bytes(captured.stderr.view_of())
-    }
-
-    let hint = build_cmd_hint(opts.program, opts.args)
-    let fopts = FilterOptions {
-        kind: opts.kind,
-        max_lines: opts.max_lines,
-        save_raw_dir: opts.save_raw_dir.clone(),
-        cmd_hint: move hint,
-        save_raw: true,
-        boundary: FilterBoundary.ToolResult,
-        stdout_is_tty: stdout_is_tty,
-        verbatim: opts.verbatim,
-    }
-    let filtered = filter_bytes(raw_buf.view_of(), fopts)
-    try {
-        std.sys.Stdio.write_out(filtered.output.view_of())?
-    } catch {
-        e => {
-            std.sys.Stdio.eprintln("bcomp run: write failed: $e")
+    if !res.stderr.is_empty() {
+        try {
+            std.sys.Stdio.write_err_bytes(res.stderr.view_of())?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("bcomp run: stderr write failed: $e")
+            }
         }
     }
-
-    exit_status_to_code(captured.status)
+    res.exit_code
 }
 
 // ============================================================================

@@ -81,6 +81,27 @@ test "torture_12_turn0_export_roundtrip_passes" {
     }
 }
 
+test "torture_13_json_and_porcelain_auto_bypass_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_13_json_and_porcelain_auto_bypass()
+        assert(r.passed)
+    }
+}
+
+test "torture_14_readonly_tmpdir_degradation_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_14_readonly_tmpdir_degradation()
+        assert(r.passed)
+    }
+}
+
+test "torture_15_bounded_capture_cap_and_drain_passes" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_15_bounded_capture_cap_and_drain()
+        assert(r.passed)
+    }
+}
+
 test "codex_exec_envelope_unwrapping_and_redaction_preserves_normal_errors" {
     // Codex JS-REPL JSON envelope unwraps and classifies as Json
     let jb = std.bytes.Bytes.new()

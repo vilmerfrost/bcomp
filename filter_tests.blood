@@ -680,3 +680,78 @@ test "cli_filter_json_flag_and_structured_json_output" {
     assert(decoded.output.contains("AssertionError: 1 != 2"))
     assert(decoded.elapsed_ms >= 0.0)
 }
+
+test "argv_machine_output_and_valid_json_stdout_helpers" {
+    let a1: Vec<str> = ["status", "--porcelain"]
+    assert(argv_requests_machine_output(a1))
+    let a2: Vec<str> = ["list", "--json"]
+    assert(argv_requests_machine_output(a2))
+    let a3: Vec<str> = ["info", "--format=json"]
+    assert(argv_requests_machine_output(a3))
+    let a4: Vec<str> = ["info", "--output=json"]
+    assert(argv_requests_machine_output(a4))
+    let a5: Vec<str> = ["info", "--format", "json"]
+    assert(argv_requests_machine_output(a5))
+    let a6: Vec<str> = ["status", "--porcelain=v2"]
+    assert(argv_requests_machine_output(a6))
+    let a7: Vec<str> = ["test", "-v"]
+    assert(!argv_requests_machine_output(a7))
+
+    assert(is_valid_json_stdout(std.bytes.of_str("  {\"ok\":true,\"n\":42}\n").view_of()))
+    assert(is_valid_json_stdout(std.bytes.of_str("[1, 2, 3]").view_of()))
+    assert(!is_valid_json_stdout(std.bytes.of_str("{\"a\":1}\n{\"b\":2}\n").view_of()))
+    assert(!is_valid_json_stdout(std.bytes.of_str("{not valid json}").view_of()))
+    assert(!is_valid_json_stdout(std.bytes.of_str("plain text output\n").view_of()))
+}
+
+test "bounded_stream_capture_head_tail_window_and_omitted_count" {
+    let cap = bounded_capture_new(100)
+    // Exact fit without truncation
+    bounded_capture_push(mut cap, std.bytes.of_str("hello world").view_of())
+    assert(!cap.truncated)
+    assert(cap.total_bytes == 11)
+    assert(bounded_capture_omitted_bytes(cap) == 0)
+    let small_out = std.text.from_utf8_lossy(bounded_capture_assemble(cap).view_of())
+    assert(small_out == "hello world")
+
+    // Overflow past 100B cap (50B head + 50B rolling tail)
+    let big = bounded_capture_new(100)
+    let b = std.bytes.Bytes.new()
+    b.push_str("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ__")
+    for i in 0..30 {
+        b.push_str("middle_chunk_")
+        b.push_u64(i)
+        b.push_byte(10u8)
+    }
+    b.push_str("__TAIL_END_0123456789_ZYXWVUTSRQPONMLKJIHGFEDCBA!!")
+    let raw = std.bytes.Bytes.into_vec(move b)
+    // Feed in small irregular slices to exercise ring wrap
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let step: u64 = 17
+        let end = if pos + step < raw.len() { pos + step } else { raw.len() }
+        bounded_capture_push(mut big, raw.view_of()[pos..end])
+        pos = end
+    }
+    assert(big.truncated)
+    assert(big.total_bytes == raw.len())
+    assert(big.head.len() == 50)
+    assert(big.tail.len() == 50)
+    assert(bounded_capture_omitted_bytes(big) == raw.len() - 100)
+    let assembled = std.text.from_utf8_lossy(bounded_capture_assemble(big).view_of())
+    assert(assembled.contains("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ__"))
+    assert(assembled.contains("__TAIL_END_0123456789_ZYXWVUTSRQPONMLKJIHGFEDCBA!!"))
+    assert(assembled.contains("bcomp capture cap reached"))
+}
+
+test "cli_run_force_compress_and_max_capture_bytes_flags" {
+    let args: Vec<str> = ["run", "--force-compress", "--max-capture-bytes", "8192", "--", "echo", "ok"]
+    match bcomp.parse_cli_args(args) {
+        .Run { opts } => {
+            assert(opts.force_compress)
+            assert(opts.max_capture_bytes == 8192)
+            assert(opts.program == "echo")
+        },
+        _ => assert(false),
+    }
+}

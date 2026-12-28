@@ -22,6 +22,7 @@ pub enum TortureSuiteMode {
     Round1,
     Round2,
     Round3,
+    Round4,
     All,
 }
 
@@ -1873,6 +1874,208 @@ pub fn run_round3_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
     build_torture_report(move cases)
 }
 
+// ============================================================================
+// Torture 13: `bcomp run` auto-bypass for --json / --porcelain & valid JSON stdout
+// ============================================================================
+
+pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work_dir = make_work_dir("t13-json-bypass")
+    defer cleanup_dir(work_dir)
+
+    // 13a. Valid JSON stdout (> 600B, NO --json flag in argv) + stderr warning + exit code 3:
+    // must bypass compression, emit 100% verbatim parseable JSON with zero `[bcomp:` footer,
+    // preserve stderr, and preserve exit code 3.
+    let script = "printf '{\"status\":\"ok\",\"items\":['; i=0; while [ $$i -lt 50 ]; do if [ $$i -gt 0 ]; then printf ','; fi; printf '{\"id\":%d,\"label\":\"row_%d\"}' $$i $$i; i=$$((i+1)); done; printf ']}\\n'; echo 'stderr-notice-ok' >&2; exit 3"
+    let args1: Vec<str> = ["-c", script.clone()]
+    let r1 = bcomp.filter.run_wrapped_command_captured(
+        bcomp.filter.RunOptions {
+            save_raw_dir: work_dir.clone(),
+            program: "/bin/sh",
+            args: move args1,
+        },
+        false,
+    )
+    let out1 = std.text.from_utf8_lossy(r1.stdout.view_of())
+    let err1 = std.text.from_utf8_lossy(r1.stderr.view_of())
+    let valid_json = try {
+        let doc = std.json.decode<std.json.Value>(out1)?
+        match doc.get_view("items") {
+            .Some(v) => v.len() == 50,
+            .None => false,
+        }
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !r1.bypassed || r1.exit_code != 3u8 || out1.contains("[bcomp:") || !valid_json || !err1.contains("stderr-notice-ok") {
+        return TortureCaseResult {
+            id: 13,
+            name: "json_and_porcelain_auto_bypass",
+            passed: false,
+            detail: "Valid JSON stdout auto-bypass failed (bypassed=${r1.bypassed}, code=${r1.exit_code}, valid_json=${valid_json})",
+        }
+    }
+
+    // 13b. Explicit --json / --porcelain / --format=json / --output=json argv triggers auto-bypass
+    let a_json: Vec<str> = ["-c", "i=0; while [ $$i -lt 40 ]; do echo \"line $$i --json\"; i=$$((i+1)); done", "--", "--json"]
+    let r2 = bcomp.filter.run_wrapped_command_captured(
+        bcomp.filter.RunOptions {
+            save_raw_dir: work_dir.clone(),
+            program: "/bin/sh",
+            args: move a_json,
+        },
+        false,
+    )
+    let out2 = std.text.from_utf8_lossy(r2.stdout.view_of())
+    if !r2.bypassed || r2.exit_code != 0u8 || out2.contains("[bcomp:") || !out2.contains("line 39 --json") {
+        return TortureCaseResult {
+            id: 13,
+            name: "json_and_porcelain_auto_bypass",
+            passed: false,
+            detail: "Argv --json auto-bypass failed (bypassed=${r2.bypassed}, code=${r2.exit_code})",
+        }
+    }
+
+    // 13c. --force-compress overrides auto-bypass and compresses valid JSON stdout
+    let args3: Vec<str> = ["-c", script]
+    let r3 = bcomp.filter.run_wrapped_command_captured(
+        bcomp.filter.RunOptions {
+            save_raw_dir: work_dir.clone(),
+            program: "/bin/sh",
+            args: move args3,
+            force_compress: true,
+        },
+        false,
+    )
+    let out3 = std.text.from_utf8_lossy(r3.stdout.view_of())
+    if r3.bypassed || r3.exit_code != 3u8 || !out3.contains("[bcomp:") {
+        return TortureCaseResult {
+            id: 13,
+            name: "json_and_porcelain_auto_bypass",
+            passed: false,
+            detail: "--force-compress failed to override JSON auto-bypass",
+        }
+    }
+
+    TortureCaseResult {
+        id: 13,
+        name: "json_and_porcelain_auto_bypass",
+        passed: true,
+        detail: "Valid JSON stdout (50 items) & --json/--porcelain argv pass 100% verbatim with stderr + exit code intact; --force-compress compresses",
+    }
+}
+
+// ============================================================================
+// Torture 14: Read-only TMPDIR / save-raw-dir silent degradation
+// ============================================================================
+
+pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work_dir = make_work_dir("t14-ro-tmpdir")
+    let ro_dir = std.path.join(work_dir, "ro-tmp")
+    let _ = try { std.sys.Fs.make_dir_all(ro_dir)?; true } catch { std.sys.IoError { .. } => false }
+
+    // chmod 0555 on ro_dir
+    let chmod_ro = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod_ro, "0555")
+    std.sys.arg(mut chmod_ro, ro_dir)
+    let _ = try { std.sys.Process.run_status(chmod_ro)?; true } catch { std.sys.IoError { .. } => false }
+
+    // Run wrapped command with save_raw_dir pointing inside read-only TMPDIR (cannot create subdir or write file)
+    let raw_target = std.path.join(ro_dir, "bcomp-raw")
+    let args: Vec<str> = ["-c", "i=0; while [ $$i -lt 50 ]; do echo \"test suite.case_$$i ... ok\"; i=$$((i+1)); done; echo 'test result: ok. 50 passed; 0 failed'; exit 7"]
+    let res = bcomp.filter.run_wrapped_command_captured(
+        bcomp.filter.RunOptions {
+            save_raw_dir: raw_target,
+            program: "/bin/sh",
+            args: move args,
+        },
+        false,
+    )
+
+    // Restore writable permissions before cleanup
+    let chmod_rw = std.sys.command("/bin/chmod")
+    std.sys.arg(mut chmod_rw, "0755")
+    std.sys.arg(mut chmod_rw, ro_dir)
+    let _ = try { std.sys.Process.run_status(chmod_rw)?; true } catch { std.sys.IoError { .. } => false }
+    cleanup_dir(work_dir)
+
+    let out = std.text.from_utf8_lossy(res.stdout.view_of())
+    let err = std.text.from_utf8_lossy(res.stderr.view_of())
+    if res.exit_code != 7u8
+        || !res.raw_path.is_empty()
+        || !out.contains("[bcomp:")
+        || out.contains("raw:")
+        || !err.is_empty()
+    {
+        return TortureCaseResult {
+            id: 14,
+            name: "readonly_tmpdir_degradation",
+            passed: false,
+            detail: "Read-only TMPDIR degradation failed (code=${res.exit_code}, raw_path='${res.raw_path}', err='${err}')",
+        }
+    }
+
+    TortureCaseResult {
+        id: 14,
+        name: "readonly_tmpdir_degradation",
+        passed: true,
+        detail: "Read-only 0555 TMPDIR degraded silently: exit code 7 preserved, compressed output emitted, raw: omitted, 0 stderr noise",
+    }
+}
+
+// ============================================================================
+// Torture 15: Bounded in-RAM capture cap + clean child pipe drain (no hang / no SIGPIPE)
+// ============================================================================
+
+pub fn run_torture_15_bounded_capture_cap_and_drain() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work_dir = make_work_dir("t15-capture-cap")
+    defer cleanup_dir(work_dir)
+
+    // Emit ~128 KiB of deterministic output with HEAD_SENTINEL at start and TAIL_SENTINEL at end,
+    // under a 4096-byte capture cap. Child must finish cleanly with exit code 9 (no hang, no SIGPIPE).
+    let script = "echo 'HEAD_SENTINEL_0001'; i=0; while [ $$i -lt 2000 ]; do echo \"filler_line_$${i}_0123456789abcdefghijklmnopqrstuvwxyz0123456789\"; i=$$((i+1)); done; echo 'TAIL_SENTINEL_9999'; exit 9"
+    let args: Vec<str> = ["-c", script]
+    let res = bcomp.filter.run_wrapped_command_captured(
+        bcomp.filter.RunOptions {
+            save_raw_dir: work_dir.clone(),
+            program: "/bin/sh",
+            args: move args,
+            max_capture_bytes: 4096,
+        },
+        false,
+    )
+
+    let out = std.text.from_utf8_lossy(res.stdout.view_of())
+    if res.exit_code != 9u8
+        || res.stdout_drained_bytes < 100000
+        || res.stdout_omitted_bytes == 0
+        || !out.contains("HEAD_SENTINEL_0001")
+        || !out.contains("TAIL_SENTINEL_9999")
+        || !out.contains("capture-capped: drained")
+    {
+        return TortureCaseResult {
+            id: 15,
+            name: "bounded_capture_cap_and_drain",
+            passed: false,
+            detail: "Bounded capture cap failed (code=${res.exit_code}, drained=${res.stdout_drained_bytes}, omitted=${res.stdout_omitted_bytes})",
+        }
+    }
+
+    TortureCaseResult {
+        id: 15,
+        name: "bounded_capture_cap_and_drain",
+        passed: true,
+        detail: "Drained ${res.stdout_drained_bytes}B under 4096B cap (omitted ${res.stdout_omitted_bytes}B), kept head+tail sentinels, exit code 9 intact",
+    }
+}
+
+pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let cases: Vec<TortureCaseResult> = Vec.new()
+    cases.push(run_torture_13_json_and_porcelain_auto_bypass())
+    cases.push(run_torture_14_readonly_tmpdir_degradation())
+    cases.push(run_torture_15_bounded_capture_cap_and_drain())
+    build_torture_report(move cases)
+}
+
 pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let cases: Vec<TortureCaseResult> = Vec.new()
     cases.push(run_torture_1_pipeline_boundary())
@@ -1887,6 +2090,9 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_10_snapshot_and_search_zero_drop())
     cases.push(run_torture_11_giant_mcp_thread_read_and_0600())
     cases.push(run_torture_12_turn0_export_roundtrip())
+    cases.push(run_torture_13_json_and_porcelain_auto_bypass())
+    cases.push(run_torture_14_readonly_tmpdir_degradation())
+    cases.push(run_torture_15_bounded_capture_cap_and_drain())
     build_torture_report(move cases)
 }
 
@@ -1895,6 +2101,7 @@ pub fn run_torture_suite(mode: TortureSuiteMode) -> TortureReport needs { std.sy
         .Round1 => run_round1_torture_checks(),
         .Round2 => run_round2_torture_checks(),
         .Round3 => run_round3_torture_checks(),
+        .Round4 => run_round4_torture_checks(),
         .All => run_all_torture_checks(),
     }
 }
