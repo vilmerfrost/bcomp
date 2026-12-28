@@ -4282,6 +4282,14 @@ priv fn find_subslice_ascii(raw: [u8], from: u64, limit: u64, needle: str) -> Op
 }
 
 pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
+    redact_secrets_inner(raw, true)
+}
+
+pub fn redact_tokens(raw: [u8]) -> Vec<u8> {
+    redact_secrets_inner(raw, false)
+}
+
+priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
@@ -4399,7 +4407,7 @@ pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
         }
 
         // 6. Key-value secrets (`password=...`, `secret=...`, `API_KEY=...`, `*_API_KEY=...`, `"password": "..."`)
-        let kv_boundary = prev_ok || raw[i - 1] == 95u8 // allow `FOO_API_KEY=...` after '_'
+        let kv_boundary = include_kv && (prev_ok || raw[i - 1] == 95u8) // allow `FOO_API_KEY=...` after '_'
         if kv_boundary {
             let klen = match_kv_secret_key_len(raw, i, n)
             if klen > 0 {
@@ -4654,6 +4662,27 @@ priv fn prepend_codex_header(status_header: str, move body: str) -> str {
     "${status_header}\n${body}"
 }
 
+priv fn finalize_non_verbatim(
+    bytes: [u8],
+    kind: FilterKind,
+    compressed: bool,
+    raw_len: u64,
+    raw_tok: u64,
+) -> FilterResult {
+    let safe = redact_tokens(bytes)
+    let safe_len = safe.len()
+    FilterResult {
+        output: move safe,
+        kind: kind,
+        compressed: compressed,
+        raw_bytes: raw_len,
+        out_bytes: safe_len,
+        raw_tokens: raw_tok,
+        out_tokens: est_tokens(safe_len),
+        raw_path: "",
+    }
+}
+
 pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     let raw_len = raw.len()
     let raw_tok = est_tokens(raw_len)
@@ -4688,16 +4717,7 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         } else {
             opts.kind
         }
-        return FilterResult {
-            output: clone_slice_to_vec(raw),
-            kind: detected,
-            compressed: false,
-            raw_bytes: raw_len,
-            out_bytes: raw_len,
-            raw_tokens: raw_tok,
-            out_tokens: raw_tok,
-            raw_path: "",
-        }
+        return finalize_non_verbatim(raw, detected, false, raw_len, raw_tok)
     }
 
     // Unwrap Codex `exec` wrapper envelope (if present) so inner stdout/stderr is classified accurately
@@ -4775,16 +4795,7 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     // Exact-context edit-target heuristic: pass through verbatim when reading a source file
     // or a single non-lockfile git diff target in Auto mode.
     if (opts.kind is .Auto) && !env.unwrapped && is_edit_target_passthrough(opts.cmd_hint, kind, lines) {
-        return FilterResult {
-            output: clone_slice_to_vec(raw),
-            kind: kind,
-            compressed: false,
-            raw_bytes: raw_len,
-            out_bytes: raw_len,
-            raw_tokens: raw_tok,
-            out_tokens: raw_tok,
-            raw_path: "",
-        }
+        return finalize_non_verbatim(raw, kind, false, raw_len, raw_tok)
     }
 
     let inner_compressed = match kind {
@@ -4811,41 +4822,14 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     // however if raw contained invalid UTF-8 or raw binary control bytes, return sanitized valid UTF-8.
     if comp_len >= raw_len {
         if is_valid_utf8_no_ctrl(raw) {
-            return FilterResult {
-                output: clone_slice_to_vec(raw),
-                kind: kind,
-                compressed: false,
-                raw_bytes: raw_len,
-                out_bytes: raw_len,
-                raw_tokens: raw_tok,
-                out_tokens: raw_tok,
-                raw_path: "",
-            }
+            return finalize_non_verbatim(raw, kind, false, raw_len, raw_tok)
         }
-        let safe_len = clean_str.len()
-        return FilterResult {
-            output: std.bytes.of_str(clean_str),
-            kind: kind,
-            compressed: false,
-            raw_bytes: raw_len,
-            out_bytes: safe_len,
-            raw_tokens: raw_tok,
-            out_tokens: est_tokens(safe_len),
-            raw_path: "",
-        }
+        let clean_bytes = std.bytes.of_str(clean_str)
+        return finalize_non_verbatim(clean_bytes.view_of(), kind, false, raw_len, raw_tok)
     }
 
-    let out_tok = est_tokens(comp_len)
-    FilterResult {
-        output: std.bytes.of_str(compressed_str),
-        kind: kind,
-        compressed: true,
-        raw_bytes: raw_len,
-        out_bytes: comp_len,
-        raw_tokens: raw_tok,
-        out_tokens: out_tok,
-        raw_path: "",
-    }
+    let comp_bytes = std.bytes.of_str(compressed_str)
+    finalize_non_verbatim(comp_bytes.view_of(), kind, true, raw_len, raw_tok)
 }
 
 pub fn is_bcomp_off() -> bool needs { std.sys.Env } {

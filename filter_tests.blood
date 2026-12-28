@@ -763,3 +763,19 @@ test "ndjson needs two complete object or array records" {
     assert !is_ndjson_stdout(std.bytes.of_str("{}\n[] extra"))
     assert !is_ndjson_stdout(std.bytes.of_str("{}\n42"))
 }
+
+test "short non-verbatim stdout redacts unlabelled tokens" {
+    let gh = "ghp_SyntheticShortToken0123456789abcd"
+    let sk = "sk-proj-SyntheticApiKeyValue0123456789abcd"
+    let raw = std.bytes.of_str("err: $gh and $sk\n")
+    let res = bcomp.filter.filter_in_memory(raw.view_of(), bcomp.filter.FilterOptions { cmd_hint: "pytest" })
+    let out = std.text.from_utf8_lossy(res.output.view_of())
+    assert(!out.contains(gh))
+    assert(!out.contains(sk))
+    assert(out.contains("[REDACTED:github_token]"))
+    assert(out.contains("[REDACTED:api_key]"))
+
+    let verb = bcomp.filter.filter_in_memory(raw.view_of(), bcomp.filter.FilterOptions { verbatim: true })
+    let verb_out = std.text.from_utf8_lossy(verb.output.view_of())
+    assert(verb_out.contains(gh))
+}
