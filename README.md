@@ -37,9 +37,9 @@ bcomp run --kind docker -- docker compose logs
 bcomp run --kind blood -- blood test
 ```
 
-Both `filter` and `run` detect these formats. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists up to three sample locations. CI removes job and timestamp prefixes. Compose and PostgreSQL keep SQLSTATE codes and crash details. Blood keeps spans, notes, hints and failures.
+Both `filter` and `run` detect these formats. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists up to three sample locations. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
 
-The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Machine-output bypasses and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
+The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Unmatched diagnostics on either stream count as new failures. The delta footer points to the redacted raw log for both streams when the write succeeds. Machine-output bypasses and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
 
 ## Read definitions by range
 

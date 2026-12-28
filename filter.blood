@@ -5458,10 +5458,19 @@ pub fn run_wrapped_command_captured(
     // Machine output and incomplete captures must never enter session storage.
     if !opts.session.is_empty() && out_omitted == 0 && err_omitted == 0 && !raw_stderr.contains(0u8) {
         if session_delta(std.sys.temp_dir(), opts.session, raw_stdout.view_of(), raw_stderr.view_of(), exit_code) is .Some((out, err)) {
+            // Keep both streams in one redacted raw log for this delta.
+            let raw = std.bytes.Bytes.new()
+            raw.push_bytes(raw_stdout.view_of())
+            if !raw_stdout.is_empty() && !raw_stderr.is_empty() && raw_stdout[raw_stdout.len() - 1] != 10u8 { raw.push_byte(10u8) }
+            raw.push_bytes(raw_stderr.view_of())
+            let path = save_raw_output(raw.view_of(), opts.save_raw_dir, opts.kind)
+            let delta = std.bytes.Bytes.new()
+            delta.push_bytes(out.view_of())
+            if !path.is_empty() { delta.push_str("[bcomp raw: $path]\n") }
             return WrappedRunResult {
-                exit_code, stdout: out, stderr: err, bypassed: false,
+                exit_code, stdout: std.bytes.Bytes.into_vec(move delta), stderr: err, bypassed: false,
                 stdout_drained_bytes: out_drained, stdout_omitted_bytes: 0,
-                stderr_drained_bytes: err_drained, stderr_omitted_bytes: 0, raw_path: "", spawn_error: "",
+                stderr_drained_bytes: err_drained, stderr_omitted_bytes: 0, raw_path: path, spawn_error: "",
             }
         }
     }

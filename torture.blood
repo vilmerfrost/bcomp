@@ -2125,11 +2125,11 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
         "src/Nav.vue(7,1): error TS2345: incompatible option\nsrc/List.vue(5,2): error TS2339: Missing property items\n"),
         ["TS2345 ×81", "Panel2.vue(14,3)", "(+78 more)", "Argument of type string", "incompatible option", "TS2339: Missing property items"])
     let ci = verify_domain(mut detail, "gh run view --log-failed", "ci", ("build\tRun actions/checkout\t2026-01-02T03:04:05.123Z remote: Receiving objects @%",
-        "build\tRun tests\t2026-01-02T03:04:06Z ##[error]process exited\nbuild\tRun tests\t2026-01-02T03:04:07Z assertion at queue.ts:77\n"),
-        ["Run tests", "##[error]process exited", "assertion at queue.ts:77"])
+        "build\tRun tests\t2026-01-02T03:04:06Z ##[error]process exited\nbuild\tRun tests\t2026-01-02T03:04:07Z assertion at queue.ts:77\nlint\tRun tests\t2026-01-02T03:04:08Z ##[error]another job\n"),
+        ["[job: build]", "Run tests", "##[error]process exited", "assertion at queue.ts:77", "[job: lint]\nRun tests\n##[error]another job"])
     let docker = verify_domain(mut detail, "docker compose logs", "docker", ("db-1 | LOG: database system is ready to accept connections",
-        "db-1 | SQLSTATE 42703\ndb-1 | ERROR: missing column\ndb-1 | FATAL: abort\ndb-1 | PANIC: crash\n  at storage.c:48\n"),
-        ["SQLSTATE 42703", "ERROR: missing column", "FATAL: abort", "PANIC: crash\n  at storage.c:48"])
+        "db-1 | SQLSTATE 42703\ndb-1 | ERROR: missing column\ndb-1 | FATAL: abort\ndb-1 | PANIC: crash\n  at storage.c:48\nGET /health 500 127.0.0.1:52001\n\"GET /health HTTP/1.1\" 503 200\nhealthcheck timed out after 2000ms\n"),
+        ["SQLSTATE 42703", "ERROR: missing column", "FATAL: abort", "PANIC: crash\n  at storage.c:48", "GET /health 500 127.0.0.1:52001", "503 200", "healthcheck timed out after 2000ms"])
     let blood = verify_domain(mut detail, "blood check", "blood", ("Checking module widgets.queue_@",
         "error[E23]: type mismatch\n --> widget.blood:7:2\n 7 | widget()\n note: need str\n hint: convert\n"),
         ["error[E23]: type mismatch", "widget.blood:7:2", "7 | widget()", "note: need str", "hint: convert"])
@@ -2151,6 +2151,12 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
     let delta = std.text.from_utf8_lossy(changed.stdout.view_of())
     let session = first.exit_code == 9 && again.exit_code == 9 && changed.exit_code == 9 && again.stdout.len() * 10 <= first.stdout.len() && repeated.contains("1 unchanged, 0 FIXED, 0 NEW")
         && delta.contains("0 unchanged, 1 FIXED, 1 NEW") && delta.contains("FIXED FAIL retry.test.ts > pending") && delta.contains(replacement)
+    opts.args[3] = "${replacement}ld: library not found for -lpq\ndisk quota exceeded\n"
+    let extra = bcomp.filter.run_wrapped_command_captured(opts, false)
+    let added = std.text.from_utf8_lossy(extra.stdout.view_of())
+    let loose = extra.exit_code == 9 && added.contains("1 unchanged, 0 FIXED, 2 NEW")
+        && added.contains("ld: library not found for -lpq") && added.contains("disk quota exceeded")
+        && !extra.raw_path.is_empty() && added.contains("raw: ${extra.raw_path}") && (std.sys.Fs.exists(extra.raw_path) ?? false)
     let _ = try { std.sys.Fs.remove(snapshot)?; true } catch { std.sys.IoError { .. } => false }
     let file = std.path.join(work, "queue.py")
     let wrote = try { std.sys.write_text(file, "def queue_pending():\n    return 42\n")?; true } catch { std.sys.IoError { .. } => false }
@@ -2166,9 +2172,9 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
         && !(std.sys.Fs.exists(std.path.join(ro, "bcomp-sessions")) ?? false)
     let unlock = std.sys.argv_command(["/bin/chmod", "0755", ro.clone()])
     let _ = try { std.sys.Process.run_status(unlock)?; true } catch { std.sys.IoError { .. } => false }
-    detail.push("repeat=${first.stdout.len()}B->${again.stdout.len()}B session=$session read_only=$disabled slices=$slices")
+    detail.push("repeat=${first.stdout.len()}B->${again.stdout.len()}B session=$session unmatched_and_raw=$loose read_only=$disabled slices=$slices")
     TortureCaseResult { id: 16, name: "domains_sessions_slices", detail,
-        passed: vitest && ts && ci && docker && blood && tests && session && wrote && slices && locked_ok && disabled }
+        passed: vitest && ts && ci && docker && blood && tests && session && loose && wrote && slices && locked_ok && disabled }
 }
 
 pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {

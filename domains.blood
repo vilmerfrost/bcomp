@@ -76,27 +76,63 @@ priv fn compress_typescript(lines: Vec<str>) -> str {
     out
 }
 
-priv fn ci_payload(line: str) -> (str, str) {
+priv fn ci_payload(line: str) -> (str, str, str) {
     let a = line.find("\t") ?? line.len()
     let b = if a < line.len() { line.find_from("\t", a + 1) ?? line.len() } else { line.len() }
     let step = if b < line.len() { line[a + 1..b].clone() } else { "" }
     let s = if b < line.len() { line[b + 1..line.len()].clone() } else { line.clone() }
     if s.len() > 20 && s.byte(4) == 45u8 && s.byte(7) == 45u8 && s.byte(10) == 84u8 {
         if (try s.find("Z ")) is .Ok(z) {
-            if z >= 19 && z < 40 { return (step, s[z + 2..s.len()].clone()) }
+            if z >= 19 && z < 40 { return (if b < line.len() { line[0..a].clone() } else { "" }, step, s[z + 2..s.len()].clone()) }
         }
     }
-    ("", line.clone())
+    ("", "", line.clone())
+}
+
+// Be conservative when an access log mixes a status with byte counts,
+// ports or elapsed time. Only an unambiguous successful probe is noise.
+priv fn docker_noise(lo: str) -> bool {
+    for word in ["unhealthy", "timed out", "timeout", "refused", "error", "fatal", "fail"] {
+        if lo.contains(word) { return false }
+    }
+    let i = 0u64
+    while i + 2 < lo.len() {
+        let c = lo.byte(i)
+        if (c == 52 || c == 53) && (i == 0 || !is_ascii_digit(lo.byte(i - 1)))
+            && is_ascii_digit(lo.byte(i + 1)) && is_ascii_digit(lo.byte(i + 2))
+            && (i + 3 == lo.len() || !is_ascii_digit(lo.byte(i + 3))) { return false }
+        i += 1
+    }
+    if lo.contains("healthcheck") || lo.contains("get /health") {
+        let prev = ""
+        let success = false
+        for token in lo.split(" ") {
+            if token.is_empty() { continue }
+            if token == "200" && (prev.starts_with("http/") || prev.starts_with("/health")) { success = true }
+            if prev == "200" && token == "ok" { success = true }
+            prev = token.clone()
+        }
+        return success || (lo.contains("healthcheck") && (lo.ends_with(" healthy") || lo.ends_with(" ok")))
+    }
+    lo.contains("ready to accept connections") || lo.contains("starting postgresql")
+        || lo.contains("startup complete") || lo.ends_with(" | ready")
 }
 
 priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
     if k is .Tsc { return compress_typescript(lines) }
     let out = ""
     let count = 0u64
+    let last_job = ""
     let last_step = ""
     let failing = false
     for raw in lines {
-        let (step, line) = if k is .Ci { ci_payload(raw) } else { ("", raw.clone()) }
+        let (job_name, step, line) = if k is .Ci { ci_payload(raw) } else { ("", "", raw.clone()) }
+        if job_name != last_job {
+            last_job = job_name.clone()
+            last_step = ""
+            failing = false
+            if !job_name.is_empty() { out.push("[job: $job_name]\n") }
+        }
         if step != last_step {
             last_step = step.clone()
             failing = false
@@ -113,9 +149,7 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
             !failing && (job.starts_with("set up job") || job.contains("checkout") || job.starts_with("setup ")
                 || lo.starts_with("##[debug]") || lo.starts_with("##[command]") || lo.starts_with("remote: "))
         } else if k is .Docker {
-            (lo.contains("healthcheck") && (lo.contains(" ok") || lo.ends_with(" healthy") || lo.contains("200")))
-                || lo.contains("ready to accept connections") || lo.contains("starting postgresql")
-                || lo.contains("startup complete") || lo.ends_with(" | ready") || lo.contains("get /health") && lo.contains("200")
+            docker_noise(lo)
         } else {
             t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("PASS ") || t.ends_with(" ... ok")
                 || (!(k is .Vitest) && (t.starts_with("ok ") && !t.starts_with("ok listed=")
@@ -130,4 +164,27 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
     if count == 0 { return out }
     let label = if k is .Docker || k is .Ci { "setup/ready" } else { "passing" }
     "[${filter_kind_name(k)}: collapsed $count $label]\n$out"
+}
+
+test "Docker health probes require an explicit successful status" {
+    assert docker_noise("get /health 200")
+    assert docker_noise("\"get /health http/1.1\" 200 18")
+    assert docker_noise("healthcheck 200 ok")
+    for line in ["get /health 500 127.0.0.1:52001", "\"get /health http/1.1\" 503 200",
+        "healthcheck timed out after 2000ms", "get /health 127.0.0.1:52001", "healthcheck 2000ms",
+        "get /health 302 200", "healthcheck 404 200 ok", "healthcheck unhealthy 200 ok"] {
+        assert !docker_noise(line)
+    }
+    for marker in ["timeout", "refused", "error", "fatal", "fail", "timed out", "unhealthy"] {
+        assert !docker_noise("get /health 200 $marker")
+    }
+}
+
+test "CI keeps separate job headers with identical step names" {
+    let output = compress_domain(.Ci, [
+        "linux\tTest\t2026-01-02T03:04:05Z ##[error]bad",
+        "linux\tTest\t2026-01-02T03:04:06Z detail",
+        "mac\tTest\t2026-01-02T03:04:07Z ##[error]bad",
+    ])
+    assert output == "[job: linux]\nTest\n##[error]bad\ndetail\n[job: mac]\nTest\n##[error]bad\n"
 }

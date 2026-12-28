@@ -38,8 +38,8 @@ priv fn failure_start(s: str) -> bool {
 priv fn add_failure(mut blocks: Vec<Failure>, summary: str, move body: str, stderr: bool) {
     let normalized = "$stderr:$summary\n"
     for line in body.lines() {
-        let (_, payload) = ci_payload(line)
-        if !payload.trim().is_empty() { normalized.push("${payload.trim()}\n") }
+        let (job, step, payload) = ci_payload(line)
+        if !payload.trim().is_empty() { normalized.push("$job\t$step\t${payload.trim()}\n") }
     }
     let key = bcomp.read_cache.sha256_hex(std.bytes.of_str(normalized))
     let safe = redact_secrets(std.bytes.of_str(summary))
@@ -53,19 +53,34 @@ priv fn failures(raw: [u8], stderr: bool, mut blocks: Vec<Failure>) {
     let summary = ""
     let body = ""
     for line in text.lines() {
-        let (_, payload) = ci_payload(line)
+        let (_, _, payload) = ci_payload(line)
         let t = payload.trim()
-        if t.starts_with("Duration  ") || t.starts_with("Start at  ") || t.starts_with("Time: ")
+        let passing = !is_critical_error_line(t) && (is_unambiguous_passing_test_line(t)
+            || t.starts_with("Duration  ") || t.starts_with("Start at  ") || t.starts_with("Time: ")
             || t.starts_with("Test Suites: ") || t.starts_with("Tests: ") || t.starts_with("Tests  ")
-            || t.starts_with("Test Files  ") || t.starts_with("ok listed=") || is_unambiguous_passing_test_line(t) && !is_critical_error_line(t) {
+            || t.starts_with("Test Files  ") || t.starts_with("ok listed="))
+        // Keep stack frames, source spans and diffs with their heading.
+        // Unmatched lines have their own signatures, even before the first
+        // heading or on a different stream from the structured failure.
+        let continuation = !summary.is_empty() && !failure_start(t) && !passing && !t.is_empty()
+            && (payload.starts_with(" ") || payload.starts_with("\t") || t.starts_with("Expected:")
+                || t.starts_with("Received:") || t.starts_with("- ") || t.starts_with("+ "))
+        if continuation {
+            body.push("$line\n")
             continue
         }
-        if failure_start(payload) || (summary.is_empty() && is_critical_error_line(payload)) {
-            if !summary.is_empty() { add_failure(mut blocks, summary, move body, stderr) }
-            summary = payload.trim()
+        if !summary.is_empty() {
+            add_failure(mut blocks, summary, move body, stderr)
+            summary = ""
             body = ""
         }
-        if !summary.is_empty() { body.push("$line\n") }
+        if passing || t.is_empty() { continue }
+        if failure_start(t) || is_critical_error_line(t) {
+            summary = t.clone()
+            body = "$line\n"
+        } else {
+            add_failure(mut blocks, t, "$line\n", stderr)
+        }
     }
     if !summary.is_empty() { add_failure(mut blocks, summary, move body, stderr) }
 }

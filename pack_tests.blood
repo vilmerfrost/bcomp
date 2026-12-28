@@ -114,7 +114,7 @@ test "c_h_cpp_vue_bicep_outline_and_pack_indexing" {
         std.sys.write_text(std.path.join(repo, "native/helper.cpp"), "#include \"helper.hpp\"\nint NativePool::acquire() { return 1; }\n")?
         std.sys.write_text(std.path.join(repo, "web/pricing.ts"), "export function formatPrice(n: number): string { return String(n) }\n")?
         std.sys.write_text(std.path.join(repo, "web/OrderCard.vue"), vue_src)?
-        std.sys.write_text(std.path.join(repo, "infra/network.bicep"), "param vnetCidr string = '10.0.0.0/16'\n")?
+        std.sys.write_text(std.path.join(repo, "infra/network.bicep"), "param vnetCidr string = '192.0.2.0/24'\n")?
         std.sys.write_text(std.path.join(repo, "infra/main.bicep"), bicep_src)?
 
         let res_c = bcomp.pack.run_pack(bcomp.pack.PackOptions {

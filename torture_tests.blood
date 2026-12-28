@@ -296,3 +296,26 @@ test "torture_suite_all_8_pass_and_cli_parses_flags" {
         _ => assert(false),
     }
 }
+
+test "session keeps unmatched stdout and stderr and links both in a raw log" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta-loose")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let id = "unmatched-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        let snapshot = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$id.json")
+        let opts = bcomp.filter.RunOptions { program: "/bin/sh", session: id.clone(), save_raw_dir: tmp.path().clone(),
+            args: ["-c", "echo 'FAIL old'; exit 1"] }
+        let first = bcomp.filter.run_wrapped_command_captured(opts, false)
+        assert first.exit_code == 1
+        opts.args[1] = "echo 'ld: library not found for -lpq'; echo 'FAIL old'; echo 'disk quota exceeded' >&2; exit 1"
+        let next = bcomp.filter.run_wrapped_command_captured(opts, false)
+        std.sys.Fs.remove(snapshot)?
+        let out = std.text.from_utf8_lossy(next.stdout.view_of())
+        assert next.exit_code == 1 && out.contains("1 unchanged, 0 FIXED, 2 NEW")
+        assert out.contains("ld: library not found for -lpq")
+        assert std.text.from_utf8_lossy(next.stderr.view_of()).contains("disk quota exceeded")
+        assert !next.raw_path.is_empty() && out.contains("raw: ${next.raw_path}")
+        let raw = std.sys.Fs.read_text(next.raw_path)?
+        assert raw.contains("ld: library not found for -lpq") && raw.contains("disk quota exceeded")
+    }
+}

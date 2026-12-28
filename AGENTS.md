@@ -28,6 +28,6 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - Run `./bcomp torture-check --all --json` (`16/16` torture checks) after filter, auditor, pack, hook, or MCP edits.
 - Resolve relative paths with `read_cache.absolute_path` (real OS cwd via `std.sys.Fs.resolve(".")`), never `$PWD`: it goes stale when a parent spawns `bcomp` with another cwd.
 - Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `1`, `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
-- Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets.
+- Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets. Use documentation ranges for network fixtures.
 
-Torture #16 checks domain compression, `run --session` and `pack --slices --json`. Keep session writes after machine-output bypass and skip incomplete captures. Preserve every distinct diagnostic.
+Torture #16 checks domain compression, `run --session` and `pack --slices --json`. Keep session writes after machine-output bypass and skip incomplete captures. Preserve every distinct diagnostic, including unmatched stderr, failed health checks and the CI job that owns each step. Link a saved raw log from the session delta.
