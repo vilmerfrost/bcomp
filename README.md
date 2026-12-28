@@ -19,7 +19,8 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 
 `bcomp run` stays out of the way when it should:
 
-- **JSON is never touched.** Output passes through verbatim when stdout is valid JSON or the command has `--json` or `--porcelain`. `--force-compress` turns this off.
+- Pack ranking adds 125 points for two distinct exact basename tokens or 250 for three or more, before test and documentation penalties. Directory and extension matches do not count toward this bonus.
+- **Machine output.** Within the capture limit, stdout passes through verbatim for a JSON object or array, NDJSON (two or more nonblank object or array lines), or data containing a NUL byte or the command has `--json` or `--porcelain`. `--force-compress` turns this off.
 - **Memory is capped.** Each stream keeps at most 32 MiB in RAM. Set `--max-capture-bytes N` to change it. The head and tail are kept and the command still runs to the end.
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.

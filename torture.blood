@@ -1875,7 +1875,7 @@ pub fn run_round3_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
 }
 
 // ============================================================================
-// Torture 13: `bcomp run` auto-bypass for --json / --porcelain & valid JSON stdout
+// Torture 13: `bcomp run` machine-output bypass and multi-token basename ranking
 // ============================================================================
 
 pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
@@ -1956,11 +1956,40 @@ pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult need
         }
     }
 
+    let rows = ""
+    for i in 0u64..60u64 { rows.push("{\"i\":$i,\"value\":\"unchanged\"}\n") }
+    let stream = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh", args: ["-c", "printf '%s' \"$$1\"; echo note >&2; exit 7", "sh", rows.clone()],
+        save_raw_dir: work_dir.clone(),
+    }, false)
+    let binary = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh", args: ["-c", "printf 'A\\000B\\377'"], save_raw_dir: work_dir.clone(),
+    }, false)
+    if !stream.bypassed || stream.stdout != std.bytes.of_str(rows) || stream.exit_code != 7u8
+        || stream.stderr != std.bytes.of_str("note\n") || !bcomp.filter.is_ndjson_stdout(stream.stdout)
+        || !binary.bypassed || binary.stdout != [65u8, 0u8, 66u8, 255u8] {
+        return TortureCaseResult { id: 13, name: "json_and_porcelain_auto_bypass", passed: false, detail: "NDJSON or binary changed" }
+    }
+    let ranked = try {
+        std.sys.write_text(std.path.join(work_dir, "e2b_delta_sync.py"), "def fallback():\n    pass\n")?
+        std.sys.write_text(std.path.join(work_dir, "rules.blood"), "namespace rules\npub fn e2b_delta_sync_fallback() {}\n")?
+        let pack = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: work_dir.clone(), task: "fix E2B delta sync fallback", budget: 2000,
+            cache_dir: std.path.join(work_dir, "cache"),
+        })
+        pack.ok && pack.target_files.len() >= 2 && pack.target_files[0].path == "e2b_delta_sync.py"
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ranked {
+        return TortureCaseResult { id: 13, name: "json_and_porcelain_auto_bypass", passed: false, detail: "basename ranking failed" }
+    }
+
     TortureCaseResult {
         id: 13,
         name: "json_and_porcelain_auto_bypass",
         passed: true,
-        detail: "Valid JSON stdout (50 items) & --json/--porcelain argv pass 100% verbatim with stderr + exit code intact; --force-compress compresses",
+        detail: "60 NDJSON records and NUL binary exact, basename ranked first. Valid JSON stdout (50 items) & --json/--porcelain argv pass 100% verbatim with stderr + exit code intact; --force-compress compresses",
     }
 }
 

@@ -3263,7 +3263,7 @@ priv fn path_segment_matches_abbrev(rel_path: str, lower_needle: str) -> bool {
     false
 }
 
-priv fn file_raw_tf_for_term(f: IndexedFile, q: str) -> (f64, bool) {
+priv fn file_raw_tf_for_term(f: IndexedFile, q: str) -> (f64, bool, bool) {
     let base_start: u64 = 0
     let bi = f.rel_path.len()
     while bi > 0 {
@@ -3286,14 +3286,17 @@ priv fn file_raw_tf_for_term(f: IndexedFile, q: str) -> (f64, bool) {
 
     let tf: f64 = 0.0
     let structural = false
+    let basename_hit = false
 
     // Path / stem / directory / abbreviation matches
     if eq_ci_lower(stem_view, q) {
         tf = tf + 5.0
+        basename_hit = true
         structural = true
     } else {
         let (st_ex, st_pt) = count_token_hits(stem_view, q, 2)
         if st_ex > 0 {
+            basename_hit = true
             tf = tf + 3.5
             structural = true
         } else if st_pt > 0 {
@@ -3341,7 +3344,7 @@ priv fn file_raw_tf_for_term(f: IndexedFile, q: str) -> (f64, bool) {
         tf = tf + ct_ex.to_f64() * 0.65 + ct_pt.to_f64() * 0.2
     }
 
-    (tf, structural)
+    (tf, structural, basename_hit)
 }
 
 priv fn rank_files_bm25(
@@ -3375,7 +3378,7 @@ priv fn rank_files_bm25(
         let q = terms[t]
         let df: u64 = 0
         for i in 0..n {
-            let (tf_chk, _) = file_raw_tf_for_term(files[i], q)
+            let (tf_chk, _, _) = file_raw_tf_for_term(files[i], q)
             if tf_chk > 0.0 {
                 df = df + 1
             }
@@ -3397,9 +3400,11 @@ priv fn rank_files_bm25(
         let matched_terms: u64 = 0
         let matched_idf_sum: f64 = 0.0
         let any_structural = explicit
+        let basename_hits = 0u64
 
         for t in 0..t_count {
-            let (tf, is_struct) = file_raw_tf_for_term(f, terms[t])
+            let (tf, is_struct, basename_hit) = file_raw_tf_for_term(f, terms[t])
+            if basename_hit { basename_hits += 1 }
             if tf > 0.0 {
                 let bm25_tf = (tf * (k1 + 1.0)) / (tf + k1 * len_norm)
                 let idf = idfs[t]
@@ -3417,6 +3422,11 @@ priv fn rank_files_bm25(
             total_score = total_score + matched_idf_sum * cov * 0.45
         }
 
+        // tokenize_query deduplicates terms. Reward two or more exact stem
+        // tokens, capped at 250 points before test/document penalties.
+        if basename_hits >= 2 {
+            total_score += if basename_hits == 2 { 1.25 } else { 2.5 }
+        }
         if !explicit && total_score > 0.0 {
             if f.is_test && !wants_tests {
                 total_score = total_score * 0.35
@@ -3969,4 +3979,24 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
 
 pub fn format_json_result(res: PackResult) -> str {
     std.json.encode(res)
+}
+
+test "pack rewards distinct exact stem tokens across separators" {
+    let feature = parse_indexed_file("e2b_delta_sync.py", LANG_PYTHON, 0, 0, [])
+    let rules = parse_indexed_file("rules.blood", LANG_BLOOD, 0, 0, std.bytes.of_str("namespace rules\npub fn e2b_delta_sync_fallback() {}\n"))
+    let files: Vec<IndexedFile> = [rules, feature]
+    let hits = rank_files_bm25(files, tokenize_query("fix E2B delta sync fallback"), [], false, false)
+    assert hits.len() == 2 && hits[0].idx == 1
+    let repeated = rank_files_bm25(files, tokenize_query("delta delta"), [], false, false)
+    let single = rank_files_bm25(files, tokenize_query("delta"), [], false, false)
+    assert repeated[0].score == single[0].score
+    let mixed = parse_indexed_file("pkg/alphaBeta-gamma.delta.py", LANG_PYTHON, 0, 0, [])
+    for term in ["alpha", "beta", "gamma", "delta"] {
+        let (_, _, exact) = file_raw_tf_for_term(mixed, term)
+        assert exact
+    }
+    for term in ["pkg", "py", "alph"] {
+        let (_, _, exact) = file_raw_tf_for_term(mixed, term)
+        assert !exact
+    }
 }

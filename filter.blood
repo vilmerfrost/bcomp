@@ -5060,6 +5060,21 @@ pub fn is_valid_json_stdout(raw: [u8]) -> bool {
     }
 }
 
+// Each cursor borrows one line. Never copy or reparse the remaining suffix.
+pub fn is_ndjson_stdout(raw: [u8]) -> bool {
+    let count = 0u64
+    let pos = 0u64
+    while pos < raw.len() {
+        while pos < raw.len() && is_ascii_space(raw[pos]) { pos += 1 }
+        if pos == raw.len() { break }
+        let start = pos
+        while pos < raw.len() && raw[pos] != 10u8 { pos += 1 }
+        if !is_valid_json_stdout(raw[start..pos]) { return false }
+        count += 1
+    }
+    count >= 2
+}
+
 pub fn resolve_max_capture_bytes(explicit_cap: u64) -> u64 needs { std.sys.Env } {
     if explicit_cap > 0 {
         return explicit_cap
@@ -5398,7 +5413,9 @@ pub fn run_wrapped_command_captured(
 
     let auto_bypass = !opts.force_compress
         && (argv_requests_machine_output(opts.args)
-            || (!out_truncated && is_valid_json_stdout(raw_stdout.view_of())))
+            || raw_stdout.contains(0u8)
+            || (!out_truncated && (is_valid_json_stdout(raw_stdout.view_of())
+                || is_ndjson_stdout(raw_stdout.view_of()))))
 
     if !compress_here || auto_bypass {
         return WrappedRunResult {

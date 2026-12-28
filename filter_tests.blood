@@ -755,3 +755,11 @@ test "cli_run_force_compress_and_max_capture_bytes_flags" {
         _ => assert(false),
     }
 }
+
+test "ndjson needs two complete object or array records" {
+    assert is_ndjson_stdout(std.bytes.of_str(" \r\n{}\r\n\n  [1] "))
+    assert !is_ndjson_stdout(std.bytes.of_str("{}\n\n"))
+    assert !is_ndjson_stdout(std.bytes.of_str("{}\n[]\n{bad}"))
+    assert !is_ndjson_stdout(std.bytes.of_str("{}\n[] extra"))
+    assert !is_ndjson_stdout(std.bytes.of_str("{}\n42"))
+}
