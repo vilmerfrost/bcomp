@@ -3515,16 +3515,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
     let t0 = std.perf.now_ns()
 
     let repo_raw = if opts.repo.trim().is_empty() { "." } else { opts.repo.trim() }
-    let repo_abs = if repo_raw.starts_with("/") {
-        std.path.normalize(repo_raw)
-    } else {
-        let pwd = std.sys.Env.var("PWD") ?? ""
-        if !pwd.is_empty() {
-            std.path.normalize(std.path.join(pwd, repo_raw))
-        } else {
-            std.path.normalize(repo_raw)
-        }
-    }
+    let repo_abs = bcomp.read_cache.absolute_path(repo_raw)
 
     let st = try {
         std.sys.Fs.stat(repo_abs)?

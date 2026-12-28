@@ -272,16 +272,17 @@ priv fn detect_triggers(heading_lo: str, body_lo: str, mut globs: Vec<str>, mut 
         push_unique(mut cmds, "pytest*")
         push_unique(mut cmds, "blood test*")
     }
-    if combined.contains("shell") || combined.contains("bash") || combined.contains("runner") || combined.contains("sudo") || combined.contains("e2b-run") || combined.contains("parent-run") || combined.contains("gate-runner") {
-        push_unique(mut cmds, "parent-run*")
-        push_unique(mut cmds, "gate-runner*")
+    if combined.contains("shell") || combined.contains("bash") || combined.contains("runner") || combined.contains("sudo") || combined.contains("makefile") {
+        push_unique(mut cmds, "make *")
+        push_unique(mut cmds, "bash *")
+        push_unique(mut cmds, "sh *")
     }
     if combined.contains("toolpack") || combined.contains("code_search") || combined.contains("code_read") || combined.contains("mcp") {
         push_unique(mut cmds, "code_*")
     }
     if combined.contains("delegat") || combined.contains("subworker") || combined.contains("subagent") || combined.contains("worker") || combined.contains("lane ") || combined.contains("handoff") || combined.contains("dispatch") {
-        push_unique(mut cmds, "lane *")
-        push_unique(mut cmds, "parent-register*")
+        push_unique(mut cmds, "git worktree*")
+        push_unique(mut cmds, "tmux *")
     }
     if combined.contains("recon") || combined.contains("audit") || combined.contains("benchmark") || combined.contains("bench") {
         push_unique(mut cmds, "bcomp *")

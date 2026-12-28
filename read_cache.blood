@@ -229,15 +229,19 @@ priv fn extract_line_range_bytes(data: [u8], start_line: u64, end_line: u64) -> 
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn normalize_file_path(file: str) -> str needs { std.sys.Env } {
-    if file.starts_with("/") {
-        return std.path.normalize(file)
+/// Absolute, normalized form of `path`. Relative paths resolve against the working directory
+/// the OS reports, never `$PWD`: that variable is inherited text and goes stale whenever a
+/// parent spawns us with a different cwd. If the cwd is gone, the path stays relative.
+pub fn absolute_path(path: str) -> str needs { std.sys.Fs } {
+    if path.starts_with("/") {
+        return std.path.normalize(path)
     }
-    let pwd = std.sys.Env.var("PWD") ?? ""
-    if !pwd.is_empty() {
-        return std.path.normalize(std.path.join(pwd, file))
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        std.sys.IoError { .. } => return std.path.normalize(path)
     }
-    std.path.normalize(file)
+    std.path.normalize(std.path.join(cwd, path))
 }
 
 // ============================================================================
@@ -416,7 +420,7 @@ pub fn check_read(opts: ReadCheckOptions) -> ReadCheckResult needs { std.sys.Fs,
     } else {
         ""
     }
-    let norm_file = normalize_file_path(opts.file)
+    let norm_file = absolute_path(opts.file)
 
     let st = try {
         std.sys.Fs.stat(opts.file)?

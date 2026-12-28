@@ -1,7 +1,8 @@
 # bcomp Status
 
-- **Toolchain:** Blood `0.0.23`
-- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and `12/12` adversarial torture suite verified
+- **Toolchain:** Blood `0.0.25`
+- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and the adversarial torture suite verified (`15/15` since Round 4: JSON auto-bypass, read-only `TMPDIR`, bounded capture)
+- **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
 

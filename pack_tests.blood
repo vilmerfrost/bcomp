@@ -540,3 +540,59 @@ test "bm25_idf_small_focused_file_beats_giant_noisy_file" {
         assert(res.capsule.contains("Tree.untracked"))
     }
 }
+
+/// `$PWD` is inherited text: a parent that spawns bcomp with another cwd leaves it stale. Plants
+/// a decoy repo behind a bogus `PWD` and proves `pack --repo .` still indexes the OS cwd.
+test "pack_repo_dot_ignores_stale_pwd" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-pwd-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let decoy = std.path.join(tmp.path(), "decoy")
+        std.sys.Fs.make_dir_all(decoy)?
+        std.sys.write_text(std.path.join(decoy, "decoy_only.py"), "def decoy_only_marker():\n    return 1\n")?
+        let real_cwd = std.sys.Fs.resolve(".")?
+        assert(real_cwd != decoy)
+
+        for bogus in [decoy, std.path.join(tmp.path(), "does-not-exist")] {
+            provide { std.sys.Env.Test } {
+                std.sys.Env.Test.set("PWD", bogus)
+                assert((std.sys.Env.var("PWD") ?? "") == bogus)
+                assert(bcomp.read_cache.absolute_path(".") == real_cwd)
+                assert(bcomp.read_cache.absolute_path("a/../b.txt") == std.path.join(real_cwd, "b.txt"))
+                assert(bcomp.read_cache.absolute_path("/abs/./x") == "/abs/x")
+
+                let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+                    repo: ".",
+                    task: "decoy_only_marker",
+                    cache_dir: std.path.join(tmp.path(), "cache"),
+                })
+                assert(res.ok)
+                assert(res.repo_name == std.path.relative(std.path.parent(real_cwd)?, real_cwd))
+                for i in 0..res.target_files.len() {
+                    assert(res.target_files[i].path != "decoy_only.py")
+                }
+            }
+        }
+    }
+}
+
+/// Same trap for `read-check`: it opened the right file but built its cache key and reported path
+/// from `$PWD`, so equal relative names in different directories shared one session entry.
+test "read_check_relative_file_ignores_stale_pwd" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-read-pwd-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        std.sys.write_text(std.path.join(tmp.path(), "bcomp-decoy-only.txt"), "decoy\n")?
+
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PWD", tmp.path())
+            let res = bcomp.read_cache.check_read(bcomp.read_cache.ReadCheckOptions {
+                session: "stale-pwd",
+                file: "bcomp-decoy-only.txt",
+                cache_dir: std.path.join(tmp.path(), "cache"),
+            })
+            assert(!res.ok)
+            assert(res.file == std.path.join(std.sys.Fs.resolve(".")?, "bcomp-decoy-only.txt"))
+        }
+    }
+}
