@@ -25,7 +25,29 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 15 adversarial checks on these promises (`15/15` pass).
+`./bcomp torture-check --all` runs 16 adversarial checks on these promises (`16/16` pass).
+
+## Compress domain logs and compare retries
+
+```sh
+bcomp run --session retry -- vitest run
+bcomp run --kind tsc -- vue-tsc --noEmit
+bcomp run --kind ci -- gh run view --log-failed
+bcomp run --kind docker -- docker compose logs
+bcomp run --kind blood -- blood test
+```
+
+Both `filter` and `run` detect these formats. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists up to three sample locations. CI removes job and timestamp prefixes. Compose and PostgreSQL keep SQLSTATE codes and crash details. Blood keeps spans, notes, hints and failures.
+
+The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Machine-output bypasses and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
+
+## Read definitions by range
+
+```sh
+bcomp pack --repo . --task "session_delta" --budget 800 --slices --json
+```
+
+`--slices` implies JSON. Each `slices` entry contains a repo-relative `path`, inclusive one-based `start_line` and `end_line`, `symbol` and `reason`. Pass the ranges to `code_read` with the same root. The slice allowance counts descriptors and source bytes against the requested budget at four bytes per token. The existing text capsule keeps its own budget.
 
 ## Audit numbers
 

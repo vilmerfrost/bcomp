@@ -1,6 +1,6 @@
 namespace bcomp.torture
 
-// Adversarial 12-test torture suite (`bcomp torture-check --round1|--round2|--round3|--all`) verifying:
+// Adversarial 16-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
 // Round 1:
 //   1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
 //   2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
@@ -16,6 +16,7 @@ namespace bcomp.torture
 //  10. Giant browser snapshot & code_search/ripgrep compression (0 dropped interactive refs, headings, file paths, line numbers, or errors)
 //  11. Giant MCP / t3_thread_read payload compression (0 dropped metadata, errors, or links + redacted 0600 raw log + MCP server tool call)
 //  12. Read-only `bcomp turn0-export` -> `bcomp rules match` & `bcomp hook` round-trip verification (0 live config mutations)
+// Round 4 covers machine output, read-only storage, capture limits and domain/session/slice checks.
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum TortureSuiteMode {
@@ -2097,11 +2098,85 @@ pub fn run_torture_15_bounded_capture_cap_and_drain() -> TortureCaseResult needs
     }
 }
 
+priv fn verify_domain(mut detail: str, cmd: str, kind: str, fixture: (str, str), markers: Vec<str>) -> bool {
+    let (noise, tail) = fixture
+    let log = ""
+    for i in 0u64..80u64 { log.push("${noise.replace("@", std.text.show(i))}\n") }
+    log.push(tail)
+    let raw = std.bytes.of_str(log)
+    let result = bcomp.filter.filter_in_memory(raw.view_of(), bcomp.filter.FilterOptions { cmd_hint: cmd.clone(), save_raw: false })
+    let output = std.text.from_utf8_lossy(result.output.view_of())
+    let saved = 100 - (100 * result.out_tokens / result.raw_tokens)
+    detail.push("$kind=$saved% ")
+    for m in markers {
+        if !output.contains(m) { detail.push("missing $m "); return false }
+    }
+    saved >= 60 && bcomp.filter.filter_kind_name(result.kind) == kind
+}
+
+pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work = make_work_dir("t16")
+    defer cleanup_dir(work)
+    let detail = ""
+    let vitest = verify_domain(mut detail, "vitest run", "vitest", (" ✓ src/queue_@.test.ts > persists batch (3 ms)",
+        " FAIL src/queue.test.ts > retries\nExpected: 4\nReceived: 3\n- pending\n+ lost\n ❯ src/queue.test.ts:19:2\n"),
+        ["FAIL src/queue.test.ts > retries", "Expected: 4\nReceived: 3\n- pending\n+ lost", "src/queue.test.ts:19:2"])
+    let ts = verify_domain(mut detail, "vue-tsc --noEmit", "tsc", ("src/Panel@.vue(14,3): error TS2345: Argument of type string is not assignable to parameter of type number.",
+        "src/Nav.vue(7,1): error TS2345: incompatible option\nsrc/List.vue(5,2): error TS2339: Missing property items\n"),
+        ["TS2345 ×81", "Panel2.vue(14,3)", "(+78 more)", "Argument of type string", "incompatible option", "TS2339: Missing property items"])
+    let ci = verify_domain(mut detail, "gh run view --log-failed", "ci", ("build\tRun actions/checkout\t2026-01-02T03:04:05.123Z remote: Receiving objects @%",
+        "build\tRun tests\t2026-01-02T03:04:06Z ##[error]process exited\nbuild\tRun tests\t2026-01-02T03:04:07Z assertion at queue.ts:77\n"),
+        ["Run tests", "##[error]process exited", "assertion at queue.ts:77"])
+    let docker = verify_domain(mut detail, "docker compose logs", "docker", ("db-1 | LOG: database system is ready to accept connections",
+        "db-1 | SQLSTATE 42703\ndb-1 | ERROR: missing column\ndb-1 | FATAL: abort\ndb-1 | PANIC: crash\n  at storage.c:48\n"),
+        ["SQLSTATE 42703", "ERROR: missing column", "FATAL: abort", "PANIC: crash\n  at storage.c:48"])
+    let blood = verify_domain(mut detail, "blood check", "blood", ("Checking module widgets.queue_@",
+        "error[E23]: type mismatch\n --> widget.blood:7:2\n 7 | widget()\n note: need str\n hint: convert\n"),
+        ["error[E23]: type mismatch", "widget.blood:7:2", "7 | widget()", "note: need str", "hint: convert"])
+    let tests = verify_domain(mut detail, "blood test", "test", ("test queue.case_@ ... ok",
+        "LIVE-FAIL queue.retry\n  assertion at queue.blood:77\n"), ["LIVE-FAIL queue.retry", "assertion at queue.blood:77"])
+
+    let id = "t16-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let snapshot = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$id.json")
+    let log = "FAIL retry.test.ts > pending\n"
+    for i in 0u64..100u64 { log.push("- Expected queue item $i\n+ Received queue item $i instead\n") }
+    let opts = bcomp.filter.RunOptions { session: id.clone(), kind: .Vitest, program: "/bin/sh",
+        args: ["-c", "printf %s \"$$1\"; exit 9", "fixture", log.clone()], save_raw_dir: work.clone() }
+    let first = bcomp.filter.run_wrapped_command_captured(opts, false)
+    let again = bcomp.filter.run_wrapped_command_captured(opts, false)
+    let repeated = std.text.from_utf8_lossy(again.stdout.view_of())
+    let replacement = "FAIL cache.test.ts > expires\nExpected: eviction\nReceived: stale\n at cache.ts:42\n"
+    opts.args[3] = replacement.clone()
+    let changed = bcomp.filter.run_wrapped_command_captured(opts, false)
+    let delta = std.text.from_utf8_lossy(changed.stdout.view_of())
+    let session = first.exit_code == 9 && again.exit_code == 9 && changed.exit_code == 9 && again.stdout.len() * 10 <= first.stdout.len() && repeated.contains("1 unchanged, 0 FIXED, 0 NEW")
+        && delta.contains("0 unchanged, 1 FIXED, 1 NEW") && delta.contains("FIXED FAIL retry.test.ts > pending") && delta.contains(replacement)
+    let _ = try { std.sys.Fs.remove(snapshot)?; true } catch { std.sys.IoError { .. } => false }
+    let file = std.path.join(work, "queue.py")
+    let wrote = try { std.sys.write_text(file, "def queue_pending():\n    return 42\n")?; true } catch { std.sys.IoError { .. } => false }
+    let packed = bcomp.pack.run_pack(bcomp.pack.PackOptions { repo: work.clone(), task: "queue_pending", slices: true, budget: 400, cache_dir: work.clone() })
+    let slices = !packed.slices.is_empty() && packed.slices[0].symbol == "queue_pending" && packed.slices[0].path == "queue.py"
+        && packed.slices[0].start_line == 1 && packed.slices[0].end_line >= 1 && packed.slices[0].end_line <= 2
+        && bcomp.pack.format_json_result(packed).contains("\"slices\":[{")
+    let ro = std.path.join(work, "readonly")
+    let _ = try { std.sys.Fs.make_dir_all(ro)?; true } catch { std.sys.IoError { .. } => false }
+    let locked = std.sys.argv_command(["/bin/chmod", "0555", ro.clone()])
+    let locked_ok = try { std.sys.Process.run_status(locked)?; true } catch { std.sys.IoError { .. } => false }
+    let disabled = bcomp.filter.session_delta(ro, id, first.stdout.view_of(), [], 1).is_none()
+        && !(std.sys.Fs.exists(std.path.join(ro, "bcomp-sessions")) ?? false)
+    let unlock = std.sys.argv_command(["/bin/chmod", "0755", ro.clone()])
+    let _ = try { std.sys.Process.run_status(unlock)?; true } catch { std.sys.IoError { .. } => false }
+    detail.push("repeat=${first.stdout.len()}B->${again.stdout.len()}B session=$session read_only=$disabled slices=$slices")
+    TortureCaseResult { id: 16, name: "domains_sessions_slices", detail,
+        passed: vitest && ts && ci && docker && blood && tests && session && wrote && slices && locked_ok && disabled }
+}
+
 pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let cases: Vec<TortureCaseResult> = Vec.new()
     cases.push(run_torture_13_json_and_porcelain_auto_bypass())
     cases.push(run_torture_14_readonly_tmpdir_degradation())
     cases.push(run_torture_15_bounded_capture_cap_and_drain())
+    cases.push(run_torture_16_domains_sessions_slices())
     build_torture_report(move cases)
 }
 
@@ -2122,6 +2197,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_13_json_and_porcelain_auto_bypass())
     cases.push(run_torture_14_readonly_tmpdir_degradation())
     cases.push(run_torture_15_bounded_capture_cap_and_drain())
+    cases.push(run_torture_16_domains_sessions_slices())
     build_torture_report(move cases)
 }
 

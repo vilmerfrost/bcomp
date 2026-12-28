@@ -1,7 +1,7 @@
 # bcomp Status
 
 - **Toolchain:** Blood `0.0.25`
-- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and the adversarial torture suite verified (`15/15` since Round 4: JSON, NDJSON and NUL auto-bypass, basename ranking, read-only `TMPDIR`, bounded capture)
+- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and the adversarial torture suite verified (`16/16` including domains, retries and slices. Round 4 covers JSON, NDJSON and NUL auto-bypass, basename ranking, read-only `TMPDIR`, bounded capture)
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
@@ -160,7 +160,7 @@
     - `.det` holds per-file full symbol outlines and imports, read lazily via `std.sys.Fs.read_exact_at` only for the top ranked target files (`<= 12` files).
     - Automatically detects file/directory edits and performs incremental re-parsing of only changed files.
 - **Hard-Budgeted Task Capsule Compiler (`bcomp pack`):**
-  - CLI: `bcomp pack --repo PATH --task "..." [--files f1,f2] [--budget 4000] [--cache-dir PATH] [--json]`.
+  - CLI: `bcomp pack --repo PATH --task "..." [--files f1,f2] [--budget 4000] [--cache-dir PATH] [--slices] [--json]`.
   - Ranks files using zero-allocation case-insensitive query matching across stems, paths, and symbol names, explicit `--files` boosts, 1-hop caller/callee edges, covering test discovery (by import graph, filename stem, and Blood namespace), and recent git commits touching ranked files.
   - Packs strictly within `--budget` estimated tokens in deterministic priority order: (1) Target file outlines & local imports, (2) Direct callers/callees & covering tests, (3) Recent git commits, (4) Exact token/savings/cache/latency footer. Enforces `est_tokens(output) <= budget` strictly.
 - **Per-Session Duplicate-Read Blocker (`read_cache.blood`):**
@@ -192,7 +192,7 @@
 
 ### Implemented
 - **Pure-Blood `<1 ms` Output Compressors (`filter.blood`):**
-  - `bcomp filter [--kind auto|test|git|build|json|generic] [--max-lines N] [--save-raw-dir PATH] [--cmd "..."] [--file PATH]` (reads stdin by default or `--file`).
+  - `bcomp filter [--kind auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood] [--max-lines N] [--save-raw-dir PATH] [--cmd "..."] [--file PATH]` (reads stdin by default or `--file`).
   - Instant kill switch: `BCOMP_OFF=1` passes exact raw bytes through with zero alteration (including non-UTF-8 bytes).
   - Short outputs (`<= 600` bytes) and incompressible outputs pass through verbatim with zero overhead and zero inflation.
   - Auto-classifier (`--cmd` hint + output sniffing) across all 5 specialized modes:
@@ -202,7 +202,7 @@
     - **`json` / `jsonl`:** summarizes large repeated arrays and JSONL streams into count + keys + head/tail samples while preserving 100% of error/status fields and error records.
     - **`generic`:** strips ANSI CSI/OSC escape codes, resolves `\r` progress bar rewrites, collapses consecutive duplicate lines (`(xN)`), and preserves head + 100% of error/failure/traceback/assertion/panic/denied/`EPERM`/exit-code lines + tail.
   - **Zero-dropped-error invariant + raw-log escape hatch:** whenever output is compressed, saves the exact untouched raw bytes under `--save-raw-dir` (default temp dir) and appends `[bcomp: <raw_tok> -> <out_tok> tok (-<pct>%) | raw: <path>]`.
-- **Transparent Wrapper Mode (`bcomp run -- <cmd> [args...]`):**
+- **Transparent Wrapper Mode (`bcomp run [--session ID] -- <cmd> [args...]`):**
   - Executes `<cmd>`, merges stdout/stderr chronologically, passes `<cmd> [args...]` as `--cmd` hint, honors `BCOMP_OFF=1` direct stdio inheritance, and preserves the exact child exit code (`0`..`255`).
 - **Read-Only Transcript Replay Benchmark (`filter_bench.blood`):**
   - `bcomp filter-bench [--claude-dir PATH] [--codex-dir PATH] [--days N] [--limit N] [--json]` replays real Claude `Bash` and Codex `exec` tool outputs in memory (zero temp files written) and runs a built-in 22-case adversarial failure retention suite.

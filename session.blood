@@ -1,0 +1,154 @@
+namespace bcomp.filter
+
+@derive(std.Json)
+priv struct Signature {
+    key: str,
+    summary: str,
+}
+
+priv struct Failure {
+    key: str,
+    summary: str,
+    body: str,
+    stderr: bool,
+}
+
+priv fn session_name(id: str) -> str {
+    let safe = std.bytes.Bytes.new()
+    for i in 0u64..id.len() {
+        let c = id.byte(i)
+        if i >= 96 || !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 95) {
+            return "id-${bcomp.read_cache.sha256_hex(std.bytes.of_str(id))}.json"
+        }
+        safe.push_byte(c)
+    }
+    "${safe.to_str() ?? ""}.json"
+}
+
+priv fn failure_start(s: str) -> bool {
+    let t = s.trim()
+    t.starts_with("FAIL ") || t.starts_with("FAILED ") || t.starts_with("LIVE-FAIL ")
+        || t.starts_with("● ") || t.starts_with("× ") || t.starts_with("✗ ")
+        || t.starts_with("❯ ") && !t.contains(":") || t.starts_with("error[")
+        || t.starts_with("error:") || t.starts_with("Error:") || t.starts_with("FAIL:") || t.starts_with("[check] rejected") || t.contains("error TS")
+        || t.contains("ERROR:") || t.contains("FATAL:") || t.contains("PANIC:")
+        || t.contains("##[error]") || t.ends_with(" ... FAILED") || t.starts_with("panic:")
+}
+
+priv fn add_failure(mut blocks: Vec<Failure>, summary: str, move body: str, stderr: bool) {
+    let normalized = "$stderr:$summary\n"
+    for line in body.lines() {
+        let (_, payload) = ci_payload(line)
+        if !payload.trim().is_empty() { normalized.push("${payload.trim()}\n") }
+    }
+    let key = bcomp.read_cache.sha256_hex(std.bytes.of_str(normalized))
+    let safe = redact_secrets(std.bytes.of_str(summary))
+    blocks.push(Failure { key, body: move body, stderr, summary: safe_truncate_str(std.text.from_utf8_lossy(safe), 112) })
+}
+
+priv fn failures(raw: [u8], stderr: bool, mut blocks: Vec<Failure>) {
+    if raw.is_empty() { return }
+    let clean = strip_ansi_and_cr(raw)
+    let text = std.text.from_utf8_lossy(clean.view_of())
+    let summary = ""
+    let body = ""
+    for line in text.lines() {
+        let (_, payload) = ci_payload(line)
+        let t = payload.trim()
+        if t.starts_with("Duration  ") || t.starts_with("Start at  ") || t.starts_with("Time: ")
+            || t.starts_with("Test Suites: ") || t.starts_with("Tests: ") || t.starts_with("Tests  ")
+            || t.starts_with("Test Files  ") || t.starts_with("ok listed=") || is_unambiguous_passing_test_line(t) && !is_critical_error_line(t) {
+            continue
+        }
+        if failure_start(payload) || (summary.is_empty() && is_critical_error_line(payload)) {
+            if !summary.is_empty() { add_failure(mut blocks, summary, move body, stderr) }
+            summary = payload.trim()
+            body = ""
+        }
+        if !summary.is_empty() { body.push("$line\n") }
+    }
+    if !summary.is_empty() { add_failure(mut blocks, summary, move body, stderr) }
+}
+
+// Never suppress a diagnostic until its replacement snapshot is durable.
+priv fn save_signatures(path: str, blocks: Vec<Failure>) -> bool needs { std.sys.Fs } {
+    let signatures: Vec<Signature> = []
+    for b in blocks { signatures.push(Signature { key: b.key.clone(), summary: b.summary.clone() }) }
+    let bytes = std.bytes.of_str(std.json.encode(signatures))
+    try {
+        let af = std.sys.AtomicFile.create(path, 384u32)?
+        if (try af.write_all(bytes.view_of())) is .Err(_) {
+            std.sys.AtomicFile.abort(move af)
+            return false
+        }
+        std.sys.AtomicFile.commit(move af)?
+        true
+    } catch { std.sys.IoError { .. } => false, }
+}
+
+priv fn expire_sessions(dir: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns
+    let entries = match try std.sys.Fs.list(dir) { .Ok(v) => v, .Err(_) => return }
+    for entry in entries {
+        if !(entry.kind is .File) || !entry.name.ends_with(".json") { continue }
+        let path = std.path.join(dir, entry.name)
+        if (try std.sys.Fs.lstat(path)) is .Ok(st) {
+            if now - st.modified.ns >= 86_400_000_000_000 {
+                if (try std.sys.Fs.remove(path)) is .Err(_) { continue }
+            }
+        }
+    }
+}
+
+pub fn session_delta(tmp: str, id: str, stdout: [u8], stderr: [u8], code: u8)
+    -> Option<(Vec<u8>, Vec<u8>)> needs { std.sys.Fs, std.sys.Clock } {
+    let dir = std.path.join(tmp, "bcomp-sessions")
+    if (try std.sys.Fs.make_dir_all(dir)) is .Err(_) { return .None }
+    let st = match try std.sys.Fs.lstat(dir) { .Ok(s) => s, .Err(_) => return .None }
+    if !(st.kind is .Dir) { return .None }
+    expire_sessions(dir)
+    let path = std.path.join(dir, session_name(id))
+    let previous: Option<Vec<Signature>> = .None
+    if (try std.sys.Fs.lstat(path)) is .Ok(file) {
+        if !(file.kind is .File) || file.len > 8_388_608 { return .None }
+        let prior: Option<str> = try std.sys.Fs.read_text(path)
+        if prior is .Some(txt) { previous = try std.json.decode<Vec<Signature>>(txt) }
+    }
+    let blocks: Vec<Failure> = []
+    failures(stdout, false, mut blocks)
+    failures(stderr, true, mut blocks)
+    if blocks.is_empty() && code != 0 {
+        let out = std.text.from_utf8_lossy(stdout)
+        let err = std.text.from_utf8_lossy(stderr)
+        if !out.is_empty() || err.is_empty() { add_failure(mut blocks, "exit $code", move out, false) }
+        if !err.is_empty() { add_failure(mut blocks, "exit $code", move err, true) }
+    }
+    if !save_signatures(path, blocks) { return .None }
+    let .Some(old) = previous else { return .None }
+    if old.is_empty() && blocks.is_empty() { return .None }
+    let counts: Map<str, u64> = Map.new()
+    for s in old {
+        let n = counts.get(s.key) ?? 0u64
+        counts.insert(s.key.clone(), n + 1)
+    }
+    let same = 0u64
+    let out = ""
+    let err = ""
+    for b in blocks {
+        let n = counts.get(b.key) ?? 0u64
+        if n > 0 {
+            same = same + 1
+            counts.insert(b.key.clone(), n - 1)
+            out.push("= ${b.summary}\n")
+        } else if b.stderr { err.push(b.body) } else { out.push(b.body) }
+    }
+    for s in old {
+        let n = counts.get(s.key) ?? 0u64
+        if n > 0 {
+            out.push("FIXED ${s.summary}\n")
+            counts.insert(s.key.clone(), n - 1)
+        }
+    }
+    let header = "[bcomp delta: $same unchanged, ${old.len() - same} FIXED, ${blocks.len() - same} NEW]\n"
+    .Some((std.bytes.of_str("$header$out"), std.bytes.of_str(err)))
+}

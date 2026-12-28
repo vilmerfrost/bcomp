@@ -1,5 +1,42 @@
 namespace bcomp.torture_tests
 
+test "session bypass preserves machine output and leaves no snapshot" {
+    provide { std.sys.Host } {
+        let id = "parity-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+        let path = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$id.json")
+        for (format, expected, flag) in [
+            ("{\"ok\":true}\\n", "{\"ok\":true}\n", ""),
+            ("{\"n\":1}\\n{\"n\":2}\\n", "{\"n\":1}\n{\"n\":2}\n", ""),
+            ("FAIL a\\000FAIL b", "FAIL a\x00FAIL b", ""),
+            ("FAIL unchanged", "FAIL unchanged", "--json"),
+            ("FAIL unchanged", "FAIL unchanged", "--porcelain"),
+        ] {
+            let r = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+                program: "/bin/sh", session: id.clone(), kind: .Vitest,
+                args: ["-c", "printf \"$$1\"; exit 7", "fixture", format.clone(), flag.clone()],
+            }, false)
+            assert r.bypassed && r.exit_code == 7 && r.stdout == std.bytes.of_str(expected)
+            assert !(std.sys.Fs.exists(path) ?? false)
+        }
+    }
+}
+
+test "session recognizes a mixed retry with a changing duration" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("delta_retry_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let dir = tmp.join("run")?
+        let before = std.bytes.of_str("FAIL alpha\nExpected: x\nReceived: y\nFAIL beta\n at beta:3\nDuration  2.8s\n")
+        let after = std.bytes.of_str("FAIL gamma\n at gamma:5\nFAIL beta\n at beta:3\nDuration  3.1s\n")
+        assert bcomp.filter.session_delta(dir, "../retry", [], before.view_of(), 1).is_none()
+        let .Some((out, err)) = bcomp.filter.session_delta(dir, "../retry", [], after.view_of(), 1) else { assert false; return }
+        let text = std.text.from_utf8_lossy(out.view_of())
+        assert text.contains("1 unchanged, 1 FIXED, 1 NEW")
+        assert text.contains("FIXED FAIL alpha") && text.contains("= FAIL beta")
+        assert std.text.from_utf8_lossy(err.view_of()) == "FAIL gamma\n at gamma:5\n"
+    }
+}
+
 test "torture_1_pipeline_boundary_passes" {
     provide { std.sys.Host } {
         let r = bcomp.torture.run_torture_1_pipeline_boundary()
@@ -99,6 +136,14 @@ test "torture_15_bounded_capture_cap_and_drain_passes" {
     provide { std.sys.Host } {
         let r = bcomp.torture.run_torture_15_bounded_capture_cap_and_drain()
         assert(r.passed)
+    }
+}
+
+test "domain compression, session deltas and bounded definition slices" {
+    provide { std.sys.Host } {
+        let r = bcomp.torture.run_torture_16_domains_sessions_slices()
+        if !r.passed { dbg(r.detail) }
+        assert r.passed
     }
 }
 

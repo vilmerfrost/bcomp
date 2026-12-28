@@ -1,0 +1,133 @@
+namespace bcomp.filter
+
+priv fn domain_kind(cmd: str, text: str) -> Option<FilterKind> {
+    let c = to_ascii_lower_str(cmd)
+    if c.contains("gh run view") || (text.contains("\t") && text.contains("Z ") && (text.contains("##[") || text.contains("checkout") || text.contains("Set up job"))) { return .Some(.Ci) }
+    if c.contains("docker compose") || c.contains("docker-compose") || c.contains("psql")
+        || text.contains("SQLSTATE") || text.contains("database system is ready to accept connections")
+        || (text.contains(" | ") && text.contains("healthcheck")) { return .Some(.Docker) }
+    if c.contains("vitest") || c.contains("jest") || text.contains("PASS ") && (text.contains(".test.") || text.contains(".spec."))
+        || text.contains("✓ ") && (text.contains(".spec.") || text.contains(".test.") || text.contains("❯ ")) { return .Some(.Vitest) }
+    if c.contains("tsc") || text.contains("error TS") { return .Some(.Tsc) }
+    if c.contains("blood check") || c.contains("blood test") || text.contains("error[") && text.contains(".blood:")
+        || text.contains("ok listed=") || text.contains("[check] rejected") { return .Some(.Blood) }
+    .None
+}
+
+priv fn domain_active(k: FilterKind, cmd: str) -> bool {
+    k is .Vitest || k is .Tsc || k is .Ci || k is .Docker || k is .Blood
+        || (k is .Test && str_contains_ci(cmd, "blood test"))
+}
+
+priv struct DiagnosticGroup {
+    code: str,
+    count: u64,
+    locations: Vec<str>,
+    messages: Vec<str>,
+}
+
+// Group complete diagnostics. A differing continuation (including a type
+// expansion or source span) is itself a distinct message and must survive.
+priv fn compress_typescript(lines: Vec<str>) -> str {
+    let groups: Vec<DiagnosticGroup> = []
+    let positions: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let out = ""
+    let i = 0u64
+    while i < lines.len() {
+        let line = lines[i]
+        i = i + 1
+        let pos = line.find("error TS") ?? line.len()
+        if pos == line.len() {
+            if line.starts_with("info: compiling ") && !is_critical_error_line(line) { continue }
+            if !line.trim().is_empty() { out.push("$line\n") }
+            continue
+        }
+        let start = pos + 6u64
+        let end = start + 2u64
+        while end < line.len() && line.byte(end) >= 48u8 && line.byte(end) <= 57u8 { end = end + 1 }
+        if end == start + 2u64 || end >= line.len() || line.byte(end) != 58u8 {
+            out.push("$line\n")
+            continue
+        }
+        let code = line[start..end].clone()
+        let location = line[0u64..pos].trim()
+        let message = line[pos..line.len()].clone()
+        while i < lines.len() && !lines[i].contains("error TS") {
+            if !lines[i].trim().is_empty() { message.push("\n${lines[i]}") }
+            i = i + 1
+        }
+        if !positions.contains(code) {
+            positions.insert(code.clone(), groups.len())
+            groups.push(DiagnosticGroup { code: code.clone(), count: 0, locations: [], messages: [] })
+        }
+        let j = positions.get(code) ?? 0u64
+        groups[j].count = groups[j].count + 1
+        if groups[j].locations.len() < 3 { groups[j].locations.push(location.clone()) }
+        if seen.insert(message.clone()) {
+            groups[j].messages.push("$location $message")
+        }
+    }
+    for g in groups {
+        out.push("${g.code} ×${g.count} ${std.text.join(g.locations, " ")}")
+        if g.count > 3 { out.push(" (+${g.count - 3} more)") }
+        out.push("\n${std.text.join(g.messages, "\n")}\n")
+    }
+    out
+}
+
+priv fn ci_payload(line: str) -> (str, str) {
+    let a = line.find("\t") ?? line.len()
+    let b = if a < line.len() { line.find_from("\t", a + 1) ?? line.len() } else { line.len() }
+    let step = if b < line.len() { line[a + 1..b].clone() } else { "" }
+    let s = if b < line.len() { line[b + 1..line.len()].clone() } else { line.clone() }
+    if s.len() > 20 && s.byte(4) == 45u8 && s.byte(7) == 45u8 && s.byte(10) == 84u8 {
+        if (try s.find("Z ")) is .Ok(z) {
+            if z >= 19 && z < 40 { return (step, s[z + 2..s.len()].clone()) }
+        }
+    }
+    ("", line.clone())
+}
+
+priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
+    if k is .Tsc { return compress_typescript(lines) }
+    let out = ""
+    let count = 0u64
+    let last_step = ""
+    let failing = false
+    for raw in lines {
+        let (step, line) = if k is .Ci { ci_payload(raw) } else { ("", raw.clone()) }
+        if step != last_step {
+            last_step = step.clone()
+            failing = false
+            if !step.is_empty() { out.push("$step\n") }
+        }
+        let t = line.trim()
+        let lo = to_ascii_lower_str(t)
+        let critical = is_critical_error_line(t) || lo.contains("sqlstate") || lo.contains("panic:")
+            || lo.contains("fatal:") || lo.contains("error:") || lo.contains("crash") || lo.contains("traceback")
+            || lo.contains("exception") || lo.contains("##[error") || lo.contains("failed")
+        if critical { failing = true }
+        let noise = if k is .Ci {
+            let job = to_ascii_lower_str(step)
+            !failing && (job.starts_with("set up job") || job.contains("checkout") || job.starts_with("setup ")
+                || lo.starts_with("##[debug]") || lo.starts_with("##[command]") || lo.starts_with("remote: "))
+        } else if k is .Docker {
+            (lo.contains("healthcheck") && (lo.contains(" ok") || lo.ends_with(" healthy") || lo.contains("200")))
+                || lo.contains("ready to accept connections") || lo.contains("starting postgresql")
+                || lo.contains("startup complete") || lo.ends_with(" | ready") || lo.contains("get /health") && lo.contains("200")
+        } else {
+            t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("PASS ") || t.ends_with(" ... ok")
+                || (!(k is .Vitest) && (t.starts_with("ok ") && !t.starts_with("ok listed=")
+                    || t.starts_with("[pass] ") || t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("checked ")))
+        }
+        if noise && !critical && !(failing && (k is .Vitest || k is .Blood || k is .Test) && raw.starts_with("    ")) {
+            count = count + 1
+        } else {
+            out.push("$line\n")
+        }
+    }
+    if count == 0 { return out }
+    let label = if k is .Docker || k is .Ci { "setup/ready" } else { "passing" }
+    "[${filter_kind_name(k)}: collapsed $count $label]\n$out"
+}

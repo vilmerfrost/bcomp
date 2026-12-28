@@ -28,7 +28,7 @@
 **Goal:** Attack the #1 measured token leak (`Bash` + `exec` outputs) across both Claude and Codex with a `<1 ms` pure-Blood compressor that strips 80–95% of noisy passing/boilerplate lines while preserving **100% of errors, failing tests, non-zero exit codes, and changed code**, plus a saved raw-log escape hatch path and instant `BCOMP_OFF=1` bypass.
 
 ### 1.1 Streaming Blood Output Compressors (`filter.blood`)
-- Implement `bcomp filter [--kind auto|test|git|build|json|generic] [--max-lines N] [--save-raw-dir PATH] [--cmd "..."]` (reads stdin or `--file`, outputs compact result to stdout, preserves exact semantics):
+- Implement `bcomp filter [--kind auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood] [--max-lines N] [--save-raw-dir PATH] [--cmd "..."]` (reads stdin or `--file`, outputs compact result to stdout, preserves exact semantics):
   - **Auto-classifier** (inspects `--cmd` hint + first lines of output):
     - **`test` (`unittest` / `pytest` / `blood test` / `cargo test` / `vitest` / `jest`):** collapses passing test dots/lines & progress chatter into a 1-line summary (`ok: N passed, M failed`), keeps **100%** of failing test names, assertion diffs, tracebacks, `LIVE-FAIL` lines, and final summary.
     - **`git` (`git status` / `git diff` / `git log`):** groups untracked/clean noise, preserves every changed file header + hunk headers + added/removed lines with bounded context, truncates giant lockfile/generated/minified hunks cleanly with exact byte/line counts.
@@ -36,7 +36,7 @@
     - **`json` / `jsonl`:** collapses giant repeated arrays/records into schema + count + head/tail sample while preserving any error/status fields.
     - **`generic`:** strips ANSI escape codes, carriage-return progress bars (`\r`), consecutive duplicate lines (`x47`), and keeps head + all error/warn/fail/exception/panic/traceback/denied/EPERM lines + tail.
 - **Zero-dropped-error invariant:** any line matching error/failure/traceback/assertion/denied/signal/non-zero patterns is **never** dropped; whenever output is compressed, save the full untouched raw output under `--save-raw-dir` (default temp dir) and append a 1-line footer: `[bcomp: 14,820 -> 412 tok (-97.2%) | raw: /path/to/raw.log]`.
-- **Wrapper mode (`bcomp run -- <cmd> [args...]`):** executes `<cmd>`, captures stdout/stderr, preserves the **exact exit code**, bypasses compression immediately if `BCOMP_OFF=1`, and emits compressed output + raw log path only when output exceeds a small threshold (e.g. `> 600` chars).
+- **Wrapper mode (`bcomp run [--session ID] -- <cmd> [args...]`):** executes `<cmd>`, captures stdout/stderr, preserves the **exact exit code**, bypasses compression immediately if `BCOMP_OFF=1`, and emits compressed output + raw log path only when output exceeds a small threshold (e.g. `> 600` chars).
 
 ### 1.2 Real-Data Replay & Zero-Loss Verification (`filter_bench.blood`)
 - Implement `bcomp filter-bench [--claude-dir PATH] [--codex-dir PATH] [--days N] [--limit N]` (read-only):

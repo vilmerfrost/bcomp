@@ -31,6 +31,7 @@ pub struct PackOptions {
     pub budget: u64 = DEFAULT_BUDGET_TOKENS,
     pub cache_dir: str = "",
     pub as_json: bool = false,
+    pub slices: bool = false,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -107,6 +108,15 @@ pub struct PackedCommit {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct PackSlice {
+    pub path: str,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub symbol: str,
+    pub reason: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct PackResult {
     pub ok: bool = true,
     pub error: str = "",
@@ -124,6 +134,7 @@ pub struct PackResult {
     pub callers_callees: Vec<str>,
     pub covering_tests: Vec<str>,
     pub recent_commits: Vec<PackedCommit>,
+    pub slices: Vec<PackSlice> = [],
     pub capsule: str = "",
 }
 
@@ -3521,6 +3532,129 @@ priv fn format_footer(
     "[bcomp pack: ${format_u64_commas(out_tokens)}/${format_u64_commas(budget_tokens)} tok | full targets: ${format_u64_commas(full_target_tokens)} tok (-${format_f64_1(savings_pct)}%) | ${target_count} files, ${test_count} tests, ${commit_count} commits | cache: ${cache_status} | ${format_f64_1(elapsed_ms)} ms]\n"
 }
 
+// Charge both the encoded descriptor and every requested source byte.
+priv fn append_slices(repo: str, f: IndexedFile, syms: Vec<SymbolOutline>, terms: Vec<str>,
+    mut remaining: u64, mut slices: Vec<PackSlice>) needs { std.sys.Fs } {
+    if remaining < 80 || syms.is_empty() { return }
+    let path = std.path.join(repo, f.rel_path)
+    let st = match try std.sys.Fs.lstat(path) { .Ok(s) => s, .Err(_) => return }
+    if !(st.kind is .File) || st.len > MAX_INDEXABLE_FILE_BYTES { return }
+    let source: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(txt) = source else { return }
+    let lines = txt.lines()
+    let ranked: Vec<ScoredIdx> = []
+    for i in 0u64..syms.len() {
+        let score = score_symbol_for_terms(syms[i], terms)
+        if score > 0 { ranked.push(ScoredIdx { idx: i, score, structural: true }) }
+    }
+    if ranked.is_empty() { ranked.push(ScoredIdx { idx: 0, score: 0, structural: false }) }
+    ranked.sort_by(|a: ScoredIdx, b: ScoredIdx| -> std.Ordering {
+        if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    })
+    for hit in ranked {
+        let sym = syms[hit.idx]
+        let start = sym.line_start.to_u64()
+        if start == 0 || start > lines.len() { continue }
+        let limit = std.num.min(lines.len(), std.num.max(start, sym.line_end.to_u64()))
+        let slice = PackSlice {
+            path: f.rel_path.clone(), symbol: sym.name.clone(),
+            start_line: start, end_line: limit,
+            reason: if hit.score > 0 { "task match" } else { "target definition" },
+        }
+        let cost = std.json.encode(slice).len() + 1
+        let end = start - 1
+        while end < limit && end < start + 40 {
+            let next = cost + lines[end].len() + 1
+            if next > remaining { break }
+            cost = next
+            end = end + 1
+        }
+        if end >= start {
+            slice.end_line = end
+            slices.push(move slice)
+            remaining = remaining - cost
+        }
+        if remaining < 80 { break }
+    }
+}
+
+priv fn finish_capsule(move prelim_body: str, budget: u64, full_target_tokens: u64, targets: u64,
+    tests: u64, commits: u64, cache_status: str, elapsed_ms: f64) -> str {
+    // Compute exact footer and verify final output NEVER exceeds budget tokens
+    let max_bytes = budget * 4
+    let est_with_footer = bcomp.filter.est_tokens(prelim_body.len() + 140)
+    let savings_pct = if full_target_tokens > 0 && est_with_footer < full_target_tokens {
+        ((full_target_tokens - est_with_footer).to_f64() * 100.0) / full_target_tokens.to_f64()
+    } else {
+        0.0
+    }
+
+    let footer = format_footer(
+        est_with_footer,
+        budget,
+        full_target_tokens,
+        savings_pct,
+        targets,
+        tests,
+        commits,
+        cache_status,
+        elapsed_ms,
+    )
+
+    // Recompute exact token count with actual footer length (1 refinement pass)
+    let total_bytes = prelim_body.len() + 1 + footer.len()
+    let final_body = if total_bytes <= max_bytes {
+        prelim_body
+    } else if max_bytes > footer.len() + 1 {
+        let keep = prelim_body.floor_char_boundary(max_bytes - footer.len() - 1)
+        prelim_body[0..keep].clone()
+    } else {
+        ""
+    }
+
+    let exact_tok = bcomp.filter.est_tokens(final_body.len() + 1 + footer.len())
+    let exact_savings = if full_target_tokens > 0 && exact_tok < full_target_tokens {
+        ((full_target_tokens - exact_tok).to_f64() * 100.0) / full_target_tokens.to_f64()
+    } else {
+        0.0
+    }
+    let exact_footer = format_footer(
+        exact_tok,
+        budget,
+        full_target_tokens,
+        exact_savings,
+        targets,
+        tests,
+        commits,
+        cache_status,
+        elapsed_ms,
+    )
+
+    let capsule = if final_body.is_empty() {
+        if exact_footer.len() <= max_bytes {
+            exact_footer
+        } else {
+            let cut = exact_footer.floor_char_boundary(max_bytes)
+            exact_footer[0..cut].clone()
+        }
+    } else {
+        let combined = "${final_body}\n${exact_footer}"
+        if combined.len() <= max_bytes {
+            combined
+        } else {
+            let over = combined.len() - max_bytes
+            if final_body.len() > over + 1 {
+                let keep = final_body.floor_char_boundary(final_body.len() - over)
+                "${final_body[0..keep]}\n${exact_footer}"
+            } else {
+                let cut = combined.floor_char_boundary(max_bytes)
+                combined[0..cut].clone()
+            }
+        }
+    }
+    capsule
+}
+
 pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let t0 = std.perf.now_ns()
 
@@ -3756,6 +3890,8 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
     // Batch-pread symbols ONLY for the selected target files (<= 12 tiny preads on one fd!)
     let preloaded_target_syms = load_target_symbols_batch(cache.detail_path, cache.files, target_indices)
 
+    let slices: Vec<PackSlice> = []
+    let remaining = if max_bytes > 12 { max_bytes - 12 } else { 0u64 }
     for t in 0..target_indices.len() {
         let tidx = target_indices[t]
         let f = cache.files[tidx]
@@ -3790,6 +3926,13 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
 
         let lazy_syms = preloaded_target_syms[t]
         let total_syms = if f.detail_loaded { f.symbols.len() } else { lazy_syms.len() }
+        if opts.slices {
+            if f.detail_loaded {
+                append_slices(repo_abs, f, f.symbols, terms, mut remaining, mut slices)
+            } else {
+                append_slices(repo_abs, f, lazy_syms, terms, mut remaining, mut slices)
+            }
+        }
         let sym_included: u64 = 0
         if total_syms == 0 {
             let note = "(no top-level symbols extracted)\n"
@@ -3876,78 +4019,8 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
     let elapsed_ns = std.perf.now_ns() - t0
     let elapsed_ms = elapsed_ns.to_f64() / 1000000.0
 
-    // Compute exact footer and verify final output NEVER exceeds budget tokens
-    let prelim_body = out.to_str() ?? ""
-    let est_with_footer = bcomp.filter.est_tokens(prelim_body.len() + 140)
-    let savings_pct = if full_target_tokens > 0 && est_with_footer < full_target_tokens {
-        ((full_target_tokens - est_with_footer).to_f64() * 100.0) / full_target_tokens.to_f64()
-    } else {
-        0.0
-    }
-
-    let footer = format_footer(
-        est_with_footer,
-        budget,
-        full_target_tokens,
-        savings_pct,
-        packed_targets.len(),
-        included_tests.len(),
-        included_commits.len(),
-        cache_status,
-        elapsed_ms,
-    )
-
-    // Recompute exact token count with actual footer length (1 refinement pass)
-    let total_bytes = prelim_body.len() + 1 + footer.len()
-    let final_body = if total_bytes <= max_bytes {
-        prelim_body
-    } else if max_bytes > footer.len() + 1 {
-        let keep = prelim_body.floor_char_boundary(max_bytes - footer.len() - 1)
-        prelim_body[0..keep].clone()
-    } else {
-        ""
-    }
-
-    let exact_tok = bcomp.filter.est_tokens(final_body.len() + 1 + footer.len())
-    let exact_savings = if full_target_tokens > 0 && exact_tok < full_target_tokens {
-        ((full_target_tokens - exact_tok).to_f64() * 100.0) / full_target_tokens.to_f64()
-    } else {
-        0.0
-    }
-    let exact_footer = format_footer(
-        exact_tok,
-        budget,
-        full_target_tokens,
-        exact_savings,
-        packed_targets.len(),
-        included_tests.len(),
-        included_commits.len(),
-        cache_status,
-        elapsed_ms,
-    )
-
-    let capsule = if final_body.is_empty() {
-        if exact_footer.len() <= max_bytes {
-            exact_footer
-        } else {
-            let cut = exact_footer.floor_char_boundary(max_bytes)
-            exact_footer[0..cut].clone()
-        }
-    } else {
-        let combined = "${final_body}\n${exact_footer}"
-        if combined.len() <= max_bytes {
-            combined
-        } else {
-            let over = combined.len() - max_bytes
-            if final_body.len() > over + 1 {
-                let keep = final_body.floor_char_boundary(final_body.len() - over)
-                "${final_body[0..keep]}\n${exact_footer}"
-            } else {
-                let cut = combined.floor_char_boundary(max_bytes)
-                combined[0..cut].clone()
-            }
-        }
-    }
+    let capsule = finish_capsule(out.to_str() ?? "", budget, full_target_tokens, packed_targets.len(),
+        included_tests.len(), included_commits.len(), cache_status, elapsed_ms)
 
     let actual_out_tokens = bcomp.filter.est_tokens(capsule.len())
     let final_savings = if full_target_tokens > 0 && actual_out_tokens < full_target_tokens {
@@ -3973,6 +4046,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
         callers_callees: move included_neighbors,
         covering_tests: move included_tests,
         recent_commits: move included_commits,
+        slices,
         capsule: move capsule,
     }
 }

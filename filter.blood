@@ -17,6 +17,11 @@ pub enum FilterKind {
     Snapshot,
     Search,
     Mcp,
+    Vitest,
+    Tsc,
+    Ci,
+    Docker,
+    Blood,
     Generic,
 }
 
@@ -30,11 +35,21 @@ pub fn filter_kind_name(k: FilterKind) -> str {
         .Snapshot => "snapshot",
         .Search => "search",
         .Mcp => "mcp",
+        .Vitest => "vitest",
+        .Tsc => "tsc",
+        .Ci => "ci",
+        .Docker => "docker",
+        .Blood => "blood",
         .Generic => "generic",
     }
 }
 
 pub fn parse_filter_kind(s: str) -> Option<FilterKind> {
+    if s == "vitest" || s == "jest" { return .Some(.Vitest) }
+    if s == "tsc" || s == "vue-tsc" { return .Some(.Tsc) }
+    if s == "ci" { return .Some(.Ci) }
+    if s == "docker" || s == "psql" { return .Some(.Docker) }
+    if s == "blood" { return .Some(.Blood) }
     if s == "auto" {
         .Some(.Auto)
     } else if s == "test" {
@@ -193,6 +208,7 @@ pub struct RunOptions {
     pub boundary: FilterBoundary = FilterBoundary.ToolResult,
     pub verbatim: bool = false,
     pub force_compress: bool = false,
+    pub session: str = "",
     pub max_capture_bytes: u64 = 0,
 }
 
@@ -1101,6 +1117,9 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
         if str_contains_ci(cmd_hint, "--json") || from_cmd is .Some(.Json) {
             return .Json
         }
+    }
+    if !clean_text.is_empty() && !str_contains_ci(cmd_hint, "blood test") {
+        if domain_kind(cmd_hint, clean_text) is .Some(domain) { return domain }
     }
     if from_cmd is .Some(k) {
         return k
@@ -4655,8 +4674,8 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         }
     }
 
-    // Short output passthrough: exact raw bytes, zero overhead
-    if raw_len <= threshold {
+    // Keep the short-output fast path for general-purpose filters.
+    if raw_len <= threshold && !domain_active(opts.kind, opts.cmd_hint) && !(opts.kind is .Auto && domain_kind(opts.cmd_hint, "").is_some()) {
         let detected = if opts.kind is .Auto {
             if classify_from_cmd(opts.cmd_hint) is .Some(ck) {
                 ck
@@ -4711,7 +4730,10 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         } else {
             opts.kind
         }
-        let inner_comp = compress_large_streaming(body_slice, kind, max_lines)
+        let inner_comp = if domain_active(kind, eff_cmd_hint) {
+            let all = strip_ansi_and_cr(body_slice)
+            compress_domain(kind, split_lines_fast(bytes_to_lossy_str(all.view_of())))
+        } else { compress_large_streaming(body_slice, kind, max_lines) }
         let compressed_str = if env.unwrapped {
             prepend_codex_header(env.status_header, move inner_comp)
         } else {
@@ -4766,7 +4788,8 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     }
 
     let inner_compressed = match kind {
-        .Test => compress_test(lines, max_lines),
+        .Vitest | .Tsc | .Ci | .Docker | .Blood => compress_domain(kind, lines),
+        .Test => if domain_active(kind, eff_cmd_hint) { compress_domain(kind, lines) } else { compress_test(lines, max_lines) },
         .Git => compress_git(lines, max_lines, eff_cmd_hint),
         .Build => compress_build(lines, max_lines),
         .Json => compress_json(clean_str, lines, max_lines),
@@ -5432,6 +5455,16 @@ pub fn run_wrapped_command_captured(
         }
     }
 
+    // Machine output and incomplete captures must never enter session storage.
+    if !opts.session.is_empty() && out_omitted == 0 && err_omitted == 0 && !raw_stderr.contains(0u8) {
+        if session_delta(std.sys.temp_dir(), opts.session, raw_stdout.view_of(), raw_stderr.view_of(), exit_code) is .Some((out, err)) {
+            return WrappedRunResult {
+                exit_code, stdout: out, stderr: err, bypassed: false,
+                stdout_drained_bytes: out_drained, stdout_omitted_bytes: 0,
+                stderr_drained_bytes: err_drained, stderr_omitted_bytes: 0, raw_path: "", spawn_error: "",
+            }
+        }
+    }
     let hint = build_cmd_hint(opts.program, opts.args)
     let out_final: Vec<u8> = Vec.new()
     let saved_raw_path: str = ""
@@ -5749,7 +5782,7 @@ priv fn build_adversarial_suite() -> Vec<AdversarialCase> {
         cases.push(AdversarialCase {
             name: "vitest_assertion_failure",
             cmd_hint: "vitest run",
-            expected_kind: FilterKind.Test,
+            expected_kind: FilterKind.Vitest,
             payload: b.to_str() ?? "",
             markers: make_markers("src/router.test.ts > matches wildcard path", "AssertionError: expected '/v2/users'", "1 failed | 30 passed"),
         })
@@ -5793,7 +5826,7 @@ priv fn build_adversarial_suite() -> Vec<AdversarialCase> {
         cases.push(AdversarialCase {
             name: "blood_check_diagnostic",
             cmd_hint: "blood check",
-            expected_kind: FilterKind.Build,
+            expected_kind: FilterKind.Blood,
             payload: b.to_str() ?? "",
             markers: make_markers("src/filter.blood:119:12: error: type mismatch", "let x: u64 = name", "check failed"),
         })
@@ -5814,12 +5847,17 @@ priv fn build_adversarial_suite() -> Vec<AdversarialCase> {
         cases.push(AdversarialCase {
             name: "tsc_type_errors",
             cmd_hint: "tsc --noEmit",
-            expected_kind: FilterKind.Build,
+            expected_kind: FilterKind.Tsc,
             payload: b.to_str() ?? "",
             markers: make_markers("src/api/client.ts(84,15): error TS2322", "src/api/auth.ts(19,7): error TS2339", "Found 2 errors"),
         })
     }
 
+    append_adversarial_cases(mut cases)
+    cases
+}
+
+priv fn append_adversarial_cases(mut cases: Vec<AdversarialCase>) {
     // 11. C/C++ clang compile + linker undefined reference
     {
         let b = std.bytes.Bytes.new()
@@ -6076,7 +6114,6 @@ priv fn build_adversarial_suite() -> Vec<AdversarialCase> {
         })
     }
 
-    cases
 }
 
 pub fn run_error_retention_suite() -> ErrorRetentionReport {
