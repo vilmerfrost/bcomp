@@ -51,7 +51,7 @@ priv fn make_tool_result_json(text: str, is_error: bool) -> str {
 priv fn tools_list_result_json() -> str {
     let pack_tool = "{\"name\":\"bcomp_pack\",\"description\":\"Compile a hard-budgeted task capsule for a repository: ranked file outlines (signatures + line ranges), 1-hop callers/callees, covering tests, and recent git commits.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"repo\":{\"type\":\"string\",\"description\":\"Path to target repository (read-only)\"},\"task\":{\"type\":\"string\",\"description\":\"Task description or search keywords\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional explicit file paths to prioritize (array or comma-separated)\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum output tokens (default 4000)\",\"default\":4000},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"repo\",\"task\"]}}"
     let read_tool = "{\"name\":\"bcomp_read_check\",\"description\":\"Per-session duplicate-read blocker. Returns MISS on first read, a 1-line HIT stub ('unchanged since turn N (sha256 match)') on duplicate unchanged reads, FORCE when force=true, or CHANGED if modified on disk.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"session\":{\"type\":\"string\",\"description\":\"Session identifier\"},\"file\":{\"type\":\"string\",\"description\":\"Path to file to check\"},\"range\":{\"type\":\"string\",\"description\":\"Optional 1-indexed inclusive line range L1:L2\"},\"force\":{\"type\":\"boolean\",\"description\":\"Force verbatim re-read even if sha256 matches\",\"default\":false},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"session\",\"file\"]}}"
-    let filter_tool = "{\"name\":\"bcomp_filter\",\"description\":\"Compress noisy shell, test, git diff, build, JSON, browser snapshot, code search, or giant MCP/thread payloads while preserving 100% of errors, interactive refs, links, and diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw tool output text to compress\"},\"kind\":{\"type\":\"string\",\"enum\":[\"auto\",\"test\",\"git\",\"build\",\"json\",\"snapshot\",\"search\",\"mcp\",\"generic\"],\"description\":\"Output category (default auto)\",\"default\":\"auto\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional command or tool hint for auto-classification\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"Target non-error line cap (default 80)\",\"default\":80},\"save_raw\":{\"type\":\"boolean\",\"description\":\"Save redacted 0600 raw log escape hatch when compressed (default false)\",\"default\":false},\"raw_dir\":{\"type\":\"string\",\"description\":\"Optional directory for redacted 0600 raw escape logs\"}},\"required\":[\"input\"]}}"
+    let filter_tool = "{\"name\":\"bcomp_filter\",\"description\":\"Compress noisy shell, test, git diff, build, JSON, browser snapshot, code search, or giant MCP/thread payloads while preserving 100% of errors, interactive refs, links, and diffs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"input\":{\"type\":\"string\",\"description\":\"Raw tool output text to compress\"},\"kind\":{\"type\":\"string\",\"enum\":${std.json.encode(bcomp.KINDS.split("|"))},\"description\":\"Output category (default auto)\",\"default\":\"auto\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional command or tool hint for auto-classification\"},\"max_lines\":{\"type\":\"integer\",\"description\":\"Target non-error line cap (default 80)\",\"default\":80},\"save_raw\":{\"type\":\"boolean\",\"description\":\"Save redacted 0600 raw log escape hatch when compressed (default false)\",\"default\":false},\"raw_dir\":{\"type\":\"string\",\"description\":\"Optional directory for redacted 0600 raw escape logs\"}},\"required\":[\"input\"]}}"
     let rules_tool = "{\"name\":\"bcomp_rules_match\",\"description\":\"Just-In-Time rule injector (<1 ms). Matches only declarative rules whose globs/commands trigger for the upcoming action, enforces strict token budget, deduplicates per session, and honors BCOMP_OFF=1.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"rules\":{\"type\":\"string\",\"description\":\"Path to TOML/Markdown rules file or directory\"},\"files\":{\"oneOf\":[{\"type\":\"array\",\"items\":{\"type\":\"string\"}},{\"type\":\"string\"}],\"description\":\"Optional file paths to match against rule globs\"},\"file\":{\"type\":\"string\",\"description\":\"Optional single file path alias\"},\"cmd\":{\"type\":\"string\",\"description\":\"Optional shell command trigger to match\"},\"session\":{\"type\":\"string\",\"description\":\"Optional session ID for per-session rule deduplication\"},\"budget\":{\"type\":\"integer\",\"description\":\"Strict maximum injected tokens (default 800)\",\"default\":800},\"cache_dir\":{\"type\":\"string\",\"description\":\"Optional cache directory override\"}},\"required\":[\"rules\"]}}"
     "{\"tools\":[${pack_tool},${read_tool},${filter_tool},${rules_tool}]}"
 }
@@ -188,7 +188,7 @@ priv fn handle_tool_call(
             bcomp.filter.FilterKind.Auto
         } else {
             let .Some(k) = bcomp.filter.parse_filter_kind(kind_str) else {
-                return json_response_ok(id_json, make_tool_result_json("error: invalid kind '${kind_str}'", true))
+                return json_response_ok(id_json, make_tool_result_json("error: invalid kind '${kind_str}' (expected ${bcomp.KINDS})", true))
             }
             k
         }
@@ -415,10 +415,20 @@ priv fn drain_prefix(mut buf: std.bytes.Bytes, count: u64) {
     buf = move next
 }
 
+// The cursor is relative to the current frame and resets on every drain.
+priv fn next_newline(bytes: [u8], mut scanned: u64) -> Option<u64> {
+    while scanned < bytes.len() {
+        if bytes[scanned] == 10u8 { return .Some(scanned) }
+        scanned += 1
+    }
+    .None
+}
+
 pub fn run_mcp_stdio(opts: McpOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let buf = std.bytes.Bytes.with_capacity(8192)
     let crlfcrlf = std.bytes.of_str("\r\n\r\n")
 
+    let scanned = 0u64
     while true {
         // Process all complete messages currently buffered before reading more
         let progressed = true
@@ -436,12 +446,14 @@ pub fn run_mcp_stdio(opts: McpOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, 
             }
             if ws_skip > 0 {
                 drain_prefix(mut buf, ws_skip)
+                scanned = 0
                 if buf.len() == 0 {
                     break
                 }
             }
 
             if starts_with_ci(buf.view_of(), "content-length:") {
+                scanned = 0
                 match find_subslice(buf.view_of(), crlfcrlf.view_of()) {
                     .Some(hdr_end) => {
                         let hdr_str = std.text.from_utf8_lossy(buf.view_of()[0..hdr_end])
@@ -473,17 +485,11 @@ pub fn run_mcp_stdio(opts: McpOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, 
                 }
             } else {
                 // Newline-delimited JSON-RPC
-                let nl_pos: Option<u64> = .None
-                for i in 0..buf.len() {
-                    if buf.view_of()[i] == 10u8 {
-                        nl_pos = .Some(i)
-                        break
-                    }
-                }
-                match nl_pos {
+                match next_newline(buf.view_of(), mut scanned) {
                     .Some(pos) => {
                         let line_str = std.text.from_utf8_lossy(buf.view_of()[0..pos])
                         drain_prefix(mut buf, pos + 1)
+                        scanned = 0
                         match handle_jsonrpc_message(line_str, opts.cache_dir) {
                             .Some(resp) => {
                                 if !write_framed_response(resp, false) {
@@ -519,4 +525,14 @@ pub fn run_mcp_stdio(opts: McpOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, 
         }
     }
     0
+}
+
+test "MCP resumes at the first unread byte and lists every accepted kind" {
+    let pos = 0u64
+    let partial = "x".repeat(8192)
+    assert next_newline(std.bytes.of_str(partial), mut pos) is .None
+    assert pos == 8192
+    assert next_newline(std.bytes.of_str("${partial}{}\n{}\n"), mut pos) == .Some(8194)
+    let schema = tools_list_result_json()
+    assert schema.contains(std.json.encode(bcomp.KINDS.split("|")))
 }

@@ -28,11 +28,13 @@ priv struct DiagnosticGroup {
 
 // Group complete diagnostics. A differing continuation (including a type
 // expansion or source span) is itself a distinct message and must survive.
-priv fn compress_typescript(lines: Vec<str>) -> str {
+priv fn compress_typescript(lines: Vec<str>, max_lines: u64) -> str {
     let groups: Vec<DiagnosticGroup> = []
     let positions: Map<str, u64> = Map.new()
     let seen: Set<str> = Set.new()
     let out = ""
+    let ordinary = 0u64
+    let omitted = new_fold()
     let i = 0u64
     while i < lines.len() {
         let line = lines[i]
@@ -40,7 +42,12 @@ priv fn compress_typescript(lines: Vec<str>) -> str {
         let pos = line.find("error TS") ?? line.len()
         if pos == line.len() {
             if line.starts_with("info: compiling ") && !is_critical_error_line(line) { continue }
-            if !line.trim().is_empty() { out.push("$line\n") }
+            if !line.trim().is_empty() {
+                if ordinary < max_lines || is_critical_error_line(line) {
+                    out.push("$line\n")
+                    ordinary += 1
+                } else { fold_line(mut omitted, line) }
+            }
             continue
         }
         let start = pos + 6u64
@@ -54,6 +61,7 @@ priv fn compress_typescript(lines: Vec<str>) -> str {
         let location = line[0u64..pos].trim()
         let message = line[pos..line.len()].clone()
         while i < lines.len() && !lines[i].contains("error TS") {
+            if !lines[i].starts_with(" ") && !lines[i].starts_with("\t") && !is_diagnostic_continuation(lines[i]) { break }
             if !lines[i].trim().is_empty() { message.push("\n${lines[i]}") }
             i = i + 1
         }
@@ -63,16 +71,16 @@ priv fn compress_typescript(lines: Vec<str>) -> str {
         }
         let j = positions.get(code) ?? 0u64
         groups[j].count = groups[j].count + 1
-        if groups[j].locations.len() < 5 { groups[j].locations.push(location.clone()) }
+        groups[j].locations.push(location.clone())
         if seen.insert(message.clone()) {
             groups[j].messages.push("$location $message")
         }
     }
+    let tail = std.bytes.Bytes.new()
+    fold_end(mut omitted, mut tail, "", "lines omitted")
+    out.push(tail.to_str() ?? "")
     for g in groups {
-        let shown: u64 = if g.count > 5 { 3 } else { g.locations.len() }
-        out.push("${g.code} ×${g.count} ${std.text.join(g.locations[0..shown].to_vec(), " ")}")
-        if g.count > shown { out.push(" (+${g.count - shown} more)") }
-        out.push("\n${std.text.join(g.messages, "\n")}\n")
+        out.push("${g.code} ×${g.count} ${std.text.join(g.locations, " ")}\n${std.text.join(g.messages, "\n")}\n")
     }
     out
 }
@@ -119,16 +127,27 @@ priv fn docker_noise(lo: str) -> bool {
         || lo.contains("startup complete") || lo.ends_with(" | ready")
 }
 
-priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
-    if k is .Tsc { return compress_typescript(lines) }
-    // (line, hidden when three or more such lines exist)
+priv fn flush_domain_gap(mut omitted: Fold, mut rows: Vec<(str, bool)>) {
+    if omitted.count == 0 { return }
+    let marker = std.bytes.Bytes.new()
+    fold_end(mut omitted, mut marker, "", "lines omitted")
+    rows.push((marker.to_str() ?? "", false))
+}
+
+priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
+    if k is .Tsc { return compress_typescript(lines, max_lines) }
+    // Budget ordinary rows only. Preserve job boundaries and diagnostic context.
     let rows: Vec<(str, bool)> = []
+    let ordinary = 0u64
+    let omitted = new_fold()
+    let test_output = k is .Vitest || k is .Blood || k is .Test
     let count = 0u64
     let last_job = ""
     let last_step = ""
     let failing = false
     for raw in lines {
         let (job_name, step, line) = if k is .Ci { ci_payload(raw) } else { ("", "", raw.clone()) }
+        if job_name != last_job || step != last_step { flush_domain_gap(mut omitted, mut rows) }
         if job_name != last_job {
             last_job = job_name.clone()
             last_step = ""
@@ -157,15 +176,31 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
                 || (!(k is .Vitest) && (t.starts_with("ok ") && !t.starts_with("ok listed=")
                     || t.starts_with("[pass] ") || t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("checked ")))
         }
-        if noise && !critical && !(failing && (k is .Vitest || k is .Blood || k is .Test) && raw.starts_with("    ")) {
+        if noise && !critical && !(failing && test_output && raw.starts_with("    ")) {
             count = count + 1
-            rows.push((line, true))
+            if count < 3 { rows.push((line, true)) }
         } else {
-            rows.push((line, false))
+            let must_keep = critical || is_summary_line(t) || is_diagnostic_continuation(line)
+                || (test_output && (is_failure_section_start(t) || is_silent_test_regression_line(line)
+                    || (failing && (line.starts_with("    ") || t.starts_with("- ") || t.starts_with("+ ") || t.starts_with("❯ ")))))
+                || (k is .Docker && (lo.contains("healthcheck") || lo.contains("get /health") || lo.contains("unhealthy")))
+            if !must_keep && ordinary >= max_lines {
+                fold_line(mut omitted, line)
+            } else {
+                if !must_keep { ordinary += 1 }
+                flush_domain_gap(mut omitted, mut rows)
+                rows.push((line, false))
+            }
         }
     }
+    flush_domain_gap(mut omitted, mut rows)
     let out = ""
-    for (line, noise) in rows { if !noise || count < 3 { out.push("$line\n") } }
+    for (line, noise) in rows {
+        if !noise || count < 3 {
+            out.push(line)
+            if !line.ends_with("\n") { out.push("\n") }
+        }
+    }
     if count < 3 { return out }
     let label = if k is .Docker || k is .Ci { "setup/ready" } else { "passing" }
     "[${filter_kind_name(k)}: collapsed $count $label]\n$out"
@@ -190,6 +225,6 @@ test "CI keeps separate job headers with identical step names" {
         "linux\tTest\t2026-01-02T03:04:05Z ##[error]bad",
         "linux\tTest\t2026-01-02T03:04:06Z detail",
         "mac\tTest\t2026-01-02T03:04:07Z ##[error]bad",
-    ])
+    ], 80)
     assert output == "[job: linux]\nTest\n##[error]bad\ndetail\n[job: mac]\nTest\n##[error]bad\n"
 }

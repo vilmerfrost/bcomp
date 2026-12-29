@@ -25,7 +25,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bcomp`)
-- Run `./bcomp torture-check --all --json` (`17/17` torture checks) after filter, auditor, pack, hook, or MCP edits.
+- Run `./bcomp torture-check --all --json` (`19/19` torture checks) after filter, auditor, pack, hook, or MCP edits.
 - Resolve relative paths with `read_cache.absolute_path` (real OS cwd via `std.sys.Fs.resolve(".")`), never `$PWD`: it goes stale when a parent spawns `bcomp` with another cwd.
 - Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `2` (runtime failure stays `1`, `bcomp hook` always exits `0`), `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets. Use documentation ranges for network fixtures.
@@ -34,4 +34,6 @@ Torture #16 checks domain compression, `run --session` and `pack --slices --json
 
 Torture #17 checks readable failures: library frames fold into one counted line, no marker hides fewer than three lines, and the raw log path is the last line.
 
-Version `1.5.0`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` in `main.blood` and tests.
+Version `1.5.1`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` in `main.blood` and tests.
+
+Torture #18 checks large-log redaction, lint paths, failure titles, domain limits, commit attribution, grouped search matches and JSON errors. #19 checks signal forwarding, inherited pipes and multi-read MCP frames. Keep CLI and MCP kinds in `KINDS`. Bash replacements use `updatedToolOutput`. Partial reads have separate cache keys. Ignore durations only in session hashes. Slice JSON omits the text capsule.

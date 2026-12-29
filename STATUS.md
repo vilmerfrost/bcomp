@@ -1,8 +1,8 @@
 # bcomp Status
 
-- **Version:** `1.5.0`
+- **Version:** `1.5.1`
 - **Toolchain:** Blood `0.0.26`
-- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and the adversarial torture suite verified (`17/17` including domains, retries, slices and readable failures. Round 4 covers JSON, NDJSON and NUL auto-bypass, basename ranking, read-only `TMPDIR`, bounded capture)
+- **Status:** The 19 torture checks cover capture, redaction, diagnostic retention, session changes, slice budgets, hooks and MCP.
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
@@ -17,6 +17,15 @@
 | **Round-2 Hardening:** Native `<1 ms` Claude Code hook (`bcomp hook`), Codex `exec` wrapper unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite | Done | Pure-Blood fail-open hook (`hook.blood`), Codex `exec` envelope unwrapping + single-pass `>1 MB` log streaming + secret redaction + `bcomp gc` (`filter.blood`), and Round-2 torture suite (`torture.blood`, `torture_tests.blood`); `0` lint findings, `44/44` tests passing, `8/8` torture checks passing (`16.1 ms` on 10 MB log bomb, `-99.9%`), Codex `exec` compression jumped `-27.4%` -> `-51.6%` |
 | **Slice 4:** Antigravity (P0) + Factory Droid + Muse 5-provider support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and `12/12` torture suite | Done | 5-provider multi-account discovery & streaming parsers (`audit.blood`, `filter_bench.blood`, `bench.blood`), lossless-signal `snapshot`/`search`/`mcp` compressors (`filter.blood`, `mcp.blood`), read-only `bcomp turn0-export` (`turn0.blood`, `main.blood`), and Round-3 torture suite (`torture.blood`); `0` lint findings, **`51/51` tests passing**, **`12/12` torture checks passing**, `8.46 GB` scanned at **`710–1,276 MB/s`** (`71 MB` RSS, `0` malformed lines), **`98.0M` filter tokens saved** (`-47.3%`) across 238.7k calls |
 | **v1.5:** faster filter and pack, readable failures, one help page per command | Done | See the v1.5 summary below. `77/77` tests, `17/17` torture checks, `0` lint findings |
+| **v1.5.1** | Done | Preserve diagnostics and commit boundaries, forward signals, cap domain logs and emit smaller agent responses. Slice token counts include the JSON and its trailing newline. Savings use tenths of a percent. |
+
+## v1.5.1 changes
+
+- Non-verbatim filtering redacts recognized tokens above 1 MiB. Ruff and ESLint keep file paths. Test output keeps Unicode failure markers and numbered Mocha failures. Git subjects and patch headers stay with their commits.
+- Known Git, search, JSON, MCP and snapshot commands keep their format. Domain filters limit ordinary lines and retain diagnostics, including all TypeScript locations. Empty JSON error fields no longer force a record into the error list.
+- During capture, `run` forwards INT and TERM, flushes both streams and returns 130 or 143. After the direct child exits, 200 ms of silence ends the drain. Later writes from background jobs can encounter a closed pipe.
+- Session hashes normalize seconds and milliseconds. Printed text keeps the original durations. Interrupted runs skip session updates.
+- Search appends to indexed per-file lists. MCP resumes newline scans at the last byte checked. The CLI and MCP share the same kind list.
 
 ---
 
@@ -95,8 +104,8 @@
 - **Native `<1 ms` Fail-Open Claude Code Hook (`hook.blood`):**
   - CLI: `bcomp hook --event PreToolUse|PostToolUse|UserPromptSubmit [--rules PATH] [--cache-dir PATH] [--raw-dir PATH] [--budget 800]`.
   - Reads Claude Code hook JSON from `stdin` via zero-copy `std.json.Cursor` and emits valid Claude Code `hookSpecificOutput` JSON to `stdout`:
-    - **`UserPromptSubmit` / `PreToolUse`:** runs `bcomp rules match` (against `tool_input.file_path`, `tool_input.command`, or prompt text + path-like prompt tokens) and `bcomp read-check` (for `Read` / `read_file` / `code_read` calls), emitting `hookSpecificOutput.additionalContext` only when matched (empty stdout / exit `0` when nothing matched).
-    - **`PostToolUse`:** compresses noisy `Bash` tool responses at `--boundary tool-result`, saving redacted `0600` raw escape logs under `--raw-dir`.
+    - **`UserPromptSubmit` / `PreToolUse`:** runs `bcomp rules match` (against `tool_input.file_path`, `tool_input.command`, or prompt text + path-like prompt tokens) and `bcomp read-check` (for `Read` / `read_file` / `code_read` calls), emitting `hookSpecificOutput.additionalContext` only when matched (empty stdout / exit `0` when nothing matched). Partial reads use their own key even if only an offset or a limit is supplied.
+    - **`PostToolUse`** returns compressed Bash results in `hookSpecificOutput.updatedToolOutput`, preserving separate stdout and stderr, `interrupted` and `isImage`. The hook saves redacted `0600` raw logs under `--raw-dir`.
   - **100% Fail-Open Guarantee:** `BCOMP_OFF=1`, malformed/empty stdin JSON, missing rules file, read-only cache/raw dir, or unexpected errors ALWAYS exit `0` with safe no-op stdout and zero stderr noise (`<0.5 ms` verified).
 - **Codex `exec` Wrapper Unwrapping & High-Throughput Large-Log Path (`filter.blood`):**
   - Recognizes Codex `exec` wrapper envelopes (`Chunk ID:`, `Wall time:` / `Wall time ... seconds`, `Process exited with code ...`, `Exit code:`, `Original token count:`, `Script completed`, `Script failed`, `Script running with cell ID ...`, `Output:\n...`), unwraps the inner stdout/stderr body, classifies accurately (`test`/`git`/`build`/`json`/`generic`), compresses embedded large JSON / long non-error lines, and preserves the exit-code/status header line + 100% of error lines.
@@ -182,6 +191,7 @@
     - Automatically detects file/directory edits and performs incremental re-parsing of only changed files.
 - **Hard-Budgeted Task Capsule Compiler (`bcomp pack`):**
   - CLI: `bcomp pack --repo PATH --task "..." [--files f1,f2] [--budget 4000] [--cache-dir PATH] [--slices] [--json]`.
+  - `--slices` emits budgeted JSON without a second copy of the text capsule. If metadata would exceed the budget, the response contains only `slices`. Budgets below four tokens return `{}`.
   - Ranks files using zero-allocation case-insensitive query matching across stems, paths, and symbol names, explicit `--files` boosts, 1-hop caller/callee edges, covering test discovery (by import graph, filename stem, and Blood namespace), and recent git commits touching ranked files.
   - Packs strictly within `--budget` estimated tokens in deterministic priority order: (1) Target file outlines & local imports, (2) Direct callers/callees & covering tests, (3) Recent git commits, (4) Exact token/savings/cache/latency footer. Enforces `est_tokens(output) <= budget` strictly.
 - **Per-Session Duplicate-Read Blocker (`read_cache.blood`):**

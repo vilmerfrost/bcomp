@@ -1,0 +1,132 @@
+namespace bcomp.torture
+
+priv fn filtered(cmd: str, log: str) -> str {
+    out_text_of(bcomp.filter.filter_in_memory(std.bytes.of_str(log),
+        bcomp.filter.FilterOptions { cmd_hint: cmd.clone(), threshold_bytes: 1, max_lines: 8, save_raw: false }))
+}
+
+pub fn run_torture_18_diagnostics() -> TortureCaseResult {
+    let bad: Vec<str> = []
+    let filler = "routine output while running tests\n".repeat(18000)
+    let secret = "ghp_${"Z".repeat(36)}"
+    let large = filtered("npm test", "$filler● cart total\n✗ tax\n✖ coupon\n× router\nERROR: auth $secret\n$filler")
+    for marker in ["● cart total", "✗ tax", "✖ coupon", "× router", "[REDACTED:github_token]"] {
+        if !large.contains(marker) { bad.push(marker.clone()) }
+    }
+    if large.contains(secret) { bad.push("token exposed") }
+    let mocha = filtered("npm test", "${"  ✓ passes\n".repeat(80)}  80 passing\n  2 failing\n\n  1) Cart\n     applies discount:\n     AssertionError: mismatch\n\n  2) Checkout\n     rounds:\n     Error: unexpected\n")
+    for marker in ["80 passing", "2 failing", "1) Cart", "applies discount:", "2) Checkout", "rounds:"] {
+        if !mocha.contains(marker) { bad.push(marker.clone()) }
+    }
+
+    let ruff = ""
+    let eslint = ""
+    let tsc = ""
+    let history = ""
+    let patch = ""
+    let hits = ""
+    let json = "["
+    for i in 0u64..60u64 {
+        ruff.push("F401 [*] unused import\n  --> src/mod$i.py:1:1\n 1 | import os\n   | ^^\n\n")
+        eslint.push("src/mod$i.js\n  12:5  error  unused name\n  13:1  warning  unused variable\n\n")
+        tsc.push("src/mod$i.ts(1,2): error TS2345: Argument of type string is incompatible with parameter type number\n")
+        let header = "commit abcdef${if i < 10 { "0" } else { "" }}$i-hash\nAuthor: Contributor\n\n    fix failed job $i\n\n    ERROR: detail $i\n"
+        history.push(header)
+        patch.push("${header}diff --git a/a b/a\n@@ -1 +1 @@\n-old\n+SQLSTATE\n${" context\n".repeat(15)}")
+    }
+    let py = filtered("ruff check", ruff)
+    let js = filtered("npx eslint src", eslint)
+    let ts = filtered("tsc", tsc)
+    let log = filtered("git log", history)
+    let diff = filtered("git log -p", patch)
+    for i in 0u64..60u64 {
+        let hash = "abcdef${if i < 10 { "0" } else { "" }}$i"
+        if !py.contains("--> src/mod$i.py:1:1") || !js.contains("src/mod$i.js\n  12:5  error")
+            || !ts.contains("src/mod$i.ts(1,2)") || !diff.contains("commit $hash-hash\nAuthor:")
+            || !log.contains("$hash fix failed job $i\n    ERROR: detail $i") {
+            bad.push("lint or git attribution at $i")
+            break
+        }
+    }
+    for cmd in ["docker compose logs", "vitest", "tsc", "blood test", "gh run view --log"] {
+        let noisy = filtered(cmd, "${"ordinary console output\n".repeat(5000)}ERROR: late diagnostic\n")
+        if noisy.len() > 1500 || !noisy.contains("late diagnostic") { bad.push(cmd.clone()) }
+    }
+    for i in 0u64..8000u64 {
+        hits.push("src/main.ts:$i:SQLSTATE value $i\n")
+        if i < 800 { json.push("{\"id\":$i,\"error\":null},") }
+    }
+    json.push("{\"error\":\"keep me\"},{\"id\":801}]")
+    let search = filtered("rg -n SQLSTATE", hits)
+    let api = filtered("jq .", json)
+    if !search.contains("8000 matches across 1 files") || search.len() > 3000 { bad.push("search grouping") }
+    if !api.contains("keep me") || api.len() > 1000 { bad.push("empty JSON errors") }
+    TortureCaseResult { id: 18, name: "diagnostic_integrity", passed: bad.is_empty(),
+        detail: if bad.is_empty() { "large log redaction, test titles, lint paths, domains, git, search and JSON" } else { std.text.join(bad, ", ") } }
+}
+
+// The wrapped fixture signals only its parent. A bounded loop also ends if
+// forwarding breaks, and the trap proves the final stderr flush was read.
+priv fn capture_probes(mut bad: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    for (sig, code) in [("INT", 130u8), ("TERM", 143u8)] {
+        let script = "trap 'echo forwarded >&2; exit 0' $sig; echo 'FAIL before'; kill -$sig \"$$PPID\"; for i in 1 2 3 4; do sleep 0.1; done"
+        let res = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+            program: "/bin/sh", args: ["-c", script],
+        }, false)
+        if res.exit_code != code || !std.text.from_utf8_lossy(res.stdout).contains("FAIL before")
+            || !std.text.from_utf8_lossy(res.stderr).contains("forwarded") { bad.push(sig.clone()) }
+    }
+    for redirect in ["", "2>/dev/null", ">/dev/null"] {
+        let start = std.sys.Clock.now()
+        let res = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+            program: "/bin/sh", args: ["-c", "sleep 2 $redirect & echo done; exit 7"],
+        }, false)
+        if std.sys.Clock.now() - start > 1500000000 || res.exit_code != 7 || res.stdout != std.bytes.of_str("done\n") {
+            bad.push("background drain $redirect")
+        }
+    }
+}
+
+pub fn run_torture_19_capture_and_frames() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+    let bad: Vec<str> = []
+    capture_probes(mut bad)
+    let work = make_work_dir("frames")
+    defer cleanup_dir(work)
+    let file = std.path.join(work, "messages")
+    let input = "progress text\n".repeat(160000)
+    let frames = "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":1,\"params\":{\"name\":\"bcomp_filter\",\"arguments\":{\"input\":${std.json.encode(input)}}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"tools/list\",\"id\":2}\n"
+    frames.push("{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"id\":3,\"params\":{\"name\":\"bcomp_filter\",\"arguments\":{\"input\":\"x\",\"kind\":\"missing\"}}}\n")
+    let ok = try {
+        std.sys.write_text(file, frames)?
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "exec \"$$1\" mcp < \"$$2\"", "fixture", std.sys.Process.self_path()?, file.clone()]
+        cmd.timeout_ns = 10000000000
+        let result = std.sys.Process.run_status(cmd)?
+        for k in bcomp.KINDS.split("|") {
+            if !result.stdout.contains(std.json.encode(k)) { bad.push("MCP $k") }
+        }
+        cmd = std.sys.command(std.sys.Process.self_path()?)
+        cmd.args = ["run", "--kind", "missing", "--", "true"]
+        let invalid = std.sys.Process.run_status(cmd)?
+        if !invalid.stderr.contains(bcomp.KINDS) || !result.stdout.contains(bcomp.KINDS) { bad.push("kind errors") }
+        result.stdout.lines().len() == 3 && result.stdout.contains("\"id\":1") && result.stdout.contains("\"id\":2")
+            && result.stdout.contains("\"isError\":false")
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { bad.push("multi-read MCP frames") }
+    TortureCaseResult { id: 19, name: "capture_and_frames", passed: bad.is_empty(),
+        detail: if bad.is_empty() { "INT, TERM, three inherited pipe cases and multi-read MCP framing" } else { std.text.join(bad, ", ") } }
+}
+
+test "interrupts flush the captured streams and background pipes stop draining" {
+    provide { std.sys.Host } {
+        let bad: Vec<str> = []
+        capture_probes(mut bad)
+        assert bad.is_empty()
+    }
+}
+
+test "diagnostics survive realistic logs above the threshold" {
+    let r = run_torture_18_diagnostics()
+    if !r.passed { dbg(r.detail) }
+    assert r.passed
+}

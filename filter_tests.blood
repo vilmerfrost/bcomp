@@ -784,3 +784,47 @@ test "short non-verbatim stdout redacts unlabelled tokens" {
     let verb_out = std.text.from_utf8_lossy(verb.output.view_of())
     assert(verb_out.contains(gh))
 }
+
+test "known output kinds survive misleading payloads" {
+    let payload = "SQLSTATE healthcheck | error TS1001: invalid\n"
+    for (cmd, kind) in [("git show jest.ts", FilterKind.Git), ("rg error src", .Search), ("jq .", .Json),
+        ("t3_thread_read", .Mcp), ("preview_snapshot", .Snapshot)] {
+        assert classify_output(cmd, payload.lines(), payload) == kind
+    }
+}
+
+test "empty JSON errors do not hide real errors in arrays or line streams" {
+    for value in ["null", "false", "\"\"", "[ ]", "{ }"] {
+        let row = "{\"id\":1,\"error\" : $value}"
+        assert !has_json_error_field(row)
+        assert has_json_error_field("{\"error\":$value,\"nested\":{\"error\":\"bad\"}}")
+        let many = "$row\n".repeat(90)
+        let log = "${many}{\"error\":\"must survive\"}\n$many"
+        let text = compress_jsonl(log.lines())
+        assert text.contains("must survive") && text.len() < 600
+    }
+}
+
+test "duration changes leave the session key stable and the original text visible" {
+    let blocks: Vec<Failure> = []
+    for line in ["FAIL cart (5.1 s)\n× adds 12ms\n1 failed in 0.41s", "FAIL cart (6.2 s)\n× adds 8ms\n1 failed in 1.02s"] {
+        add_failure(mut blocks, line, line.clone(), false)
+    }
+    assert blocks[0].key == blocks[1].key && blocks[1].body.contains("8ms")
+    assert without_timings("api12ms item5s 12msDelay 123") == "api12ms item5s 12msDelay 123"
+}
+
+test "search indexes both section and grep matches without losing buried errors" {
+    let lines: Vec<str> = ["File: src/core.ts"]
+    for i in 1u64..4001u64 { lines.push("src/core.ts:$i:match $i") }
+    lines.push("4001: ERROR: late failure")
+    let out = compress_search(lines, 8)
+    assert out.contains("4001 matches across 1 files") && out.contains("late failure")
+}
+
+test "build folds ordinary overflow separately from progress" {
+    let log = "Checking a\nChecking b\nChecking c\na\nb\nc\nd\ne\nF401 unused\n --> x.py:1:1\n"
+    let out = compress_build(log.lines(), 1)
+    assert out.contains("stripped 3 progress lines") && out.contains("4 lines omitted")
+    assert out.contains("F401 unused\n --> x.py:1:1")
+}

@@ -1,6 +1,6 @@
 namespace bcomp.torture
 
-// Adversarial 17-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
+// Adversarial 19-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
 // Round 1:
 //   1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
 //   2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
@@ -16,7 +16,7 @@ namespace bcomp.torture
 //  10. Giant browser snapshot & code_search/ripgrep compression (0 dropped interactive refs, headings, file paths, line numbers, or errors)
 //  11. Giant MCP / t3_thread_read payload compression (0 dropped metadata, errors, or links + redacted 0600 raw log + MCP server tool call)
 //  12. Read-only `bcomp turn0-export` -> `bcomp rules match` & `bcomp hook` round-trip verification (0 live config mutations)
-// Round 4 covers machine output, read-only storage, capture limits, domain/session/slice checks and (17) readable failures.
+// Round 4 covers machine output, read-only storage, capture limits, domain/session/slice checks (17) readable failures, (18) diagnostic integrity and (19) process and MCP I/O.
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum TortureSuiteMode {
@@ -1080,7 +1080,17 @@ pub fn run_torture_7_hook_fail_open_adversarial() -> TortureCaseResult needs { s
 
     // Duplicate Read HIT via PreToolUse
     let read_p = "{\"session_id\":\"s-rd\",\"tool_name\":\"Read\",\"tool_input\":{\"file_path\":${std.json.encode(sample_src)}}}"
-    let _ = bcomp.hook.run_hook_bytes(
+    // Partial reads must never seed the whole-file entry.
+    for field in ["\"limit\":1", "\"offset\":2"] {
+        let partial = read_p.replace("\"file_path\":", "$field,\"file_path\":")
+        let opts = bcomp.hook.HookOptions { event: .PreToolUse, cache_dir: rw_cache.clone() }
+        let first = bcomp.hook.run_hook_bytes(std.bytes.of_str(partial), opts)
+        let again = bcomp.hook.run_hook_bytes(std.bytes.of_str(partial), opts)
+        if first.matched || !again.stdout.contains("HIT:") {
+            return TortureCaseResult { id: 7, name: "hook_fail_open_adversarial", passed: false, detail: "Read range $field" }
+        }
+    }
+    let rd_first = bcomp.hook.run_hook_bytes(
         std.bytes.of_str(read_p).view_of(),
         bcomp.hook.HookOptions {
             event: bcomp.hook.HookEvent.PreToolUse,
@@ -1094,7 +1104,7 @@ pub fn run_torture_7_hook_fail_open_adversarial() -> TortureCaseResult needs { s
             cache_dir: rw_cache.clone(),
         },
     )
-    if rd_hit.exit_code != 0 || !rd_hit.matched || !rd_hit.stdout.contains("HIT: unchanged since turn 1") {
+    if rd_first.matched || rd_hit.exit_code != 0 || !rd_hit.matched || !rd_hit.stdout.contains("HIT: unchanged since turn 5") {
         return TortureCaseResult {
             id: 7,
             name: "hook_fail_open_adversarial",
@@ -1112,7 +1122,7 @@ pub fn run_torture_7_hook_fail_open_adversarial() -> TortureCaseResult needs { s
     }
     noisy_bash.push_str("test result: ok. 45 passed; 0 failed\n")
     let noisy_bash_str = noisy_bash.to_str() ?? ""
-    let post_p = "{\"session_id\":\"s-post\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo test\"},\"tool_response\":{\"stdout\":${std.json.encode(noisy_bash_str)},\"stderr\":\"\"}}"
+    let post_p = "{\"session_id\":\"s-post\",\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"cargo test\"},\"tool_response\":{\"stdout\":${std.json.encode(noisy_bash_str)},\"stderr\":\"warning text\",\"interrupted\":true,\"isImage\":false}}"
     let post_res = bcomp.hook.run_hook_bytes(
         std.bytes.of_str(post_p).view_of(),
         bcomp.hook.HookOptions {
@@ -1120,7 +1130,9 @@ pub fn run_torture_7_hook_fail_open_adversarial() -> TortureCaseResult needs { s
             raw_dir: raw_dir.clone(),
         },
     )
-    if post_res.exit_code != 0 || !post_res.matched || !post_res.stdout.contains("\"hookEventName\":\"PostToolUse\"") || !post_res.stdout.contains("[bcomp:") {
+    if post_res.exit_code != 0 || !post_res.matched || !post_res.stdout.contains("\"hookEventName\":\"PostToolUse\"") || !post_res.stdout.contains("[bcomp:")
+        || !post_res.stdout.contains("\"updatedToolOutput\":{\"stdout\":") || post_res.stdout.contains("additionalContext")
+        || !post_res.stdout.contains("\"stderr\":\"warning text\",\"interrupted\":true,\"isImage\":false") {
         return TortureCaseResult {
             id: 7,
             name: "hook_fail_open_adversarial",
@@ -1162,13 +1174,14 @@ pub fn run_torture_8_secret_redaction_and_raw_gc() -> TortureCaseResult needs { 
     let _ = try { std.sys.Fs.make_dir_all(raw_dir)?; true } catch { std.sys.IoError { .. } => false }
 
     // 8a. Secret redaction before writing 0600 raw log
-    let gh_tok = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
-    let gho_tok = "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
+    // Generate dummy credentials so fixtures cannot be mistaken for live values.
+    let gh_tok = "ghp_${"A".repeat(36)}"
+    let gho_tok = "gho_${"B".repeat(36)}"
     let ant_tok = "sk-ant-api03-SyntheticSecretKeyValue998877665544"
     let bearer_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.synthetic_payload.signature99"
     let pw_val = "SuperSecretPass987!"
     let sec_val = "top_secret_val_4422"
-    let api_val = "live_api_key_xyz7890"
+    let api_val = "fixture_${"c".repeat(20)}"
     let priv_body = "MIIEpAIBAAKCAQEASyntheticPrivateKeyMaterialLine1"
 
     let sec_log = std.bytes.Bytes.new()
@@ -1604,7 +1617,7 @@ pub fn run_torture_11_giant_mcp_thread_read_and_0600() -> TortureCaseResult need
     let raw_dir = std.path.join(work_dir, "raw")
     let cache_dir = std.path.join(work_dir, "cache")
 
-    let secret_tok = "ghp_McpSyntheticSecretToken0123456789abcd"
+    let secret_tok = "ghp_${"M".repeat(36)}"
     let mb = std.bytes.Bytes.with_capacity(32768)
     mb.push_str("{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"threadId\":\"thr-9001\",\"title\":\"Slice 4 Architecture Review\",\"workState\":\"result_available\",\"status\":\"ok\",\"messages\":[")
     for i in 0..60 {
@@ -1879,7 +1892,7 @@ pub fn run_round3_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
 // Torture 13: `bcomp run` machine-output bypass and multi-token basename ranking
 // ============================================================================
 
-pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
     let work_dir = make_work_dir("t13-json-bypass")
     defer cleanup_dir(work_dir)
 
@@ -1998,7 +2011,7 @@ pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult need
 // Torture 14: Read-only TMPDIR / save-raw-dir silent degradation
 // ============================================================================
 
-pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } {
     let work_dir = make_work_dir("t14-ro-tmpdir")
     let ro_dir = std.path.join(work_dir, "ro-tmp")
     let _ = try { std.sys.Fs.make_dir_all(ro_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -2056,7 +2069,7 @@ pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs {
 // Torture 15: Bounded in-RAM capture cap + clean child pipe drain (no hang / no SIGPIPE)
 // ============================================================================
 
-pub fn run_torture_15_bounded_capture_cap_and_drain() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+pub fn run_torture_15_bounded_capture_cap_and_drain() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } {
     let work_dir = make_work_dir("t15-capture-cap")
     defer cleanup_dir(work_dir)
 
@@ -2114,7 +2127,7 @@ priv fn verify_domain(mut detail: str, cmd: str, kind: str, fixture: (str, str),
     saved >= 60 && bcomp.filter.filter_kind_name(result.kind) == kind
 }
 
-pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
     let work = make_work_dir("t16")
     defer cleanup_dir(work)
     let detail = ""
@@ -2123,7 +2136,7 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
         ["FAIL src/queue.test.ts > retries", "Expected: 4\nReceived: 3\n- pending\n+ lost", "src/queue.test.ts:19:2"])
     let ts = verify_domain(mut detail, "vue-tsc --noEmit", "tsc", ("src/Panel@.vue(14,3): error TS2345: Argument of type string is not assignable to parameter of type number.",
         "src/Nav.vue(7,1): error TS2345: incompatible option\nsrc/List.vue(5,2): error TS2339: Missing property items\n"),
-        ["TS2345 ×81", "Panel2.vue(14,3)", "(+78 more)", "Argument of type string", "incompatible option", "TS2339: Missing property items"])
+        ["TS2345 ×81", "Panel2.vue(14,3)", "Panel79.vue(14,3)", "Argument of type string", "incompatible option", "TS2339: Missing property items"])
     let ci = verify_domain(mut detail, "gh run view --log-failed", "ci", ("build\tRun actions/checkout\t2026-01-02T03:04:05.123Z remote: Receiving objects @%",
         "build\tRun tests\t2026-01-02T03:04:06Z ##[error]process exited\nbuild\tRun tests\t2026-01-02T03:04:07Z assertion at queue.ts:77\nlint\tRun tests\t2026-01-02T03:04:08Z ##[error]another job\n"),
         ["[job: build]", "Run tests", "##[error]process exited", "assertion at queue.ts:77", "[job: lint]\nRun tests\n##[error]another job"])
@@ -2138,11 +2151,12 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
 
     let id = "t16-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     let snapshot = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$id.json")
-    let log = "FAIL retry.test.ts > pending\n"
+    let log = "FAIL retry.test.ts > pending (5.1 s)\n"
     for i in 0u64..100u64 { log.push("- Expected queue item $i\n+ Received queue item $i instead\n") }
     let opts = bcomp.filter.RunOptions { session: id.clone(), kind: .Vitest, program: "/bin/sh",
         args: ["-c", "printf %s \"$$1\"; exit 9", "fixture", log.clone()], save_raw_dir: work.clone() }
     let first = bcomp.filter.run_wrapped_command_captured(opts, false)
+    opts.args[3] = log.replace("(5.1 s)", "(7.2 s)")
     let again = bcomp.filter.run_wrapped_command_captured(opts, false)
     let repeated = std.text.from_utf8_lossy(again.stdout.view_of())
     let replacement = "FAIL cache.test.ts > expires\nExpected: eviction\nReceived: stale\n at cache.ts:42\n"
@@ -2161,9 +2175,11 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
     let file = std.path.join(work, "queue.py")
     let wrote = try { std.sys.write_text(file, "def queue_pending():\n    return 42\n")?; true } catch { std.sys.IoError { .. } => false }
     let packed = bcomp.pack.run_pack(bcomp.pack.PackOptions { repo: work.clone(), task: "queue_pending", slices: true, budget: 400, cache_dir: work.clone() })
+    let slice_json = bcomp.pack.format_json_result(packed)
     let slices = !packed.slices.is_empty() && packed.slices[0].symbol == "queue_pending" && packed.slices[0].path == "queue.py"
         && packed.slices[0].start_line == 1 && packed.slices[0].end_line >= 1 && packed.slices[0].end_line <= 2
-        && bcomp.pack.format_json_result(packed).contains("\"slices\":[{")
+        && slice_json.contains("\"slices\":[{") && !slice_json.contains("\"capsule\":")
+        && slice_json.len() + 1 <= 1600 && bcomp.filter.est_tokens(slice_json.len() + 1) == packed.output_tokens
     let ro = std.path.join(work, "readonly")
     let _ = try { std.sys.Fs.make_dir_all(ro)?; true } catch { std.sys.IoError { .. } => false }
     let locked = std.sys.argv_command(["/bin/chmod", "0555", ro.clone()])
@@ -2177,17 +2193,19 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
         passed: vitest && ts && ci && docker && blood && tests && session && loose && wrote && slices && locked_ok && disabled }
 }
 
-pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
     let cases: Vec<TortureCaseResult> = Vec.new()
     cases.push(run_torture_13_json_and_porcelain_auto_bypass())
     cases.push(run_torture_14_readonly_tmpdir_degradation())
     cases.push(run_torture_15_bounded_capture_cap_and_drain())
     cases.push(run_torture_16_domains_sessions_slices())
     cases.push(run_torture_17_readable_failures())
+    cases.push(run_torture_18_diagnostics())
+    cases.push(run_torture_19_capture_and_frames())
     build_torture_report(move cases)
 }
 
-pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
     let cases: Vec<TortureCaseResult> = Vec.new()
     cases.push(run_torture_1_pipeline_boundary())
     cases.push(run_torture_2_silent_traps_and_0600())
@@ -2206,10 +2224,12 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_15_bounded_capture_cap_and_drain())
     cases.push(run_torture_16_domains_sessions_slices())
     cases.push(run_torture_17_readable_failures())
+    cases.push(run_torture_18_diagnostics())
+    cases.push(run_torture_19_capture_and_frames())
     build_torture_report(move cases)
 }
 
-pub fn run_torture_suite(mode: TortureSuiteMode) -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
+pub fn run_torture_suite(mode: TortureSuiteMode) -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
     match mode {
         .Round1 => run_round1_torture_checks(),
         .Round2 => run_round2_torture_checks(),

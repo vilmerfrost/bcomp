@@ -3874,7 +3874,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
     let preloaded_target_syms = load_target_symbols_batch(cache.detail_path, cache.files, target_indices)
 
     let slices: Vec<PackSlice> = []
-    let remaining = if max_bytes > 12 { max_bytes - 12 } else { 0u64 }
+    let remaining = if max_bytes > 14 { max_bytes - 14 } else { 0u64 }
     for t in 0..target_indices.len() {
         let tidx = target_indices[t]
         let f = cache.files[tidx]
@@ -4002,8 +4002,10 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
     let elapsed_ns = std.perf.now_ns() - t0
     let elapsed_ms = elapsed_ns.to_f64() / 1000000.0
 
-    let capsule = finish_capsule(out.to_str() ?? "", budget, full_target_tokens, packed_targets.len(),
-        included_tests.len(), included_commits.len(), cache_status, elapsed_ms)
+    let capsule = if opts.slices { "" } else {
+        finish_capsule(out.to_str() ?? "", budget, full_target_tokens, packed_targets.len(),
+            included_tests.len(), included_commits.len(), cache_status, elapsed_ms)
+    }
 
     let actual_out_tokens = bcomp.filter.est_tokens(capsule.len())
     let final_savings = if full_target_tokens > 0 && actual_out_tokens < full_target_tokens {
@@ -4012,7 +4014,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
         0.0
     }
 
-    PackResult {
+    let result = PackResult {
         ok: true,
         error: "",
         repo_name: move repo_name,
@@ -4032,10 +4034,31 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
         slices,
         capsule: move capsule,
     }
+    if opts.slices {
+        // Use the CLI's tenths of a percent so varying float precision does
+        // not change the byte count while measuring the JSON and its newline.
+        result.output_tokens = budget
+        for pass in 0..3 {
+            let tokens = bcomp.filter.est_tokens(format_json_result(result).len() + 1)
+            if pass > 0 && tokens == result.output_tokens { break }
+            result.output_tokens = tokens
+            result.savings_pct = if full_target_tokens > tokens {
+                (((full_target_tokens - tokens) * 1000) / full_target_tokens).to_f64() / 10.0
+            } else { 0.0 }
+        }
+    }
+    result
 }
 
 pub fn format_json_result(res: PackResult) -> str {
-    std.json.encode(res)
+    let json = std.json.encode(res)
+    if !res.ok || !res.capsule.is_empty() { return json }
+    // Slice results carry the ordinary metadata when it fits. The text
+    // capsule is the final field, always empty in this mode.
+    let report = json.replace(",\"capsule\":\"\"}", "}")
+    if report.len() + 1 <= res.budget_tokens * 4 { return report }
+    if res.budget_tokens < 4 { return "{}" }
+    "{\"slices\":${std.json.encode(res.slices)}}"
 }
 
 test "pack rewards distinct exact stem tokens across separators" {

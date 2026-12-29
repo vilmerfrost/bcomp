@@ -24,16 +24,19 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - Pack ranking adds 125 points for two distinct exact basename tokens or 250 for three or more, before test and documentation penalties. Directory and extension matches do not count toward this bonus.
 - **Machine output.** Within the capture limit, stdout passes through verbatim for a JSON object or array, NDJSON (two or more nonblank object or array lines), or data containing a NUL byte or the command has `--json` or `--porcelain`. `--force-compress` turns this off.
 - **Memory is capped.** Each stream keeps at most 32 MiB in RAM. Set `--max-capture-bytes N` to change it. The head and tail are kept and the command still runs to the end.
+- **Interruptions.** During capture, `run` forwards SIGINT or SIGTERM to the direct child, prints the captured output and exits with 130 or 143. Once the child exits, `run` closes inherited pipes after 200 ms of silence. Redirect background jobs to a file if they need to keep writing.
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 17 adversarial checks on these promises (`17/17` pass).
+`./bcomp torture-check --all` runs 19 adversarial checks on these promises (`19/19` pass).
 
 ## What a shortened output looks like
 
 - **Three lines or more.** `... (N lines omitted)` always stands for at least three lines. One or two lines are printed as they are.
 - **Library frames.** Auto mode recognizes Python test runner frames even when a wrapper omits the test summary. Runs of at least three lines from `unittest`, `_pytest`, `pluggy` or the standard library become one line with a count. Your own frames, other third-party frames and the exception stay.
 - **The full log is one step away.** When a raw log was saved, its path is the last line of the output.
+- **Redaction.** Non-verbatim output masks recognized tokens even when the input exceeds 1 MiB. Verbatim and machine-output bypasses preserve the original bytes.
+- **Diagnostics.** Build output keeps Ruff locations and groups ESLint findings by file. Test logs retain Unicode failure titles and Mocha summaries. Git logs keep subjects and critical details with their commits, including headers between patches.
 
 ## Exit codes
 
@@ -44,7 +47,7 @@ Every command has its own `--help` with an example you can copy, for example `bc
 | `2` | A wrong call: an unknown command or flag, a value flag given twice, or a file or directory that does not exist. The message names it. |
 | other | `bcomp run` returns the exit code of the command it wrapped. |
 
-`bcomp hook` always exits `0`, so a mistake there can never block an agent.
+`bcomp hook` always exits `0`, so a mistake there can never block an agent. For Claude Code, `PostToolUse` replaces compressed Bash results through `updatedToolOutput`. It keeps stdout and stderr separate and copies `interrupted` and `isImage`. A `Read` with only a limit starts at line 1. An offset alone reads to the end. Neither entry marks the whole file as read.
 
 ## Compress domain logs and compare retries
 
@@ -56,9 +59,9 @@ bcomp run --kind docker -- docker compose logs
 bcomp run --kind blood -- blood test
 ```
 
-Both `filter` and `run` detect these formats. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists up to five sample locations. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
+In 1.5.1, `filter` and `run` use content hints for unknown, test and build commands. Git, search, JSON, snapshot and MCP commands keep their own format. `--max-lines` limits ordinary domain output while preserving diagnostics. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists every location. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
 
-The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Unmatched diagnostics on either stream count as new failures. The delta footer points to the redacted raw log for both streams when the write succeeds. Machine-output bypasses and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
+The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. Changes to durations such as `12ms`, `(5.1 s)` and `0.41s` leave the comparison unchanged. Printed timings stay intact. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Unmatched diagnostics on either stream count as new failures. The delta footer points to the redacted raw log for both streams when the write succeeds. Machine-output bypasses, interruptions and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
 
 ## Read definitions by range
 
@@ -66,7 +69,7 @@ The first `--session ID` run saves hashes and redacted one-line summaries. Reuse
 bcomp pack --repo . --task "session_delta" --budget 800 --slices --json
 ```
 
-`--slices` implies JSON. Each `slices` entry contains a repo-relative `path`, inclusive one-based `start_line` and `end_line`, `symbol` and `reason`. Pass the ranges to `code_read` with the same root. The slice allowance counts descriptors and source bytes against the requested budget at four bytes per token. The existing text capsule keeps its own budget.
+`--slices` implies JSON. Each `slices` entry contains a repo-relative `path`, inclusive one-based `start_line` and `end_line`, `symbol` and `reason`. Pass the ranges to `code_read` with the same root. The slice allowance counts descriptors and source bytes against the requested budget at four bytes per token. Slice JSON omits the text capsule and keeps report metadata when it fits. Below four tokens only `{}` fits. Use `--json` alone for the full capsule.
 
 ## Audit numbers
 

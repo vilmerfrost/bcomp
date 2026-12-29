@@ -35,13 +35,42 @@ priv fn failure_start(s: str) -> bool {
         || t.contains("##[error]") || t.ends_with(" ... FAILED") || t.starts_with("panic:")
 }
 
+// Normalize elapsed times only in the comparison key. Keep identifiers and
+// numbers without a duration suffix, including source locations, distinct.
+priv fn without_timings(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if !is_ascii_digit(c) || (i > 0 && is_ident_byte(s.byte(i - 1))) {
+            out.push_byte(c)
+            i += 1
+            continue
+        }
+        let start = i
+        while i < s.len() && is_ascii_digit(s.byte(i)) { i += 1 }
+        if i + 1 < s.len() && s.byte(i) == 46 && is_ascii_digit(s.byte(i + 1)) {
+            i += 1
+            while i < s.len() && is_ascii_digit(s.byte(i)) { i += 1 }
+        }
+        let unit = i
+        while unit < s.len() && (s.byte(unit) == 32 || s.byte(unit) == 9) { unit += 1 }
+        if unit < s.len() && s.byte(unit) == 109 { unit += 1 }
+        if unit < s.len() && s.byte(unit) == 115 && (unit + 1 == s.len() || !is_ident_byte(s.byte(unit + 1))) {
+            out.push_str("<duration>")
+            i = unit + 1
+        } else { out.push_str(s[start..i]) }
+    }
+    out.to_str() ?? s.clone()
+}
+
 priv fn add_failure(mut blocks: Vec<Failure>, summary: str, move body: str, stderr: bool) {
     let normalized = "$stderr:$summary\n"
     for line in body.lines() {
         let (job, step, payload) = ci_payload(line)
         if !payload.trim().is_empty() { normalized.push("$job\t$step\t${payload.trim()}\n") }
     }
-    let key = bcomp.read_cache.sha256_hex(std.bytes.of_str(normalized))
+    let key = bcomp.read_cache.sha256_hex(std.bytes.of_str(without_timings(normalized)))
     let safe = redact_secrets(std.bytes.of_str(summary))
     blocks.push(Failure { key, body: move body, stderr, summary: safe_truncate_str(std.text.from_utf8_lossy(safe), 112) })
 }

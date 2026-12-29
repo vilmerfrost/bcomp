@@ -839,6 +839,8 @@ priv fn is_summary_line(line: str) -> bool {
         || str_starts_with_ci(t, "found ")
         || str_starts_with_ci(t, "summary:")
         || has_count_word(t, "passed")
+        || has_count_word(t, "passing")
+        || has_count_word(t, "failing")
         || has_count_word(t, "failed")
         || str_contains_ci(t, " lint findings")
         || t == "OK"
@@ -887,6 +889,11 @@ priv fn classify_from_cmd(cmd: str) -> Option<FilterKind> {
     if cmd.is_empty() {
         return .None
     }
+    // Tool names in search patterns or git paths are arguments.
+    let command = trim_ascii_str(cmd)
+    if str_starts_with_ci(command, "git grep ") || str_starts_with_ci(command, "rg ")
+        || str_starts_with_ci(command, "grep ") || str_starts_with_ci(command, "code_search ") { return .Some(.Search) }
+    if str_starts_with_ci(command, "git ") { return .Some(.Git) }
     // Check explicit test runners first
     if str_contains_ci(cmd, "pytest")
         || str_contains_ci(cmd, "unittest")
@@ -1101,22 +1108,11 @@ priv fn is_search_match_line(line: str) -> bool {
 
 pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) -> FilterKind {
     let from_cmd = classify_from_cmd(cmd_hint)
-    // If output is clearly JSON/JSONL, check MCP/JSON-RPC structure before generic Json
-    if looks_like_json_text(clean_text) || looks_like_jsonl_lines(clean_lines) {
-        if from_cmd is .Some(.Mcp) {
-            return .Mcp
-        }
-        if looks_like_mcp_payload(clean_text) {
-            if from_cmd is .None || from_cmd is .Some(.Json) {
-                return .Mcp
-            }
-        }
-        if from_cmd is .None {
-            return .Json
-        }
-        if str_contains_ci(cmd_hint, "--json") || from_cmd is .Some(.Json) {
-            return .Json
-        }
+    if from_cmd is .Some(k) {
+        if !(k is .Test || k is .Build) { return k }
+    } else if looks_like_json_text(clean_text) || looks_like_jsonl_lines(clean_lines) {
+        if looks_like_mcp_payload(clean_text) { return .Mcp }
+        return .Json
     }
     if !clean_text.is_empty() && !str_contains_ci(cmd_hint, "blood test") {
         if domain_kind(cmd_hint, clean_text) is .Some(domain) { return domain }
@@ -1339,10 +1335,17 @@ priv fn is_passing_test_line(line: str) -> bool {
     false
 }
 
+priv fn mocha_title(t: str) -> bool {
+    let digits = 0u64
+    while digits < t.len() && is_ascii_digit(t.byte(digits)) { digits += 1 }
+    digits > 0 && digits + 1 < t.len() && t.byte(digits) == 41 && t.byte(digits + 1) == 32
+}
+
 priv fn is_failure_section_start(t: str) -> bool {
     if t.is_empty() {
         return false
     }
+    if mocha_title(t) { return true }
     (t.starts_with("===") && (str_contains_ci(t, "FAIL") || str_contains_ci(t, "ERROR")))
         || (t.starts_with("___") && t.ends_with("___"))
         || t == "failures:"
@@ -1517,6 +1520,7 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
         }
 
         if is_failure_section_start(t) || is_test_warning_section_start(t) || is_critical_error_line(line) {
+            if mocha_title(t) && i + 1 < n { keep[i + 1] = true; must_keep[i + 1] = true }
             in_failure_block = true
             keep[i] = true
             must_keep[i] = true
@@ -1642,10 +1646,10 @@ priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let out = std.bytes.Bytes.new()
 
-    // Split into file sections starting at `diff --git ` (keeping any preamble lines first)
+    // A log -p commit header ends the previous diff, even for collapsed files.
     let file_starts: Vec<u64> = Vec.new()
     for i in 0..n {
-        if lines[i].starts_with("diff --git ") {
+        if lines[i].starts_with("diff --git ") || lines[i].starts_with("commit ") {
             file_starts.push(i)
         }
     }
@@ -1682,6 +1686,13 @@ priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
         let start = file_starts[fi]
         let end = if fi + 1 < fcount { file_starts[fi + 1] } else { n }
         let hdr = lines[start]
+        if hdr.starts_with("commit ") {
+            for j in start..end {
+                out.push_str(lines[j])
+                out.push_byte(10u8)
+            }
+            continue
+        }
 
         // Compute file stats (+, -, total bytes, max line len, has_error)
         let adds: u64 = 0
@@ -2030,24 +2041,21 @@ priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
     let cur_hash: str = ""
     let cur_date: str = ""
     let cur_subj: str = ""
+    let critical_body = ""
     let has_commit = false
 
     let i: u64 = 0
     while i < n {
         let line = lines[i]
         let t = trim_ascii_str(line)
-        if is_critical_error_line(line) {
-            out.push_str(line)
-            out.push_byte(10u8)
-            i = i + 1
-            continue
-        }
         if line.starts_with("commit ") && line.len() >= 14 {
             if has_commit {
                 let short = short_commit_line(cur_hash, cur_date, cur_subj)
-                if commits_emitted < max_lines {
+                if commits_emitted < max_lines || is_critical_error_line(cur_subj) || !critical_body.is_empty() {
+                    fold_end(mut fold, mut out, "", "earlier commits omitted")
                     out.push_str(short)
                     out.push_byte(10u8)
+                    out.push_str(critical_body)
                     commits_emitted = commits_emitted + 1
                 } else {
                     fold_line(mut fold, short)
@@ -2061,6 +2069,7 @@ priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
             cur_hash = hb.to_str() ?? ""
             cur_date = ""
             cur_subj = ""
+            critical_body = ""
             has_commit = true
             i = i + 1
             continue
@@ -2082,10 +2091,12 @@ priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
                 continue
             }
             if cur_subj.is_empty() && !t.is_empty() {
-                cur_subj = safe_truncate_str(t, 120)
+                cur_subj = if is_critical_error_line(t) { t.clone() } else { safe_truncate_str(t, 120) }
+            } else if is_critical_error_line(line) {
+                critical_body.push("$line\n")
             }
         } else {
-            if commits_emitted < max_lines {
+            if commits_emitted < max_lines || is_critical_error_line(line) {
                 out.push_str(line)
                 out.push_byte(10u8)
                 commits_emitted = commits_emitted + 1
@@ -2098,9 +2109,11 @@ priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
 
     if has_commit {
         let short = short_commit_line(cur_hash, cur_date, cur_subj)
-        if commits_emitted < max_lines {
+        if commits_emitted < max_lines || is_critical_error_line(cur_subj) || !critical_body.is_empty() {
+            fold_end(mut fold, mut out, "", "earlier commits omitted")
             out.push_str(short)
             out.push_byte(10u8)
+            out.push_str(critical_body)
         } else {
             fold_line(mut fold, short)
         }
@@ -2197,9 +2210,24 @@ priv fn is_diagnostic_header(line: str) -> bool {
         || (is_critical_error_line(line) && !is_diagnostic_continuation(line))
 }
 
+// ESLint stylish output uses a standalone path followed by line:column rows.
+priv fn eslint_row(t: str) -> bool {
+    let i = 0u64
+    while i < t.len() && is_ascii_digit(t.byte(i)) { i += 1 }
+    i > 0 && i + 1 < t.len() && t.byte(i) == 58 && is_ascii_digit(t.byte(i + 1))
+        && (t.contains(" error ") || t.contains(" warning "))
+}
+
+priv fn build_header(lines: Vec<str>, i: u64) -> bool {
+    is_diagnostic_header(lines[i]) || eslint_row(lines[i].trim())
+        || (i + 1 < lines.len() && lines[i + 1].trim().starts_with("--> "))
+}
+
 priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let chatter = new_fold()
+    let omitted = new_fold()
+    let path = ""
 
     // Parse into diagnostic blocks and deduplicate ONLY when the FULL multi-line body is identical,
     // so multi-line blood check / mypy errors whose details live on lines 2-6 are never truncated or merged.
@@ -2214,6 +2242,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
         let line = lines[i]
         let t = trim_ascii_str(line)
         if t.is_empty() {
+            path = ""
             i = i + 1
             continue
         }
@@ -2222,8 +2251,15 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
             i = i + 1
             continue
         }
-        if is_diagnostic_header(line) {
+        if i + 1 < n && eslint_row(lines[i + 1].trim()) && !eslint_row(t)
+            && (t.contains("/") || t.contains(".") || t.contains("\\")) {
+            path = t.clone()
+            i += 1
+            continue
+        }
+        if build_header(lines, i) {
             let body = std.bytes.Bytes.new()
+            if !path.is_empty() && eslint_row(t) { body.push_str("$path\n") }
             body.push_str(line)
             body.push_byte(10u8)
             let j = i + 1
@@ -2241,7 +2277,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
                     }
                     break
                 }
-                if is_diagnostic_header(nl) || is_build_progress_chatter(nl) {
+                if build_header(lines, j) || is_build_progress_chatter(nl) {
                     break
                 }
                 if is_diagnostic_continuation(nl) || count_leading_spaces(nl) >= 2 {
@@ -2277,7 +2313,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
         if summary_lines.len() < max_lines {
             summary_lines.push(line.clone())
         } else {
-            fold_line(mut chatter, line)
+            fold_line(mut omitted, line)
         }
         i = i + 1
     }
@@ -2295,6 +2331,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
     if dup_collapsed > 0 { notes.push("deduped $dup_collapsed repeated diagnostic${if dup_collapsed == 1 { "" } else { "s" }}") }
     if !notes.is_empty() { out.push_str("[build: ${std.text.join(notes, ", ")}]\n") }
     if chatter.count < 3 { fold_end(mut chatter, mut out, "", "") }
+    fold_end(mut omitted, mut out, "", "lines omitted")
 
     // Emit 100% of unique diagnostic blocks
     for b in 0..block_keys.len() {
@@ -2360,15 +2397,39 @@ priv fn collect_obj_keys(cur: std.json.Cursor, mut seen: Set<str>, mut ordered: 
     }
 }
 
+// Check each key, including nested errors after an empty top-level one.
+priv fn has_json_error_field(s: str) -> bool {
+    if !str_contains_ci(s, "\"error") { return false }
+    let lower = to_ascii_lower_str(s)
+    let pos = 0u64
+    while pos < lower.len() {
+        let start = lower.find_from("\"error", pos) ?? lower.len()
+        if start == lower.len() { break }
+        pos = start + 6
+        if pos < lower.len() && lower.byte(pos) == 115 { pos += 1 }
+        if pos >= lower.len() || lower.byte(pos) != 34 { continue }
+        pos += 1
+        while pos < lower.len() && is_ascii_space(lower.byte(pos)) { pos += 1 }
+        if pos >= lower.len() || lower.byte(pos) != 58 { continue }
+        pos += 1
+        while pos < lower.len() && is_ascii_space(lower.byte(pos)) { pos += 1 }
+        if pos >= lower.len() { return true }
+        let value = lower[pos..lower.len()]
+        if value.starts_with("null") || value.starts_with("false") || value.starts_with("\"\"") { continue }
+        let open = lower.byte(pos)
+        if open == 91 || open == 123 {
+            pos += 1
+            while pos < lower.len() && is_ascii_space(lower.byte(pos)) { pos += 1 }
+            if pos < lower.len() && lower.byte(pos) == open + 2 { continue }
+        }
+        return true
+    }
+    false
+}
+
 priv fn json_raw_has_error_signal(raw: [u8]) -> bool {
     let s = bytes_to_lossy_str(raw)
-    is_critical_error_line(s)
-        || str_contains_ci(s, "\"error\":")
-        || str_contains_ci(s, "\"errors\":")
-        || str_contains_ci(s, "\"exception\"")
-        || str_contains_ci(s, "\"traceback\"")
-        || str_contains_ci(s, "\"failed\":true")
-        || str_contains_ci(s, "\"failed\": true")
+    is_critical_error_line(s) || has_json_error_field(s)
 }
 
 priv fn summarize_json_array(cur: std.json.Cursor) -> str {
@@ -2461,7 +2522,7 @@ priv fn compress_jsonl(lines: Vec<str>) -> str {
             let cur = std.json.Cursor.new(std.bytes.of_str(t))
             collect_obj_keys(cur, mut keys_seen, mut keys_order, 14)
         }
-        if is_critical_error_line(t) || str_contains_ci(t, "\"error\":") || str_contains_ci(t, "\"level\":\"error\"") || str_contains_ci(t, "\"status\":\"error\"") {
+        if is_critical_error_line(t) || has_json_error_field(t) {
             error_indices.push(ridx)
         }
         records.push(move t)
@@ -3160,7 +3221,8 @@ priv fn parse_sectioned_line_num(line: str) -> Option<(str, str)> {
 priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let file_order: Vec<str> = Vec.new()
-    let file_matches: Map<str, Vec<SearchMatchItem>> = Map.new()
+    let positions: Map<str, u64> = Map.new()
+    let file_matches: Vec<Vec<SearchMatchItem>> = []
     let error_lines: Vec<str> = Vec.new()
     let header_lines: Vec<str> = Vec.new()
     let context_stripped: u64 = 0
@@ -3181,15 +3243,13 @@ priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
                 text: safe_truncate_str(trim_ascii_str(parsed.text), 140),
                 is_error: is_err,
             }
-            if file_matches.lookup(parsed.file) is .Some(existing) {
-                existing.push(move item)
-                file_matches.insert(parsed.file.clone(), move existing)
-            } else {
+            if !positions.contains(parsed.file) {
+                positions.insert(parsed.file.clone(), file_matches.len())
                 file_order.push(parsed.file.clone())
-                let fresh: Vec<SearchMatchItem> = Vec.new()
-                fresh.push(move item)
-                file_matches.insert(move parsed.file, move fresh)
+                file_matches.push([])
             }
+            let index = positions.get(parsed.file) ?? 0u64
+            file_matches[index].push(move item)
             total_matches = total_matches + 1
             continue
         }
@@ -3200,10 +3260,10 @@ priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
             let fpath = t[prefix_len..t.len()].trim()
             if !fpath.is_empty() {
                 cur_file = move fpath
-                if !(file_matches.lookup(cur_file) is .Some(_)) {
+                if !positions.contains(cur_file) {
+                    positions.insert(cur_file.clone(), file_matches.len())
                     file_order.push(cur_file.clone())
-                    let empty_v: Vec<SearchMatchItem> = Vec.new()
-                    file_matches.insert(cur_file.clone(), move empty_v)
+                    file_matches.push([])
                 }
                 continue
             }
@@ -3217,10 +3277,8 @@ priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
                     text: safe_truncate_str(trim_ascii_str(rest), 140),
                     is_error: is_err,
                 }
-                if file_matches.lookup(cur_file) is .Some(existing) {
-                    existing.push(move item)
-                    file_matches.insert(cur_file.clone(), move existing)
-                }
+                let index = positions.get(cur_file) ?? 0u64
+                file_matches[index].push(move item)
                 total_matches = total_matches + 1
                 continue
             }
@@ -3276,7 +3334,7 @@ priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
 
     for fi in 0..num_files {
         let fpath = file_order[fi]
-        let items = file_matches.lookup(fpath) ?? Vec.new()
+        let items = file_matches[fi]
         let mcount = items.len()
         out.push_str(fpath)
         out.push_str(" (")
@@ -3986,6 +4044,7 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     let line_start: u64 = 0
     let pos: u64 = 0
     let in_diag = false
+    let mocha_detail = false
     let diag_streak: u64 = 0
     let line_hit = false
     let prev_alpha = false
@@ -4128,6 +4187,8 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
                     }
                     pos = j
                     continue
+                } else if raw_b == 226u8 || raw_b == 195u8 || (is_test && raw_b == 41u8) {
+                    line_hit = true
                 } else if pos + 3 <= n {
                     if (raw_b == 60u8 && body[pos + 1] == 60u8 && body[pos + 2] == 60u8)
                         || (raw_b == 62u8 && body[pos + 1] == 62u8 && body[pos + 2] == 62u8)
@@ -4153,7 +4214,8 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
 
         if line_no < head_n {
             let clean_l = compact_long_generic_line(sanitize_single_line_bytes(body[line_start..line_end]))
-            if is_critical_error_line(clean_l) {
+            mocha_detail = is_test && mocha_title(clean_l.trim())
+            if mocha_detail || is_critical_error_line(clean_l) {
                 in_diag = true
                 diag_streak = 0
             } else if in_diag && !is_diagnostic_continuation(clean_l) {
@@ -4163,7 +4225,10 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
             head_end = std.num.min(line_end + 1, n)
         } else if in_diag && diag_streak < 24 {
             let clean_l = sanitize_single_line_bytes(body[line_start..line_end])
-            if is_critical_error_line(clean_l) {
+            let title = is_test && mocha_title(clean_l.trim())
+            let detail = mocha_detail
+            mocha_detail = title
+            if title || detail || is_critical_error_line(clean_l) || (is_test && is_summary_line(clean_l)) {
                 mid_lines.push(move clean_l)
                 mid_line_nums.push(line_no)
                 mid_starts.push(line_start)
@@ -4190,6 +4255,7 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
                         false
                     } else {
                         is_critical_error_line(clean_l)
+                            || is_failure_section_start(t)
                             || is_silent_test_regression_line(clean_l)
                             || is_summary_line(clean_l)
                     }
@@ -4205,6 +4271,7 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
                 mid_starts.push(line_start)
                 mid_ends.push(std.num.min(line_end + 1, n))
                     in_diag = true
+                    mocha_detail = is_test && mocha_title(mid_lines[mid_lines.len() - 1].trim())
                     diag_streak = 0
                 }
             }
@@ -4386,13 +4453,14 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
         // 1. PEM Private Key Block: `-----BEGIN ... PRIVATE KEY-----` ... `-----END ... PRIVATE KEY-----`
         if b == 45u8 && slice_starts_with_ascii(raw, i, n, "-----BEGIN ") {
             let hdr_lim = if i + 64 < n { i + 64 } else { n }
-            if find_subslice_ascii(raw, i + 11, hdr_lim, "PRIVATE KEY-----") is .Some(pk_pos) {
+            let key_end = "PRIVATE KEY-----"
+            if find_subslice_ascii(raw, i + 11, hdr_lim, key_end) is .Some(pk_pos) {
                 out.push_bytes(raw[run..i])
-                out.push_str("-----BEGIN PRIVATE KEY-----\n[REDACTED:private_key]\n-----END PRIVATE KEY-----")
+                out.push_str("-----BEGIN $key_end\n[REDACTED:private_key]\n-----END $key_end")
                 let search_from = pk_pos + 16
                 if find_subslice_ascii(raw, search_from, n, "-----END ") is .Some(end_hdr) {
                     let end_lim = if end_hdr + 64 < n { end_hdr + 64 } else { n }
-                    if find_subslice_ascii(raw, end_hdr + 9, end_lim, "PRIVATE KEY-----") is .Some(end_pk) {
+                    if find_subslice_ascii(raw, end_hdr + 9, end_lim, key_end) is .Some(end_pk) {
                         i = end_pk + 16
                         run = i
                         continue
@@ -4832,7 +4900,7 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         opts.cmd_hint.clone()
     }
 
-    // High-throughput streaming path for huge logs (> 256 KB, e.g. 10 MB log bombs in < 20 ms)
+    // Sample huge logs (> 1 MiB) before choosing the streaming path.
     if body_slice.len() > LARGE_LOG_FAST_BYTES {
         let head_cap = if body_slice.len() > 32768 { 32768u64 } else { body_slice.len() }
         let sample_buf = std.bytes.Bytes.with_capacity(head_cap + 8192)
@@ -4849,27 +4917,22 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         } else {
             opts.kind
         }
-        let inner_comp = if domain_active(kind, eff_cmd_hint) {
-            let all = strip_ansi_and_cr(body_slice)
-            compress_domain(kind, split_lines_fast(bytes_to_lossy_str(all.view_of())))
-        } else { compress_large_streaming(body_slice, kind, max_lines) }
-        let compressed_str = if env.unwrapped {
-            prepend_codex_header(env.status_header, move inner_comp)
-        } else {
-            move inner_comp
-        }
-        let comp_len = compressed_str.len()
-        if comp_len < raw_len {
-            let out_tok = est_tokens(comp_len)
-            return FilterResult {
-                output: std.bytes.of_str(compressed_str),
-                kind: kind,
-                compressed: true,
-                raw_bytes: raw_len,
-                out_bytes: comp_len,
-                raw_tokens: raw_tok,
-                out_tokens: out_tok,
-                raw_path: "",
+        // File paths, commit boundaries and grouped hits require the full parser.
+        if !(kind is .Git || kind is .Search || (kind is .Build &&
+            (str_contains_ci(eff_cmd_hint, "ruff") || str_contains_ci(eff_cmd_hint, "eslint")))) {
+            let inner_comp = if domain_active(kind, eff_cmd_hint) {
+                let all = strip_ansi_and_cr(body_slice)
+                compress_domain(kind, split_lines_fast(bytes_to_lossy_str(all.view_of())), max_lines)
+            } else { compress_large_streaming(body_slice, kind, max_lines) }
+            let compressed_str = if env.unwrapped {
+                prepend_codex_header(env.status_header, move inner_comp)
+            } else {
+                move inner_comp
+            }
+            let comp_len = compressed_str.len()
+            if comp_len < raw_len {
+                let comp_bytes = std.bytes.of_str(compressed_str)
+                return finalize_non_verbatim(comp_bytes.view_of(), kind, true, raw_len, raw_tok)
             }
         }
     }
@@ -4878,15 +4941,7 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     let clean_str = bytes_to_lossy_str(clean_bytes.view_of())
     let lines = split_lines_fast(clean_str)
     let kind = if opts.kind is .Auto {
-        if env.unwrapped && (looks_like_json_text(clean_str) || looks_like_jsonl_lines(lines)) {
-            if looks_like_mcp_payload(clean_str) {
-                FilterKind.Mcp
-            } else {
-                FilterKind.Json
-            }
-        } else {
-            classify_output(eff_cmd_hint, lines, clean_str)
-        }
+        classify_output(eff_cmd_hint, lines, clean_str)
     } else {
         opts.kind
     }
@@ -4898,8 +4953,8 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     }
 
     let inner_compressed = match kind {
-        .Vitest | .Tsc | .Ci | .Docker | .Blood => compress_domain(kind, lines),
-        .Test => if domain_active(kind, eff_cmd_hint) { compress_domain(kind, lines) } else { compress_test(lines, max_lines) },
+        .Vitest | .Tsc | .Ci | .Docker | .Blood => compress_domain(kind, lines, max_lines),
+        .Test => if domain_active(kind, eff_cmd_hint) { compress_domain(kind, lines, max_lines) } else { compress_test(lines, max_lines) },
         .Git => compress_git(lines, max_lines, eff_cmd_hint),
         .Build => compress_build(lines, max_lines),
         .Json => compress_json(clean_str, lines, max_lines),
@@ -5333,11 +5388,30 @@ priv struct CapturedChildOutput {
     pub stdout: BoundedStreamCapture,
     pub stderr: BoundedStreamCapture,
 }
+// Poll both pipes without blocking signal delivery, even if one is already at EOF.
+priv fn drain_stream(mut child: std.sys.IoChild, stdout: bool, mut open: bool,
+    mut cap: BoundedStreamCapture, mut chunk: std.bytes.Bytes, timeout: u64) -> bool {
+    if !open { return false }
+    chunk.clear()
+    let n = try {
+        if stdout { std.sys.IoChild.read_stdout_within(mut child, mut chunk, timeout)? }
+        else { std.sys.IoChild.read_stderr_within(mut child, mut chunk, timeout)? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .TimedOut) { open = false }
+            return false
+        }
+    }
+    if n == 0 { open = false; return false }
+    bounded_capture_push(mut cap, chunk.view_of())
+    true
+}
+
 
 priv fn spawn_and_drain_bounded(
     cmd: std.sys.Command,
     max_cap: u64,
-) -> CapturedChildOutput needs { std.sys.Process } fails { std.sys.IoError } {
+) -> CapturedChildOutput needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Inherit,
         stdout: std.sys.Stream.Capture,
@@ -5346,6 +5420,8 @@ priv fn spawn_and_drain_bounded(
         reset_sigpipe: true,
         detached: false,
     }
+    let watcher = std.sys.Signals.open([.Int, .Term])?
+    defer std.sys.Signals.close(move watcher)?
     let child = std.sys.spawn_io(cmd, spawn_opts)?
     let out_cap = bounded_capture_new(max_cap)
     let err_cap = bounded_capture_new(max_cap)
@@ -5353,104 +5429,48 @@ priv fn spawn_and_drain_bounded(
     let stdout_open = true
     let stderr_open = true
 
-    while stdout_open || stderr_open {
-        if stdout_open && stderr_open {
-            let got_any = false
-            chunk.clear()
-            let r_out = try {
-                let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, 0u64)?
-                if n == 0 {
-                    stdout_open = false
-                } else {
-                    bounded_capture_push(mut out_cap, chunk.view_of())
-                    got_any = true
-                }
-                true
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    if !(kind is .TimedOut) {
-                        stdout_open = false
-                    }
-                    false
-                }
-            }
-            let _ = r_out
-
-            chunk.clear()
-            let r_err = try {
-                let n = std.sys.IoChild.read_stderr_within(mut child, mut chunk, 0u64)?
-                if n == 0 {
-                    stderr_open = false
-                } else {
-                    bounded_capture_push(mut err_cap, chunk.view_of())
-                    got_any = true
-                }
-                true
-            } catch {
-                std.sys.IoError { kind, .. } => {
-                    if !(kind is .TimedOut) {
-                        stderr_open = false
-                    }
-                    false
-                }
-            }
-            let _ = r_err
-
-            if !got_any && stdout_open && stderr_open {
-                chunk.clear()
+    let signal = 0u8
+    let exited = false
+    let quiet_since = 0u64
+    while true {
+        if !exited && (std.sys.IoChild.try_wait(mut child) ?? .None) is .Some(_) {
+            exited = true
+            quiet_since = std.sys.Clock.now()
+        }
+        if (std.sys.Signals.try_recv(watcher) ?? .None) is .Some(sig) {
+            let number = std.sys.Signal.number(sig)
+            signal = number.to_u8()
+            if !exited {
+                // The child may have exited between try_wait and kill.
                 let _ = try {
-                    let n = std.sys.IoChild.read_stdout_within(mut child, mut chunk, 10000000u64)?
-                    if n == 0 {
-                        stdout_open = false
-                    } else {
-                        bounded_capture_push(mut out_cap, chunk.view_of())
-                    }
+                    std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), number)?
                     true
-                } catch {
-                    std.sys.IoError { kind, .. } => {
-                        if !(kind is .TimedOut) {
-                            stdout_open = false
-                        }
-                        false
-                    }
-                }
-            }
-        } else if stdout_open {
-            chunk.clear()
-            let _ = try {
-                let n = std.sys.IoChild.read_stdout_some(mut child, mut chunk)?
-                if n == 0 {
-                    stdout_open = false
-                } else {
-                    bounded_capture_push(mut out_cap, chunk.view_of())
-                }
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    stdout_open = false
-                    false
-                }
-            }
-        } else {
-            chunk.clear()
-            let _ = try {
-                let n = std.sys.IoChild.read_stderr_some(mut child, mut chunk)?
-                if n == 0 {
-                    stderr_open = false
-                } else {
-                    bounded_capture_push(mut err_cap, chunk.view_of())
-                }
-                true
-            } catch {
-                std.sys.IoError { .. } => {
-                    stderr_open = false
-                    false
-                }
+                } catch { std.os.Errno { .. } => false }
             }
         }
+        if !stdout_open && !stderr_open {
+            if exited { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+            continue
+        }
+        let got_out = drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 0)
+        let got_err = drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 0)
+        if got_out || got_err {
+            if exited { quiet_since = std.sys.Clock.now() }
+            continue
+        }
+        // Descendants can keep inherited descriptors open after the command exits.
+        if exited && std.sys.Clock.now() - quiet_since >= 200000000u64 { break }
+        let got = if stdout_open {
+            drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 10000000)
+        } else {
+            drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 10000000)
+        }
+        if exited && got { quiet_since = std.sys.Clock.now() }
     }
 
     let status = std.sys.IoChild.wait(move child)?
+    if signal != 0 { status = .Signal { number: signal } }
     CapturedChildOutput {
         status: status,
         stdout: move out_cap,
@@ -5461,7 +5481,7 @@ priv fn spawn_and_drain_bounded(
 pub fn run_wrapped_command_captured(
     opts: RunOptions,
     stdout_is_tty: bool,
-) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } {
     if opts.program.is_empty() {
         return WrappedRunResult {
             exit_code: 1u8,
@@ -5508,6 +5528,7 @@ pub fn run_wrapped_command_captured(
     }
 
     let exit_code = exit_status_to_code(captured.status)
+    let interrupted = captured.status is .Signal { .. }
     let out_drained = captured.stdout.total_bytes
     let out_omitted = bounded_capture_omitted_bytes(captured.stdout)
     let err_drained = captured.stderr.total_bytes
@@ -5544,7 +5565,7 @@ pub fn run_wrapped_command_captured(
     }
 
     // Machine output and incomplete captures must never enter session storage.
-    if !opts.session.is_empty() && out_omitted == 0 && err_omitted == 0 && !raw_stderr.contains(0u8) {
+    if !interrupted && !opts.session.is_empty() && out_omitted == 0 && err_omitted == 0 && !raw_stderr.contains(0u8) {
         if session_delta(std.sys.temp_dir(), opts.session, raw_stdout.view_of(), raw_stderr.view_of(), exit_code) is .Some((out, err)) {
             // Keep both streams in one redacted raw log for this delta.
             let raw = std.bytes.Bytes.new()
@@ -5620,7 +5641,7 @@ pub fn run_wrapped_command_captured(
 
 pub fn run_wrapped_command(
     opts: RunOptions,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     if opts.program.is_empty() {
         std.sys.Stdio.eprintln("bcomp run: missing command (usage: bcomp run -- <cmd> [args...])")
         return 1u8

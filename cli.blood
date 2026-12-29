@@ -3,11 +3,11 @@ namespace bcomp
 // Command line contract: one flag table per subcommand. `--help` prints the table and `check_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BCOMP_VERSION: str = "1.5.0"
+pub const BCOMP_VERSION: str = "1.5.1"
 
 const COMMANDS: str = "run filter pack read-check rules audit bench filter-bench turn0-plan turn0-export hook mcp gc torture-check"
 
-const KINDS: str = "auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood"
+pub const KINDS: str = "auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood"
 
 const FLAGS_SHAPE: str = """
 --kind KIND | $KINDS (default auto)
@@ -32,7 +32,7 @@ const FLAGS_TRANSCRIPTS: str = """
 fn flag_table(sub: str) -> str {
     match sub {
         "run" => """
---session ID | show what changed since the last run with this ID (kept 24 hours)
+--session ID | show what changed since the last run with this ID ignoring timing changes (kept 24 hours)
 ${FLAGS_SHAPE.trim()}
 --force-compress | also compress JSON, NDJSON, binary and --porcelain output
 --max-capture-bytes N | memory cap per stream (default 33554432)
@@ -48,7 +48,7 @@ ${FLAGS_SHAPE.trim()}
 --repo DIR | repository (default: current directory)
 --files LIST | comma-separated files to rank first
 --budget N | most tokens to print (default 4000)
---slices | JSON with exact line ranges to read
+--slices | JSON with exact line ranges to read (omits the text capsule)
 --cache-dir PATH | index cache (default ~/.cache/bcomp)
 --json | JSON report
 """
@@ -99,7 +99,7 @@ ${FLAGS_TRANSCRIPTS.trim()}
 """
         "mcp" => "--cache-dir PATH | state directory (default ~/.cache/bcomp)\n",
         "gc" => "--raw-dir PATH | directory with full logs (default: temp directory)\n--max-age-hours N | delete logs older than N hours (default 24)\n--json | JSON report\n",
-        "torture-check" => "--all | all 17 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line\n--json | JSON report\n",
+        "torture-check" => "--all | all 19 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line\n--json | JSON report\n",
         _ => "",
     }
 }
@@ -107,7 +107,7 @@ ${FLAGS_TRANSCRIPTS.trim()}
 /// (use instead of, example, positional arguments)
 fn command_intro(sub: str) -> (str, str, str) {
     match sub {
-        "run" => ("Use this instead of running a noisy command directly. Prints errors in full, folds the rest, keeps the exit code and names the file with the full output.", "bcomp run -- npm test", "[flags] -- COMMAND [ARG...]"),
+        "run" => ("Use this instead of running a noisy command directly. Prints errors in full, folds the rest, keeps the exit code and names the file with the full output. Forwards INT and TERM during capture.", "bcomp run -- npm test", "[flags] -- COMMAND [ARG...]"),
         "filter" => ("Use this instead of `tail` and `grep error` on a log. A plain pipe passes through unchanged unless you add --boundary tool-result.", "bcomp filter --file build.log --boundary tool-result", "[flags]"),
         "pack" => ("Use this instead of opening files one by one. Prints the files, callers, tests and commits for a task inside a token budget.", "bcomp pack --task \"retry failed uploads\" --budget 4000", "[flags]"),
         "read-check" => ("Use this instead of reading a file again. Says HIT when it did not change since your last read.", "bcomp read-check --session s1 --file src/app.py", "[flags]"),
@@ -117,8 +117,8 @@ fn command_intro(sub: str) -> (str, str, str) {
         "filter-bench" => ("Replays tool outputs from local transcripts through `filter`. Changes nothing.", "bcomp filter-bench --days 7 --limit 20", "[flags]"),
         "turn0-plan" => ("Shows how many tokens the startup rule files cost. Changes nothing.", "bcomp turn0-plan --repo .", "[flags]"),
         "turn0-export" => ("Writes a smaller rule set into a new directory. Your own config is not changed.", "bcomp turn0-export --out-dir rules-preview", "[flags]"),
-        "hook" => ("Claude Code hook on stdin and stdout. It never blocks: wrong flags are ignored and the exit code is 0.", "bcomp hook --event PostToolUse", "[flags]"),
-        "mcp" => ("MCP server on stdio with the tools bcomp_filter, bcomp_pack, bcomp_read_check and bcomp_rules_match.", "bcomp mcp", "[flags]"),
+        "hook" => ("Claude Code hook on stdin and stdout. Replaces noisy Bash results and tracks Read ranges. Always exits 0.", "bcomp hook --event PostToolUse", "[flags]"),
+        "mcp" => ("MCP server on stdio with the tools bcomp_filter, bcomp_pack, bcomp_read_check and bcomp_rules_match. Filter kinds are $KINDS.", "bcomp mcp", "[flags]"),
         "gc" => ("Use this instead of deleting old full logs by hand.", "bcomp gc --max-age-hours 24", "[flags]"),
         "torture-check" => ("Runs bcomp's own adversarial checks.", "bcomp torture-check --all", "[flags]"),
         _ => ("", "", ""),

@@ -4,7 +4,7 @@ namespace bcomp.hook
 // Reads Claude Code hook JSON from stdin and emits valid Claude hook JSON to stdout:
 //   - UserPromptSubmit / PreToolUse: runs `bcomp rules match` + `bcomp read-check` (for Read),
 //     emitting `hookSpecificOutput.additionalContext` ONLY when matched.
-//   - PostToolUse: compresses noisy Bash tool responses at `--boundary tool-result`
+//   - PostToolUse: replaces noisy Bash output via hookSpecificOutput.updatedToolOutput
 //     (saving redacted 0600 raw escape logs).
 // 100% Fail-Open Guarantee: BCOMP_OFF=1, malformed/empty stdin, missing rules,
 // read-only cache/raw dir, or any unexpected error ALWAYS exits 0 with safe no-op stdout.
@@ -69,6 +69,9 @@ priv struct ParsedHookPayload {
     limit: u64,
     force: bool,
     response_text: str,
+    response_err: str = "",
+    interrupted: bool = false,
+    is_image: bool = false,
 }
 
 // ============================================================================
@@ -263,8 +266,18 @@ priv fn parse_hook_payload(raw: [u8]) -> ParsedHookPayload {
                 }
             }
         } else if bytes_eq(f.key_raw, "tool_response") || bytes_eq(f.key_raw, "tool_output") {
-            if res.response_text.is_empty() {
-                res.response_text = extract_tool_response_text(f.value)
+            if res.response_text.is_empty() && res.response_err.is_empty() {
+                let response = f.value
+                while true {
+                    let .Some(field) = response.next_field() ?? .None else { break }
+                    if bytes_eq(field.key_raw, "stdout") { res.response_text = field.value.as_str() ?? "" }
+                    else if bytes_eq(field.key_raw, "stderr") { res.response_err = field.value.as_str() ?? "" }
+                    else if bytes_eq(field.key_raw, "interrupted") { res.interrupted = field.value.as_bool() ?? false }
+                    else if bytes_eq(field.key_raw, "isImage") { res.is_image = field.value.as_bool() ?? false }
+                }
+                if res.response_text.is_empty() && res.response_err.is_empty() {
+                    res.response_text = extract_tool_response_text(f.value)
+                }
             }
         }
     }
@@ -473,8 +486,12 @@ pub fn run_hook_bytes(
 
             // 2. Duplicate-read check for `Read` tool calls
             if is_read_tool_name(payload.tool_name) && !payload.file_path.is_empty() && !payload.force {
-                let rng: str = if payload.offset > 0 && payload.limit > 0 {
-                    "${payload.offset}:${payload.offset + payload.limit - 1}"
+                let rng: str = if payload.offset > 0 || payload.limit > 0 {
+                    let start = std.num.max(1u64, payload.offset)
+                    let end = if payload.limit == 0 || payload.limit - 1 > std.u64.MAX - start {
+                        std.u64.MAX
+                    } else { start + (payload.limit - 1) }
+                    "$start:$end"
                 } else {
                     ""
                 }
@@ -506,28 +523,22 @@ pub fn run_hook_bytes(
             finish_hook(t0, move out, true, false)
         },
         .PostToolUse => {
-            if !is_bash_tool_name(payload.tool_name) || payload.response_text.is_empty() {
+            if !is_bash_tool_name(payload.tool_name) || (payload.response_text.is_empty() && payload.response_err.is_empty()) {
                 return finish_hook(t0, "", false, false)
             }
-            let raw_bytes = std.bytes.of_str(payload.response_text)
-            let res = bcomp.filter.filter_bytes(
-                raw_bytes.view_of(),
-                bcomp.filter.FilterOptions {
-                    kind: bcomp.filter.FilterKind.Auto,
-                    max_lines: bcomp.filter.DEFAULT_MAX_LINES,
-                    save_raw_dir: opts.raw_dir.clone(),
-                    cmd_hint: payload.command.clone(),
-                    save_raw: true,
-                    boundary: bcomp.filter.FilterBoundary.ToolResult,
-                    stdout_is_tty: true,
-                    verbatim: false,
-                },
-            )
-            if !res.compressed {
+            let filter_opts = bcomp.filter.FilterOptions {
+                cmd_hint: payload.command.clone(), save_raw_dir: opts.raw_dir.clone(),
+                save_raw: true, boundary: .ToolResult, stdout_is_tty: true,
+            }
+            let stdout = bcomp.filter.filter_bytes(std.bytes.of_str(payload.response_text), filter_opts)
+            let stderr = bcomp.filter.filter_bytes(std.bytes.of_str(payload.response_err), filter_opts)
+            if !stdout.compressed && !stderr.compressed {
                 return finish_hook(t0, "", false, false)
             }
-            let compressed_text = std.text.from_utf8_lossy(res.output.view_of())
-            let out = encode_hook_additional_context("PostToolUse", compressed_text)
+            let out_json = std.json.encode(std.text.from_utf8_lossy(stdout.output.view_of()))
+            let err_json = std.json.encode(std.text.from_utf8_lossy(stderr.output.view_of()))
+            let replacement = "{\"stdout\":$out_json,\"stderr\":$err_json,\"interrupted\":${payload.interrupted},\"isImage\":${payload.is_image}}"
+            let out = "{\"hookSpecificOutput\":{\"hookEventName\":\"PostToolUse\",\"updatedToolOutput\":$replacement}}\n"
             finish_hook(t0, move out, true, false)
         },
     }
