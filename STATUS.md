@@ -1,7 +1,8 @@
 # bcomp Status
 
-- **Toolchain:** Blood `0.0.25`
-- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and the adversarial torture suite verified (`16/16` including domains, retries and slices. Round 4 covers JSON, NDJSON and NUL auto-bypass, basename ranking, read-only `TMPDIR`, bounded capture)
+- **Version:** `1.5.0`
+- **Toolchain:** Blood `0.0.26`
+- **Status:** **Slice 4 Complete** — Antigravity (P0) + Factory Droid + Muse 5-provider streaming support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and the adversarial torture suite verified (`17/17` including domains, retries, slices and readable failures. Round 4 covers JSON, NDJSON and NUL auto-bypass, basename ranking, read-only `TMPDIR`, bounded capture)
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
@@ -15,6 +16,26 @@
 | **Slice 3:** Just-In-Time rule injector (`bcomp rules`) + read-only Turn-0 profiler (`bcomp turn0-plan`) + 3-stream replay benchmark (`bcomp bench`) | Done | Pure-Blood JIT rule engine (`rules.blood`), Turn-0 slimmer profiler (`turn0.blood`), 3-stream historical replay benchmark (`bench.blood`), MCP `bcomp_rules_match`, and unit suite (`rules_tests.blood`); `0` lint findings, `39/39` tests passing, `4/4` Round-1 torture checks passing, `<1 ms` rule match & `0` prefix-cache busts |
 | **Round-2 Hardening:** Native `<1 ms` Claude Code hook (`bcomp hook`), Codex `exec` wrapper unwrapping, secret redaction + 24h raw-log GC (`bcomp gc`), and `8/8` adversarial torture suite | Done | Pure-Blood fail-open hook (`hook.blood`), Codex `exec` envelope unwrapping + single-pass `>1 MB` log streaming + secret redaction + `bcomp gc` (`filter.blood`), and Round-2 torture suite (`torture.blood`, `torture_tests.blood`); `0` lint findings, `44/44` tests passing, `8/8` torture checks passing (`16.1 ms` on 10 MB log bomb, `-99.9%`), Codex `exec` compression jumped `-27.4%` -> `-51.6%` |
 | **Slice 4:** Antigravity (P0) + Factory Droid + Muse 5-provider support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and `12/12` torture suite | Done | 5-provider multi-account discovery & streaming parsers (`audit.blood`, `filter_bench.blood`, `bench.blood`), lossless-signal `snapshot`/`search`/`mcp` compressors (`filter.blood`, `mcp.blood`), read-only `bcomp turn0-export` (`turn0.blood`, `main.blood`), and Round-3 torture suite (`torture.blood`); `0` lint findings, **`51/51` tests passing**, **`12/12` torture checks passing**, `8.46 GB` scanned at **`710–1,276 MB/s`** (`71 MB` RSS, `0` malformed lines), **`98.0M` filter tokens saved** (`-47.3%`) across 238.7k calls |
+| **v1.5:** faster filter and pack, readable failures, one help page per command | Done | See the v1.5 summary below. `76/76` tests, `17/17` torture checks, `0` lint findings |
+
+---
+
+## v1.5 Summary
+
+- **Speed** (median, same input, Apple Silicon macOS, the previous release compared with `1.5.0`):
+
+| Workload | Time | Peak memory |
+|---|---|---|
+| `filter`, 2 MB log | 18.5 → 10.1 ms | 6.2 → 5.1 MiB |
+| `filter`, 20 MB log | 180.0 → 84.9 ms | 35.6 → 19.8 MiB |
+| `run -- cat`, 20 MB log | 170.3 → 87.7 ms | 66.8 → 50.9 MiB |
+| `pack`, first index | 299.1 → 94.4 ms | 45.2 → 52.3 MiB |
+| `pack`, warm | 31.0 → 31.2 ms | 14.4 → 14.4 MiB |
+| `read-check`, first read | 10.6 → 2.8 ms | 2.6 → 2.7 MiB |
+
+  The first `pack` reads files in parallel. It uses more CPU time (277 → 403 ms) and about 7 MiB more memory for that. Cache files are still replaced in one step with mode `0600`, but no longer flushed to disk: after a power loss a damaged cache file reads as empty and is built again.
+- **Readable failures:** library frames fold into one counted line, `... (N lines omitted)` stands for three lines or more, and the raw log path is the last line.
+- **Clear calls:** `--help` on every command exits `0` and starts with an example. Unknown flags, repeated value flags and missing paths exit `2` and name the problem.
 
 ---
 

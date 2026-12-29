@@ -1,0 +1,413 @@
+namespace bcomp
+
+// Command line contract: one flag table per subcommand. `--help` prints the table and `check_args`
+// checks against the same table, so a flag cannot exist without help or be ignored in silence.
+
+pub const BCOMP_VERSION: str = "1.5.0"
+
+const COMMANDS: str = "run filter pack read-check rules audit bench filter-bench turn0-plan turn0-export hook mcp gc torture-check"
+
+const KINDS: str = "auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood"
+
+const FLAGS_SHAPE: str = """
+--kind KIND | $KINDS (default auto)
+--max-lines N | cap for lines that are not errors (default 80)
+--boundary MODE | auto|tool-result|pipeline
+--verbatim, --raw, --exact-context | print the output unchanged
+--save-raw-dir PATH | directory for the full log (default: temp directory)
+"""
+
+const FLAGS_TRANSCRIPTS: str = """
+--claude-dir DIR* | Claude transcripts (default: found under ~/.claude*/projects)
+--codex-dir DIR* | Codex transcripts (default: found under ~/.codex*/sessions)
+--antigravity-dir DIR* | Antigravity transcripts
+--droid-dir DIR* | Factory Droid transcripts (default ~/.factory/sessions)
+--muse-dir DIR* | Muse transcripts (default ~/.local/share/muse/sessions)
+--days N | only transcripts changed in the last N days
+--limit N | newest N sessions per provider
+--json | JSON report
+"""
+
+/// DIR, FILE and RULES must exist. PATH may be created.
+fn flag_table(sub: str) -> str {
+    match sub {
+        "run" => """
+--session ID | show what changed since the last run with this ID (kept 24 hours)
+${FLAGS_SHAPE.trim()}
+--force-compress | also compress JSON, NDJSON, binary and --porcelain output
+--max-capture-bytes N | memory cap per stream (default 33554432)
+"""
+        "filter" => """
+--file FILE | read this file instead of stdin
+--cmd TEXT | command that made the output, helps to detect the kind
+${FLAGS_SHAPE.trim()}
+--json | JSON with the output and token counts
+"""
+        "pack" => """
+--task TEXT | what you are about to do
+--repo DIR | repository (default: current directory)
+--files LIST | comma-separated files to rank first
+--budget N | most tokens to print (default 4000)
+--slices | JSON with exact line ranges to read
+--cache-dir PATH | index cache (default ~/.cache/bcomp)
+--json | JSON report
+"""
+        "read-check" => """
+--session ID | name of your session
+--file PATH | file you want to read
+--range L1:L2 | only these lines, first line is 1
+--force | read again although nothing changed
+--cache-dir PATH | state directory (default ~/.cache/bcomp)
+--json | JSON result
+"""
+        "rules" => """
+--rules RULES* | TOML or Markdown rule file, or a directory of them
+--file PATH* | file you work on
+--files LIST | comma-separated files you work on
+--cmd TEXT | shell command you want to run
+--session ID | print each rule once per session
+--budget N | most tokens to print (default 800)
+--cache-dir PATH | state directory (default ~/.cache/bcomp)
+--json | JSON result
+"""
+        "audit" | "filter-bench" => FLAGS_TRANSCRIPTS.clone(),
+        "bench" => """
+${FLAGS_TRANSCRIPTS.trim()}
+--repo DIR | repository whose startup rules are measured (default: current directory)
+--claude-config-dir DIR | Claude config (default ~/.claude, none to skip)
+--codex-config-dir DIR | Codex config (default ~/.codex, none to skip)
+"""
+        "turn0-plan" => """
+--repo DIR | repository (default: current directory)
+--claude-dir DIR | Claude config (default ~/.claude, none to skip)
+--codex-dir DIR | Codex config (default ~/.codex, none to skip)
+--json | JSON report
+"""
+        "turn0-export" => """
+--out-dir PATH | where rules.toml, slim_preview.md and export_report.json go
+--repo DIR | repository (default: current directory)
+--claude-dir DIR | Claude config (default ~/.claude, none to skip)
+--codex-dir DIR | Codex config (default ~/.codex, none to skip)
+--json | JSON report
+"""
+        "hook" => """
+--event EVENT | PreToolUse, PostToolUse or UserPromptSubmit
+--rules RULES | TOML or Markdown rule file, or a directory of them
+--cache-dir PATH | state directory (default ~/.cache/bcomp)
+--raw-dir, --save-raw-dir PATH | directory for full logs
+--budget N | most tokens of rules (default 800)
+"""
+        "mcp" => "--cache-dir PATH | state directory (default ~/.cache/bcomp)\n",
+        "gc" => "--raw-dir PATH | directory with full logs (default: temp directory)\n--max-age-hours N | delete logs older than N hours (default 24)\n--json | JSON report\n",
+        "torture-check" => "--all | all 17 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line\n--json | JSON report\n",
+        _ => "",
+    }
+}
+
+/// (use instead of, example, positional arguments)
+fn command_intro(sub: str) -> (str, str, str) {
+    match sub {
+        "run" => ("Use this instead of running a noisy command directly. Prints errors in full, folds the rest, keeps the exit code and names the file with the full output.", "bcomp run -- npm test", "[flags] -- COMMAND [ARG...]"),
+        "filter" => ("Use this instead of `tail` and `grep error` on a log. A plain pipe passes through unchanged unless you add --boundary tool-result.", "bcomp filter --file build.log --boundary tool-result", "[flags]"),
+        "pack" => ("Use this instead of opening files one by one. Prints the files, callers, tests and commits for a task inside a token budget.", "bcomp pack --task \"retry failed uploads\" --budget 4000", "[flags]"),
+        "read-check" => ("Use this instead of reading a file again. Says HIT when it did not change since your last read.", "bcomp read-check --session s1 --file src/app.py", "[flags]"),
+        "rules" => ("Use this instead of loading every rule file. Prints only the rules for the file or command at hand.", "bcomp rules match --rules rules.toml --file src/app.py", "match [flags]"),
+        "audit" => ("Use this instead of guessing where tokens go. Reads local transcripts, changes nothing.", "bcomp audit --days 7", "[flags]"),
+        "bench" => ("Replays local transcripts and shows what each bcomp feature would have saved. Changes nothing.", "bcomp bench --days 7 --limit 20", "[flags]"),
+        "filter-bench" => ("Replays tool outputs from local transcripts through `filter`. Changes nothing.", "bcomp filter-bench --days 7 --limit 20", "[flags]"),
+        "turn0-plan" => ("Shows how many tokens the startup rule files cost. Changes nothing.", "bcomp turn0-plan --repo .", "[flags]"),
+        "turn0-export" => ("Writes a smaller rule set into a new directory. Your own config is not changed.", "bcomp turn0-export --out-dir rules-preview", "[flags]"),
+        "hook" => ("Claude Code hook on stdin and stdout. It never blocks: wrong flags are ignored and the exit code is 0.", "bcomp hook --event PostToolUse", "[flags]"),
+        "mcp" => ("MCP server on stdio with the tools bcomp_filter, bcomp_pack, bcomp_read_check and bcomp_rules_match.", "bcomp mcp", "[flags]"),
+        "gc" => ("Use this instead of deleting old full logs by hand.", "bcomp gc --max-age-hours 24", "[flags]"),
+        "torture-check" => ("Runs bcomp's own adversarial checks.", "bcomp torture-check --all", "[flags]"),
+        _ => ("", "", ""),
+    }
+}
+
+const HELP_EXIT: str = """
+Exit codes: 0 done · 1 cannot write the output, or a failed torture check · 2 bad flag or value, or path not
+  found · `run` exits with the code of the command (2 also when it gets a bad flag, 127 when the command is missing)
+Off switch: BCOMP_OFF=1 prints everything unchanged, prints no rules and makes the hook do nothing.
+"""
+
+pub fn usage_text() -> str {
+    """
+bcomp — use this instead of reading raw command output, long logs and whole files. Three commands to copy:
+
+  bcomp run -- npm test                                  any noisy command: errors in full, the rest folded
+  bcomp filter --file build.log --boundary tool-result   the same for a log that exists already
+  bcomp pack --task "retry failed uploads"               the files, callers and tests for a task
+
+Other commands (`bcomp COMMAND --help` lists flags, an example and exit codes):
+  read-check     has this file changed since I read it?
+  rules match    only the rules for this file or command
+  audit          where the tokens went; bench and filter-bench replay transcripts
+  turn0-plan     cost of startup rules; turn0-export writes a smaller set
+  hook, mcp      connect to Claude Code or an MCP client
+  gc             delete old full logs
+  torture-check  bcomp's own proofs
+
+Every folded output ends with `[bcomp: ... | raw: PATH]`. PATH holds the full output with secrets removed.
+
+${HELP_EXIT.trim_start()}
+
+Environment:
+  BCOMP_OFF=1               no compression, no rules
+  BCOMP_BOUNDARY            tool-result or pipeline: default of --boundary for `filter`
+  BCOMP_CACHE_DIR           default of --cache-dir
+  BCOMP_MAX_CAPTURE_BYTES   default of --max-capture-bytes
+
+"""
+}
+
+fn command_help(sub: str) -> str {
+    let (intro, example, positional) = command_intro(sub)
+    let out = "bcomp $sub — $intro\n\nExample:\n  $example\n\nUsage: bcomp $sub $positional\n\nFlags (* can repeat):\n"
+    for line in flag_table(sub).lines() {
+        let (names, arg, many) = parse_flag_line(line)
+        if names.is_empty() { continue }
+        let left = std.text.join(names, ", ")
+        if !arg.is_empty() { left.push(" $arg") }
+        if many { left.push(" *") }
+        while left.len() < 26 { left.push(" ") }
+        out.push("  $left ${line.split(" | ")[1]}\n")
+    }
+    out.push("\n${HELP_EXIT.trim_start()}\n")
+    out
+}
+
+/// `--jobs, -j N* | text` -> (names, argument name, repeatable)
+fn parse_flag_line(line: str) -> (Vec<str>, str, bool) {
+    let names: Vec<str> = []
+    let arg = ""
+    let many = false
+    let head = line.split(" | ")[0].trim()
+    if !head.starts_with("-") { return (names, arg, many) }
+    for tok in head.split(" ") {
+        let t = tok.trim()
+        if t.ends_with(",") { t = t[0..(t.len() - 1)].clone() }
+        if t.is_empty() { continue }
+        if t.starts_with("-") { names.push(t); continue }
+        arg = t
+    }
+    if arg.ends_with("*") {
+        many = true
+        arg = arg[0..(arg.len() - 1)].clone()
+    }
+    (names, arg, many)
+}
+
+fn edit_distance(a: str, b: str) -> u64 {
+    let prev: Vec<u64> = []
+    for j in 0u64..(b.len() + 1) { prev.push(j) }
+    for i in 0u64..a.len() {
+        let cur: Vec<u64> = [i + 1]
+        for j in 0u64..b.len() {
+            let sub = prev[j] + (if a.byte(i) == b.byte(j) { 0 } else { 1 })
+            cur.push(std.num.min(sub, std.num.min(prev[j + 1], cur[j]) + 1))
+        }
+        prev = cur
+    }
+    prev[b.len()]
+}
+
+/// " Did you mean X or Y?", or nothing when no candidate is close.
+fn did_you_mean(name: str, candidates: Vec<str>) -> str {
+    let scored: Vec<(u64, str)> = []
+    let want = name.lower()
+    let limit = std.num.max(2, want.len() / 3)
+    for c in candidates {
+        let have = c.lower()
+        let d = edit_distance(want, have)
+        if want.len() >= 4 && have.len() >= 4 && (have.contains(want) || want.contains(have)) { d = std.num.min(d, 1) }
+        if d <= limit { scored.push((d, c.clone())) }
+    }
+    scored.sort_by(|a, b| if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+    let near: Vec<str> = []
+    for (_, c) in scored {
+        if near.len() < 3 && !near.contains(c) { near.push(c.clone()) }
+    }
+    if near.is_empty() { "" } else { " Did you mean ${std.text.join(near, " or ")}?" }
+}
+
+
+fn flag_specs(sub: str) -> Vec<(Vec<str>, str, bool)> {
+    let specs: Vec<(Vec<str>, str, bool)> = []
+    for line in flag_table(sub).lines() {
+        let spec = parse_flag_line(line)
+        if !spec.0.is_empty() { specs.push(spec) }
+    }
+    specs
+}
+
+/// Index of the first argument that belongs to the wrapped command of `run`, or the end.
+fn own_args_end(args: Vec<str>) -> u64 {
+    if args[0] != "run" { return args.len() }
+    let specs = flag_specs("run")
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" || !a.starts_with("-") { return i }
+        i += 1
+        for s in specs { if s.0.contains(a) && !s.1.is_empty() { i += 1; break } }
+    }
+    args.len()
+}
+
+/// Help for the whole tool or for one subcommand, when the arguments ask for it.
+fn cli_help(args: Vec<str>) -> Option<str> {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" { return .Some(usage_text()) }
+    let commands = COMMANDS.split(" ")
+    if args[0] == "help" {
+        if args.len() > 1 && commands.contains(args[1]) { return .Some(command_help(args[1])) }
+        return .Some(usage_text())
+    }
+    if !commands.contains(args[0]) { return .None }
+    for i in 1u64..own_args_end(args) {
+        if args[i] == "-h" || args[i] == "--help" { return .Some(command_help(args[0])) }
+    }
+    .None
+}
+
+/// Checks the arguments against the flag table. The result has `--flag=value` split in two.
+fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
+    let sub = args[0].clone()
+    if sub == "version" || sub == "-V" || sub == "--version" { return .Ok(args.clone()) }
+    let commands = COMMANDS.split(" ")
+    if !commands.contains(sub) {
+        return .Err("unknown command '$sub'.${did_you_mean(sub, commands)} Run `bcomp --help`.")
+    }
+    // A hook must never block the agent.
+    if sub == "hook" { return .Ok(args.clone()) }
+    let specs = flag_specs(sub)
+    let known: Vec<str> = []
+    for s in specs { for n in s.0 { known.push(n.clone()) } }
+    let hint = "Run `bcomp $sub --help`."
+    let out: Vec<str> = [sub.clone()]
+    let seen: Vec<str> = []
+    let end = own_args_end(args)
+    let i: u64 = 1
+    while i < end {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("-") || a == "-" {
+            if sub == "rules" && out.len() == 1 { out.push(a); continue }
+            let fix = if known.contains("--file") { " Use --file $a?" } else if known.contains("--task") { " Use --task \"...\"?" } else { "" }
+            return .Err("$sub: unexpected argument '$a'.$fix $hint")
+        }
+        let inline: Option<str> = .None
+        if a.starts_with("--") && (try a.find("=")) is .Ok(eq) {
+            inline = .Some(a[(eq + 1)..a.len()].clone())
+            a = a[0..eq].clone()
+        }
+        let hit: Option<u64> = .None
+        for k in 0u64..specs.len() {
+            if specs[k].0.contains(a) { hit = .Some(k) }
+        }
+        let .Some(at) = hit else {
+            let extra = if sub == "run" { " Put `--` before the command." } else { "" }
+            return .Err("$sub: unknown flag '$a'.${did_you_mean(a, known)}$extra $hint")
+        }
+        let arg = specs[at].1.clone()
+        if arg.is_empty() {
+            if inline is .Some(_) { return .Err("$sub: $a takes no value. $hint") }
+            out.push(a)
+            continue
+        }
+        let label = specs[at].0[0].clone()
+        if !specs[at].2 && seen.contains(label) { return .Err("$sub: $a given more than once. $hint") }
+        seen.push(label)
+        let value = match inline {
+            .Some(v) => v.clone(),
+            .None => {
+                if i >= args.len() || args[i] == "--" || known.contains(args[i]) { return .Err("$sub: missing value for $a ($arg). $hint") }
+                i += 1
+                args[i - 1].clone()
+            }
+        }
+        if value.is_empty() { return .Err("$sub: missing value for $a ($arg). $hint") }
+        let number: Option<u64> = try std.num.parse_u64(value)
+        if arg == "N" && number.is_none() { return .Err("$sub: $a needs a number, got '$value'. $hint") }
+        out.push(a)
+        out.push(value)
+    }
+    for k in end..args.len() { out.push(args[k].clone()) }
+    .Ok(out)
+}
+
+/// The first path in checked arguments that must exist and does not.
+fn missing_target(args: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if args[0] == "hook" { return .None }
+    let specs = flag_specs(args[0])
+    for i in 1u64..own_args_end(args) {
+        for s in specs {
+            if !s.0.contains(args[i]) || i + 1 >= args.len() { continue }
+            let path = args[i + 1]
+            let wants = s.1 == "DIR" || s.1 == "FILE" || s.1 == "RULES"
+            if wants && path != "none" && !path.starts_with("~") && !(std.sys.Fs.exists(path) ?? false) {
+                return .Some("${args[0]}: ${args[i]} path not found: $path")
+            }
+        }
+    }
+    .None
+}
+
+test "every command has help with an example and a complete flag table" {
+    for sub in COMMANDS.split(" ") {
+        let text = command_help(sub)
+        assert text.starts_with("bcomp $sub — ")
+        assert text.contains("Example:\n  bcomp $sub")
+        assert text.contains("Exit codes:")
+        for line in flag_table(sub).lines() {
+            if line.trim().is_empty() { continue }
+            let (names, _, _) = parse_flag_line(line)
+            assert !names.is_empty()
+            // One flag per line: joined tables must not lose a line break.
+            assert line.split(" | ").len() == 2
+            assert text.contains(names[0])
+        }
+        assert usage_text().contains(sub)
+    }
+    // Three commands to copy come first, and the whole help fits on one screen.
+    let first = usage_text().lines()
+    assert first[2].starts_with("  bcomp run -- ")
+    assert first[3].starts_with("  bcomp filter ")
+    assert first[4].starts_with("  bcomp pack ")
+    assert first.len() < 40
+}
+
+priv fn refused(args: Vec<str>, want: str) -> bool {
+    match check_args(args) {
+        .Ok(_) => false,
+        .Err(msg) => msg.contains(want),
+    }
+}
+
+test "unknown, repeated and incomplete flags are named" {
+    assert refused(["filter", "--bogus"], "unknown flag '--bogus'")
+    assert refused(["pack", "--budgt", "3"], "Did you mean --budget?")
+    assert refused(["pack", "--task", "a", "--task", "b"], "--task given more than once")
+    assert refused(["pack", "--task"], "missing value for --task (TEXT)")
+    assert refused(["pack", "--task", "--json"], "missing value for --task (TEXT)")
+    assert refused(["pack", "--budget", "many"], "--budget needs a number, got 'many'")
+    assert refused(["pack", "--json=1"], "--json takes no value")
+    assert refused(["filter", "build.log"], "Use --file build.log?")
+    assert refused(["run", "--bogus", "--", "ls"], "Put `--` before the command")
+    assert refused(["fitler"], "Did you mean filter?")
+    assert check_args(["filter", "--file=a.log"]) == .Ok(["filter", "--file", "a.log"])
+    assert check_args(["audit", "--claude-dir", "a", "--claude-dir", "b"]).is_ok()
+    assert check_args(["rules", "match", "--rules", "r.toml"]).is_ok()
+    assert check_args(["hook", "--bogus"]).is_ok()
+}
+
+test "flags of the wrapped command stay with the command" {
+    let wrapped: Vec<str> = ["run", "--max-lines", "20", "--", "git", "log", "--help", "--bogus", "--max-lines", "--max-lines"]
+    assert check_args(wrapped) == .Ok(wrapped.clone())
+    assert cli_help(wrapped).is_none()
+    assert cli_help(["run", "git", "--help"]).is_none()
+    assert check_args(["run", "git", "--bogus"]).is_ok()
+    assert (cli_help(["run", "--help"]) ?? "").starts_with("bcomp run — ")
+    assert (cli_help(["help", "pack"]) ?? "").starts_with("bcomp pack — ")
+    assert (cli_help(["pack", "--bogus", "-h"]) ?? "").starts_with("bcomp pack — ")
+}

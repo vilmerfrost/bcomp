@@ -1,7 +1,7 @@
 namespace bcomp.torture_tests
 
 test "session bypass preserves machine output and leaves no snapshot" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let id = "parity-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         let path = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$id.json")
         for (format, expected, flag) in [
@@ -22,7 +22,7 @@ test "session bypass preserves machine output and leaves no snapshot" {
 }
 
 test "session recognizes a mixed retry with a changing duration" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("delta_retry_")?
         defer std.r#test.TempDir.close(move tmp)?
         let dir = tmp.join("run")?
@@ -38,35 +38,35 @@ test "session recognizes a mixed retry with a changing duration" {
 }
 
 test "torture_1_pipeline_boundary_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_1_pipeline_boundary()
         assert(r.passed)
     }
 }
 
 test "torture_2_silent_traps_and_0600_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_2_silent_traps_and_0600()
         assert(r.passed)
     }
 }
 
 test "torture_3_prompt_cache_invariant_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_3_prompt_cache_invariant()
         assert(r.passed)
     }
 }
 
 test "torture_4_read_cache_stub_and_force_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_4_read_cache_stub_and_force()
         assert(r.passed)
     }
 }
 
 test "torture_5_log_bomb_10mb_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         // Unoptimized `blood test` (--dev) uses relaxed timing budget; release binary & `blood test --release` enforce <50 ms strictly.
         let r = bcomp.torture.run_torture_5_log_bomb_10mb_with_budget_ms(1000)
         assert(r.passed)
@@ -79,21 +79,21 @@ test "torture_6_binary_and_invalid_utf8_passes" {
 }
 
 test "torture_7_hook_fail_open_adversarial_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_7_hook_fail_open_adversarial()
         assert(r.passed)
     }
 }
 
 test "torture_8_secret_redaction_and_raw_gc_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_8_secret_redaction_and_raw_gc()
         assert(r.passed)
     }
 }
 
 test "torture_9_multi_provider_ag_droid_muse_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_9_multi_provider_ag_droid_muse()
         assert(r.passed)
     }
@@ -105,43 +105,51 @@ test "torture_10_snapshot_and_search_zero_drop_passes" {
 }
 
 test "torture_11_giant_mcp_thread_read_and_0600_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_11_giant_mcp_thread_read_and_0600()
         assert(r.passed)
     }
 }
 
 test "torture_12_turn0_export_roundtrip_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_12_turn0_export_roundtrip()
         assert(r.passed)
     }
 }
 
 test "torture_13_json_and_porcelain_auto_bypass_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_13_json_and_porcelain_auto_bypass()
         assert(r.passed)
     }
 }
 
 test "torture_14_readonly_tmpdir_degradation_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_14_readonly_tmpdir_degradation()
         assert(r.passed)
     }
 }
 
 test "torture_15_bounded_capture_cap_and_drain_passes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_15_bounded_capture_cap_and_drain()
         assert(r.passed)
     }
 }
 
 test "domain compression, session deltas and bounded definition slices" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_16_domains_sessions_slices()
+        if !r.passed { dbg(r.detail) }
+        assert r.passed
+    }
+}
+
+test "failures stay readable: library frames, short folds and the path of the full log" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let r = bcomp.torture.run_torture_17_readable_failures()
         if !r.passed { dbg(r.detail) }
         assert r.passed
     }
@@ -184,7 +192,7 @@ test "codex_exec_envelope_unwrapping_and_redaction_preserves_normal_errors" {
 }
 
 test "torture_suite_all_8_pass_and_cli_parses_flags" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let r1 = bcomp.torture.run_round1_torture_checks()
         assert(r1.all_passed && r1.total == 4 && r1.passed == 4)
 
@@ -298,7 +306,7 @@ test "torture_suite_all_8_pass_and_cli_parses_flags" {
 }
 
 test "session keeps unmatched stdout and stderr and links both in a raw log" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("delta-loose")?
         defer std.r#test.TempDir.close(move tmp)?
         let id = "unmatched-${std.sys.Process.pid()}-${std.sys.Clock.now()}"

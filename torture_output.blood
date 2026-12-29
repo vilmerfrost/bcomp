@@ -1,0 +1,127 @@
+namespace bcomp.torture
+
+// Torture 17: what an agent reads after a failure. Library frames are folded, one or two lines are never
+// hidden behind a marker, and the last line names the file with the full output.
+
+priv fn compress_as(kind: bcomp.filter.FilterKind, text: str, max_lines: u64) -> str {
+    let raw = std.bytes.of_str(text)
+    out_text_of(bcomp.filter.filter_in_memory(raw.view_of(), bcomp.filter.FilterOptions { kind, max_lines, save_raw: false }))
+}
+
+/// The first marker that hides only one or two lines, items or nodes.
+priv fn small_marker(text: str) -> str {
+    for line in text.lines() {
+        for n in ["1", "2"] {
+            for m in ["... ($n ", "collapsed $n ", "stripped $n ", "(+$n more"] {
+                if line.contains(m) { return line.clone() }
+            }
+        }
+    }
+    ""
+}
+
+/// `total` lines of output in the format of one kind.
+priv fn sample(kind: str, total: u64) -> str {
+    let out = ""
+    if kind == "json" { out.push("[") }
+    if kind == "mcp" { out.push("{\"items\":[") }
+    if kind == "keys" { out.push("{") }
+    for i in 0u64..total {
+        let pad = "padding text number $i that makes this row long enough to be worth a fold"
+        let sep = if i + 1 < total { "," } else { "" }
+        match kind {
+            "json" | "mcp" => out.push("{\"id\":$i,\"text\":\"$pad\"}$sep"),
+            "keys" => out.push("\"key_$i\":\"$pad\"$sep"),
+            "jsonl" => out.push("{\"id\":$i,\"text\":\"$pad\"}\n"),
+            "git" => out.push("commit ${"0123456789abcdef0123456789abcdef0123456"}$i\nAuthor: a <a@example.com>\nDate:   Mon Jan 1 10:00:00 2026\n\n    Subject number $i\n\n"),
+            "diff" => out.push(if i == 0 { "diff --git a/x.py b/x.py\n--- a/x.py\n+++ b/x.py\n@@ -1,90 +1,90 @@\n+first new line\n" } else { " context line $i of an unchanged block\n" }),
+            "snapshot" => out.push(if i % 7 == 0 { "- button \"Save $i\" [ref=e$i]\n" } else { "- generic: $pad\n" }),
+            "build" => out.push(if i == 0 { "src/a.c:1:2: error: broken\n" } else { "[$i/$total] Building C object src/file_$i.o\n" }),
+            "search" => out.push("src/file_${i / 9}.py:${i + 1}:    value_$i = load_value($i)  # $pad\n"),
+            "test" => out.push("tests/test_mod.py::test_case_$i PASSED [ 10%]\n"),
+            _ => out.push("$pad\n"),
+        }
+    }
+    if kind == "json" { out.push("]\n") }
+    if kind == "mcp" { out.push("]}\n") }
+    if kind == "keys" { out.push("}\n") }
+    if kind == "diff" { out.push("+last new line\n") }
+    if kind == "test" { out.push("FAILED tests/test_mod.py::test_z - AssertionError: 1 != 2\n==== 1 failed in 0.10s ====\n") }
+    out
+}
+
+priv fn unittest_log() -> str {
+    let log = ""
+    for i in 0u64..40u64 { log.push("test_ok_$i (tests.test_shop.ShopTest.test_ok_$i) ... ok\n") }
+    for name in ["test_total", "test_tax"] {
+        log.push("\n======================================================================\nFAIL: $name (tests.test_shop.ShopTest.$name)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n")
+        log.push("  File \"/opt/python/lib/python3.12/unittest/case.py\", line 58, in testPartExecutor\n    yield\n")
+        log.push("  File \"/opt/python/lib/python3.12/unittest/case.py\", line 634, in run\n    self._callTestMethod(testMethod)\n    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^\n")
+        log.push("  File \"/work/tests/test_shop.py\", line 21, in $name\n    self.assertEqual(total(cart), 12)\n")
+        log.push("  File \"/opt/python/lib/python3.12/unittest/case.py\", line 885, in assertEqual\n    assertion_func(first, second, msg=msg)\n")
+        log.push("  File \"/opt/python/lib/python3.12/unittest/case.py\", line 878, in _baseAssertEqual\n    raise self.failureException(msg)\n")
+        log.push("AssertionError: 10 != 12\n")
+    }
+    log.push("\n======================================================================\nERROR: test_load (tests.test_shop.ShopTest.test_load)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n")
+    log.push("  File \"/work/shop/store.py\", line 8, in load\n    return json.loads(text)\n")
+    log.push("  File \"/opt/python/lib/python3.12/json/__init__.py\", line 346, in loads\n    return _default_decoder.decode(s)\n")
+    log.push("  File \"/opt/python/lib/python3.12/json/decoder.py\", line 338, in decode\n    obj, end = self.raw_decode(s)\n")
+    log.push("  File \"/opt/python/lib/python3.12/json/decoder.py\", line 356, in raw_decode\n    raise JSONDecodeError(\"Expecting value\", s, err.value) from None\n")
+    log.push("json.decoder.JSONDecodeError: Expecting value: line 1 column 1 (char 0)\n\n----------------------------------------------------------------------\nRan 43 tests in 0.010s\n\nFAILED (failures=2, errors=1)\n")
+    log
+}
+
+pub fn run_torture_17_readable_failures() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let bad: Vec<str> = []
+    let work = make_work_dir("t17")
+    defer cleanup_dir(work)
+
+    // Library frames.
+    let log = unittest_log()
+    let raw = std.bytes.of_str(log)
+    let res = bcomp.filter.filter_bytes(raw.view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "python3 -m unittest", save_raw_dir: work.clone(), boundary: .ToolResult,
+    })
+    let text = out_text_of(res)
+    if text.contains("unittest/case.py") { bad.push("a unittest frame is still printed") }
+    if !text.contains("... (2 library frames)") { bad.push("no library frame count") }
+    for must in ["File \"/work/tests/test_shop.py\", line 21, in test_total", "File \"/work/tests/test_shop.py\", line 21, in test_tax",
+        "self.assertEqual(total(cart), 12)", "AssertionError: 10 != 12", "File \"/work/shop/store.py\", line 8, in load",
+        "json/decoder.py\", line 356, in raw_decode", "JSONDecodeError: Expecting value", "FAILED (failures=2, errors=1)"] {
+        if !text.contains(must) { bad.push("lost: $must") }
+    }
+    // The full output stays one step away, on the last line.
+    let last = text.trim().lines()
+    let full = std.sys.Fs.read(res.raw_path) ?? []
+    if res.raw_path.is_empty() || !last[last.len() - 1].contains("| raw: ${res.raw_path}]") || full != raw { bad.push("the last line does not name the full log") }
+
+    // One or two hidden lines are printed instead.
+    let runs: u64 = 0
+    for (kind, name) in [(bcomp.filter.FilterKind.Generic, "text"), (.Test, "test"), (.Git, "git"), (.Git, "diff"), (.Json, "json"), (.Json, "keys"),
+        (.Json, "jsonl"), (.Mcp, "mcp"), (.Mcp, "keys"), (.Mcp, "text"), (.Build, "build"), (.Snapshot, "snapshot"), (.Vitest, "vitest"), (.Search, "search")] {
+        for total in 1u64..48u64 {
+            for max_lines in [1u64, 6, 30] {
+                runs += 1
+                let body = if name == "vitest" { " ✓ src/a.test.ts > case (3 ms)\n".repeat(total) } else { sample(name, total) }
+                let marker = small_marker(compress_as(kind, body, max_lines))
+                if !marker.is_empty() && bad.len() < 6 { bad.push("$name with $total lines and --max-lines $max_lines printed: $marker") }
+            }
+        }
+    }
+    // The same for logs that take the streaming path.
+    for gap in 1u64..5u64 {
+        let big = ""
+        for i in 0u64..9000u64 { big.push(if i == 5000 || i == 5001 + gap { "ERROR: worker $i crashed\n" } else { "2026-01-01 worker batch $i done in twelve steps\n" }) }
+        let out = compress_as(.Generic, big, 80)
+        let marker = small_marker(out)
+        if !marker.is_empty() { bad.push("large log printed: $marker") }
+        for i in 0u64..gap {
+            let shown = out.contains("batch ${5001 + i} done")
+            if shown != (gap < 3) { bad.push("large log: line ${5001 + i} shown=$shown with a gap of $gap") }
+        }
+        if !out.contains("worker 5000 crashed") || !out.contains("worker ${5001 + gap} crashed") { bad.push("large log lost an error") }
+    }
+    let ok = bad.is_empty()
+    TortureCaseResult { id: 17, name: "readable_failures", passed: ok,
+        detail: if ok { "library frames folded, own frames kept, full log named on the last line, 0 markers for fewer than 3 lines in ${runs + 4} outputs" } else { std.text.join(bad, " | ") } }
+}

@@ -98,7 +98,7 @@ test "c_h_cpp_vue_bicep_outline_and_pack_indexing" {
     assert(has_symbol_name(b_syms, "vaultId"))
     assert(has_str(b_imps, "./network.bicep"))
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-poly-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -153,7 +153,7 @@ test "c_h_cpp_vue_bicep_outline_and_pack_indexing" {
 }
 
 test "pack_ranking_graph_gitignore_budget_and_warm_cache" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-test-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -281,7 +281,7 @@ test "pack_ranking_graph_gitignore_budget_and_warm_cache" {
 }
 
 test "read_cache_miss_hit_changed_range_and_sessions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-read-cache-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -365,7 +365,7 @@ test "read_cache_miss_hit_changed_range_and_sessions" {
 }
 
 test "mcp_jsonrpc_roundtrip_all_tools_and_lifecycle" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-mcp-test-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -493,7 +493,7 @@ test "cli_parses_pack_read_check_and_mcp" {
 }
 
 test "bm25_idf_small_focused_file_beats_giant_noisy_file" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-bm25-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -544,7 +544,7 @@ test "bm25_idf_small_focused_file_beats_giant_noisy_file" {
 /// `$PWD` is inherited text: a parent that spawns bcomp with another cwd leaves it stale. Plants
 /// a decoy repo behind a bogus `PWD` and proves `pack --repo .` still indexes the OS cwd.
 test "pack_repo_dot_ignores_stale_pwd" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-pwd-")?
         defer std.r#test.TempDir.close(move tmp)?
         let decoy = std.path.join(tmp.path(), "decoy")
@@ -579,7 +579,7 @@ test "pack_repo_dot_ignores_stale_pwd" {
 /// Same trap for `read-check`: it opened the right file but built its cache key and reported path
 /// from `$PWD`, so equal relative names in different directories shared one session entry.
 test "read_check_relative_file_ignores_stale_pwd" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-read-pwd-")?
         defer std.r#test.TempDir.close(move tmp)?
         std.sys.write_text(std.path.join(tmp.path(), "bcomp-decoy-only.txt"), "decoy\n")?
@@ -594,5 +594,20 @@ test "read_check_relative_file_ignores_stale_pwd" {
             assert(!res.ok)
             assert(res.file == std.path.join(std.sys.Fs.resolve(".")?, "bcomp-decoy-only.txt"))
         }
+    }
+}
+
+test "cache files are private and replaced in one step" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bcomp-cache-file-")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("sess.bin")?
+        bcomp.read_cache.save_cache_file(path, std.bytes.of_str("one").view_of())
+        bcomp.read_cache.save_cache_file(path, std.bytes.of_str("two").view_of())
+        assert std.sys.Fs.read_text(path)? == "two"
+        assert std.sys.Fs.stat(path)?.mode & 511 == 384
+        // No temporary file stays behind, and an unwritable place is ignored.
+        assert std.sys.Fs.list(dir.path())?.len() == 1
+        bcomp.read_cache.save_cache_file(dir.join("no/such/dir.bin")?, std.bytes.of_str("x").view_of())
     }
 }

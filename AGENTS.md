@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.25` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
 
-## Blood `0.0.25` Hard Laws
+## Blood `0.0.26` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -25,9 +25,13 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bcomp`)
-- Run `./bcomp torture-check --all --json` (`16/16` torture checks) after filter, auditor, pack, hook, or MCP edits.
+- Run `./bcomp torture-check --all --json` (`17/17` torture checks) after filter, auditor, pack, hook, or MCP edits.
 - Resolve relative paths with `read_cache.absolute_path` (real OS cwd via `std.sys.Fs.resolve(".")`), never `$PWD`: it goes stale when a parent spawns `bcomp` with another cwd.
-- Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `1`, `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
+- Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `2` (runtime failure stays `1`, `bcomp hook` always exits `0`), `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets. Use documentation ranges for network fixtures.
 
 Torture #16 checks domain compression, `run --session` and `pack --slices --json`. Keep session writes after machine-output bypass and skip incomplete captures. Preserve every distinct diagnostic, including unmatched stderr, failed health checks and the CI job that owns each step. Link a saved raw log from the session delta.
+
+Torture #17 checks readable failures: library frames fold into one counted line, no marker hides fewer than three lines, and the raw log path is the last line.
+
+Version `1.5.0`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` in `main.blood` and tests.

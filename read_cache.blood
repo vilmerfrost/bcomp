@@ -314,7 +314,23 @@ priv fn load_session_store(path: str) -> SessionStore needs { std.sys.Fs } {
     }
 }
 
-priv fn save_session_store(path: str, store: SessionStore) needs { std.sys.Fs, std.sys.Clock } {
+/// Replaces a cache file in one step, readable by the owner only. It does not flush to disk: after a
+/// power loss a damaged cache file reads as empty and is built again. A failed write is ignored.
+fn save_cache_file(path: str, payload: [u8]) needs { std.sys.Fs } {
+    let _ = try {
+        let af = std.sys.AtomicFile.create(path, 384u32)?
+        if (try af.write_all(payload)) is .Err(_) {
+            std.sys.AtomicFile.abort(move af)
+            return
+        }
+        std.sys.AtomicFile.commit(move af)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn save_session_store(path: str, store: SessionStore) needs { std.sys.Fs } {
     let parent_dir = std.path.parent(path) ?? "."
     if !parent_dir.is_empty() && parent_dir != "." {
         let mk_ok = try {
@@ -350,29 +366,7 @@ priv fn save_session_store(path: str, store: SessionStore) needs { std.sys.Fs, s
     }
 
     let payload = std.bytes.Bytes.into_vec(move b)
-    let tmp_path = "${path}.tmp.${std.time.wall_ns().to_u64()}"
-    let wrote_tmp = try {
-        std.sys.Fs.write(tmp_path, payload)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if wrote_tmp {
-        let renamed = try {
-            std.sys.Fs.rename(tmp_path, path)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !renamed {
-            let _ = try {
-                std.sys.Fs.write(path, payload)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        }
-    }
+    save_cache_file(path, payload.view_of())
 }
 
 // ============================================================================

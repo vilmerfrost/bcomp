@@ -80,7 +80,7 @@ test "rules_glob_and_command_matching" {
 // ============================================================================
 
 test "rules_parse_toml_and_markdown_dir" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-rules-parse-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -129,7 +129,7 @@ test "rules_parse_toml_and_markdown_dir" {
 // ============================================================================
 
 test "rules_priority_budget_and_session_dedup" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-rules-budget-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -234,7 +234,7 @@ test "rules_priority_budget_and_session_dedup" {
 // ============================================================================
 
 test "rules_tail_append_prefix_immutability_and_bcomp_off" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-rules-off-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -302,7 +302,7 @@ test "rules_tail_append_prefix_immutability_and_bcomp_off" {
 // ============================================================================
 
 test "mcp_rules_match_tool_roundtrip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-mcp-rules-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -344,7 +344,7 @@ test "mcp_rules_match_tool_roundtrip" {
 // ============================================================================
 
 test "turn0_plan_classification_readonly_and_json" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-turn0-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -411,7 +411,7 @@ test "turn0_plan_classification_readonly_and_json" {
 // ============================================================================
 
 test "bench_synthetic_3stream_and_json_roundtrip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-bench-")?
         defer std.r#test.TempDir.close(move tmp)?
 
@@ -625,7 +625,7 @@ test "cli_parse_slice3_subcommands" {
 }
 
 test "turn0_export_writes_artifacts_and_roundtrips_with_rules_match" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp-t0-exp-")?
         defer std.r#test.TempDir.close(move tmp)?
 

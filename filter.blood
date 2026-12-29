@@ -1388,6 +1388,102 @@ priv fn is_test_warning_section_start(t: str) -> bool {
         || str_contains_ci(t, "short test summary info")
 }
 
+// A run of hidden lines. One or two lines are printed as they are: a marker would cost as much and
+// say less. From three lines on, one marker stands for the run.
+struct Fold {
+    count: u64,
+    held: Vec<str>,
+}
+
+priv fn new_fold() -> Fold { Fold { count: 0, held: [] } }
+
+priv fn fold_line(mut f: Fold, line: str) {
+    f.count = f.count + 1
+    if f.held.len() < 2 { f.held.push(line.clone()) }
+}
+
+priv fn fold_end(mut f: Fold, mut out: std.bytes.Bytes, indent: str, what: str) {
+    if f.count >= 3 {
+        out.push_str(indent)
+        out.push_str("... (")
+        out.push_u64(f.count)
+        out.push_str(" ")
+        out.push_str(what)
+        out.push_str(")\n")
+    } else {
+        for h in f.held {
+            out.push_str(h)
+            out.push_byte(10u8)
+        }
+    }
+    f.count = 0
+    f.held.clear()
+}
+
+/// Frames that only show how a test runner or the standard library got to the test.
+priv fn is_library_frame(line: str) -> bool {
+    line.contains("/unittest/") || line.contains("/_pytest/") || line.contains("/pluggy/")
+        || (line.contains("/lib/python3") && !line.contains("/site-packages/")) || line.contains("File \"<frozen ")
+}
+
+priv fn is_runner_frame(line: str) -> bool {
+    line.contains("/unittest/") || line.contains("/_pytest/") || line.contains("/pluggy/")
+}
+
+priv fn is_frame_head(line: str) -> bool {
+    let t = trim_ascii_str(line)
+    t.starts_with("File \"") && t.contains("\", line ")
+}
+
+/// Replace runs of library frames in Python tracebacks by one line. The frame that raised stays, unless
+/// it is the test runner's own `assert...`, and a traceback never loses its last frame.
+priv fn fold_library_frames(text: str) -> str {
+    if !text.contains("File \"") { return text.clone() }
+    let lines = split_lines_fast(text)
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < lines.len() {
+        if !is_frame_head(lines[i]) {
+            out.push_str(lines[i])
+            if i + 1 < lines.len() || text.ends_with("\n") { out.push_byte(10u8) }
+            i = i + 1
+            continue
+        }
+        // One traceback: frame heads with the deeper indented source and marker lines below each.
+        let starts: Vec<u64> = []
+        let indent = count_leading_spaces(lines[i])
+        while i < lines.len() && is_frame_head(lines[i]) && count_leading_spaces(lines[i]) == indent {
+            starts.push(i)
+            i = i + 1
+            while i < lines.len() && !is_frame_head(lines[i]) && !trim_ascii_str(lines[i]).is_empty() && count_leading_spaces(lines[i]) > indent { i = i + 1 }
+        }
+        starts.push(i)
+        let frames = starts.len() - 1
+        let has_own = for f in 0..frames { if !is_library_frame(lines[starts[f]]) { break true } } else { false }
+        let f: u64 = 0
+        while f < frames {
+            let g = f
+            while g < frames && is_library_frame(lines[starts[g]])
+                && !(g + 1 == frames && !(has_own && is_runner_frame(lines[starts[g]]))) { g = g + 1 }
+            if g > f && starts[g] - starts[f] >= 3 {
+                for _ in 0..indent { out.push_byte(32u8) }
+                out.push_str("... (")
+                out.push_u64(g - f)
+                out.push_str(if g - f == 1 { " library frame)\n" } else { " library frames)\n" })
+                f = g
+                continue
+            }
+            let stop = if g > f { g } else { f + 1 }
+            for k in starts[f]..starts[stop] {
+                out.push_str(lines[k])
+                if k + 1 < lines.len() || text.ends_with("\n") { out.push_byte(10u8) }
+            }
+            f = stop
+        }
+    }
+    out.to_str() ?? text.clone()
+}
+
 priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let keep = Vec.filled(n, false)
@@ -1482,39 +1578,36 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     }
 
     let out = std.bytes.Bytes.new()
-    if passing_collapsed > 0 {
+    let hidden: u64 = 0
+    for i in 0..n {
+        if !keep[i] && !trim_ascii_str(lines[i]).is_empty() { hidden = hidden + 1 }
+    }
+    if passing_collapsed > 0 && hidden < 3 {
+        for i in 0..n { if !trim_ascii_str(lines[i]).is_empty() { keep[i] = true } }
+    } else if hidden > 0 {
         out.push_str("[test: collapsed ")
-        out.push_u64(passing_collapsed)
+        out.push_u64(hidden)
         out.push_str(" passing/progress lines]\n")
     }
 
     let emitted: u64 = 0
-    let omitted_noncrit: u64 = 0
+    let fold = new_fold()
     for i in 0..n {
         if !keep[i] {
             continue
         }
         let line = lines[i]
         if must_keep[i] || emitted < max_lines {
-            if omitted_noncrit > 0 {
-                out.push_str("... (")
-                out.push_u64(omitted_noncrit)
-                out.push_str(" lines omitted)\n")
-                omitted_noncrit = 0
-            }
+            fold_end(mut fold, mut out, "", "lines omitted")
             out.push_str(line)
             out.push_byte(10u8)
             emitted = emitted + 1
         } else {
-            omitted_noncrit = omitted_noncrit + 1
+            fold_line(mut fold, line)
         }
     }
-    if omitted_noncrit > 0 {
-        out.push_str("... (")
-        out.push_u64(omitted_noncrit)
-        out.push_str(" lines omitted)\n")
-    }
-    out.to_str() ?? ""
+    fold_end(mut fold, mut out, "", "lines omitted")
+    fold_library_frames(out.to_str() ?? "")
 }
 
 // ============================================================================
@@ -1560,6 +1653,7 @@ priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
     let first_file = if !file_starts.is_empty() { file_starts[0] } else { n }
     if first_file > 0 {
         let ctx_run: u64 = 0
+        let fold = new_fold()
         for i in 0..first_file {
             let line = lines[i]
             let is_unchanged_ctx = line.starts_with(" ") && !is_critical_error_line(line)
@@ -1568,23 +1662,17 @@ priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
                 if ctx_run <= 2 {
                     out.push_str(line)
                     out.push_byte(10u8)
+                } else {
+                    fold_line(mut fold, line)
                 }
             } else {
-                if ctx_run > 2 {
-                    out.push_str("  ... (")
-                    out.push_u64(ctx_run - 2)
-                    out.push_str(" context lines)\n")
-                }
+                fold_end(mut fold, mut out, "  ", "context lines")
                 ctx_run = 0
                 out.push_str(line)
                 out.push_byte(10u8)
             }
         }
-        if ctx_run > 2 {
-            out.push_str("  ... (")
-            out.push_u64(ctx_run - 2)
-            out.push_str(" context lines)\n")
-        }
+        fold_end(mut fold, mut out, "  ", "context lines")
     }
 
     let emitted_budget: u64 = 0
@@ -1688,7 +1776,7 @@ priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
             } else if is_change {
                 // Flush up to 2 leading context lines right before this change
                 let plen = pending_ctx.len()
-                if plen > 2 {
+                if plen >= 5 {
                     out.push_str("  ... (")
                     out.push_u64(plen - 2)
                     out.push_str(" context lines)\n")
@@ -1721,11 +1809,9 @@ priv fn compress_git_diff(lines: Vec<str>, max_lines: u64) -> str {
                 }
             }
         }
-        if !pending_ctx.is_empty() {
-            out.push_str("  ... (")
-            out.push_u64(pending_ctx.len())
-            out.push_str(" context lines)\n")
-        }
+        let fold = new_fold()
+        for c in pending_ctx { fold_line(mut fold, c) }
+        fold_end(mut fold, mut out, "  ", "context lines")
     }
 
     out.to_str() ?? ""
@@ -1850,7 +1936,7 @@ priv fn emit_grouped_paths(mut out: std.bytes.Bytes, label: str, items: Vec<str>
     let keys = counts.keys_view()
     let shown: u64 = 0
     for k in keys {
-        if shown >= 20 {
+        if shown >= 20 && keys.len() - shown >= 3 {
             out.push_str("  ... (")
             out.push_u64(keys.len() - shown)
             out.push_str(" more dirs)\n")
@@ -1930,11 +2016,15 @@ priv fn compress_git_status(lines: Vec<str>) -> str {
     out.to_str() ?? ""
 }
 
+priv fn short_commit_line(hash: str, date: str, subject: str) -> str {
+    if date.is_empty() { "$hash $subject" } else { "$hash $date $subject" }
+}
+
 priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
     let out = std.bytes.Bytes.new()
     let commits_emitted: u64 = 0
-    let commits_omitted: u64 = 0
+    let fold = new_fold()
 
     let cur_hash: str = ""
     let cur_date: str = ""
@@ -1953,18 +2043,13 @@ priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
         }
         if line.starts_with("commit ") && line.len() >= 14 {
             if has_commit {
+                let short = short_commit_line(cur_hash, cur_date, cur_subj)
                 if commits_emitted < max_lines {
-                    out.push_str(cur_hash)
-                    if !cur_date.is_empty() {
-                        out.push_str(" ")
-                        out.push_str(cur_date)
-                    }
-                    out.push_str(" ")
-                    out.push_str(cur_subj)
+                    out.push_str(short)
                     out.push_byte(10u8)
                     commits_emitted = commits_emitted + 1
                 } else {
-                    commits_omitted = commits_omitted + 1
+                    fold_line(mut fold, short)
                 }
             }
             let hlen = if line.len() >= 15 { 8u64 } else { line.len() - 7 }
@@ -2004,31 +2089,22 @@ priv fn compress_git_log(lines: Vec<str>, max_lines: u64) -> str {
                 out.push_byte(10u8)
                 commits_emitted = commits_emitted + 1
             } else {
-                commits_omitted = commits_omitted + 1
+                fold_line(mut fold, line)
             }
         }
         i = i + 1
     }
 
     if has_commit {
+        let short = short_commit_line(cur_hash, cur_date, cur_subj)
         if commits_emitted < max_lines {
-            out.push_str(cur_hash)
-            if !cur_date.is_empty() {
-                out.push_str(" ")
-                out.push_str(cur_date)
-            }
-            out.push_str(" ")
-            out.push_str(cur_subj)
+            out.push_str(short)
             out.push_byte(10u8)
         } else {
-            commits_omitted = commits_omitted + 1
+            fold_line(mut fold, short)
         }
     }
-    if commits_omitted > 0 {
-        out.push_str("... (")
-        out.push_u64(commits_omitted)
-        out.push_str(" earlier commits omitted)\n")
-    }
+    fold_end(mut fold, mut out, "", "earlier commits omitted")
     out.to_str() ?? ""
 }
 
@@ -2122,7 +2198,7 @@ priv fn is_diagnostic_header(line: str) -> bool {
 
 priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
     let n = lines.len()
-    let stripped_chatter: u64 = 0
+    let chatter = new_fold()
 
     // Parse into diagnostic blocks and deduplicate ONLY when the FULL multi-line body is identical,
     // so multi-line blood check / mypy errors whose details live on lines 2-6 are never truncated or merged.
@@ -2141,7 +2217,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
             continue
         }
         if is_build_progress_chatter(line) {
-            stripped_chatter = stripped_chatter + 1
+            fold_line(mut chatter, line)
             i = i + 1
             continue
         }
@@ -2200,7 +2276,7 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
         if summary_lines.len() < max_lines {
             summary_lines.push(line.clone())
         } else {
-            stripped_chatter = stripped_chatter + 1
+            fold_line(mut chatter, line)
         }
         i = i + 1
     }
@@ -2213,17 +2289,11 @@ priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
             dup_collapsed = dup_collapsed + (cnt - 1)
         }
     }
-    if stripped_chatter > 0 || dup_collapsed > 0 {
-        out.push_str("[build: stripped ")
-        out.push_u64(stripped_chatter)
-        out.push_str(" progress lines")
-        if dup_collapsed > 0 {
-            out.push_str(", deduped ")
-            out.push_u64(dup_collapsed)
-            out.push_str(" repeated diagnostics")
-        }
-        out.push_str("]\n")
-    }
+    let notes: Vec<str> = []
+    if chatter.count >= 3 { notes.push("stripped ${chatter.count} progress lines") }
+    if dup_collapsed > 0 { notes.push("deduped $dup_collapsed repeated diagnostic${if dup_collapsed == 1 { "" } else { "s" }}") }
+    if !notes.is_empty() { out.push_str("[build: ${std.text.join(notes, ", ")}]\n") }
+    if chatter.count < 3 { fold_end(mut chatter, mut out, "", "") }
 
     // Emit 100% of unique diagnostic blocks
     for b in 0..block_keys.len() {
@@ -2308,10 +2378,13 @@ priv fn summarize_json_array(cur: std.json.Cursor) -> str {
     let head_samples: Vec<str> = Vec.new()
     let error_items: Vec<str> = Vec.new()
     let tail_item: str = ""
+    let tail_is_middle = false
+    let fold = new_fold()
 
     while true {
         let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
         let .Some(el) = ne else { break }
+        if tail_is_middle { fold_line(mut fold, "  [${count - 1}] $tail_item") }
         if count < 20 {
             collect_obj_keys(el, mut keys_seen, mut keys_order, 12)
         }
@@ -2324,6 +2397,7 @@ priv fn summarize_json_array(cur: std.json.Cursor) -> str {
             // Preserve 100% of error items in array!
             error_items.push(safe_truncate_str(bytes_to_lossy_str(raw_slice), 400))
         }
+        tail_is_middle = count >= 2 && !is_err
         tail_item = safe_truncate_str(bytes_to_lossy_str(raw_slice), 180)
         count = count + 1
     }
@@ -2355,12 +2429,7 @@ priv fn summarize_json_array(cur: std.json.Cursor) -> str {
         }
     }
     if count > 3 {
-        let omitted = if count > 3 + error_items.len() { count - 3 - error_items.len() } else { 0u64 }
-        if omitted > 0 {
-            out.push_str("  ... (")
-            out.push_u64(omitted)
-            out.push_str(" items omitted)\n")
-        }
+        fold_end(mut fold, mut out, "  ", "items omitted")
         out.push_str("  [")
         out.push_u64(count - 1)
         out.push_str("] ")
@@ -2427,17 +2496,11 @@ priv fn compress_jsonl(lines: Vec<str>) -> str {
     }
 
     let tail_start = if total > 2 { total - 2 } else { 0u64 }
-    let omitted: u64 = 0
+    let fold = new_fold()
     for i in 0..tail_start {
-        if !emitted[i] {
-            omitted = omitted + 1
-        }
+        if !emitted[i] { fold_line(mut fold, safe_truncate_str(records[i], 240)) }
     }
-    if omitted > 0 {
-        out.push_str("... (")
-        out.push_u64(omitted)
-        out.push_str(" records omitted)\n")
-    }
+    fold_end(mut fold, mut out, "", "records omitted")
     for i in tail_start..total {
         if !emitted[i] {
             emitted[i] = true
@@ -2467,7 +2530,7 @@ priv fn try_compress_json_only(clean_text: str, max_lines: u64) -> Option<str> {
             out.push_str("{\n")
             let obj = root
             let fields_shown: u64 = 0
-            let fields_omitted: u64 = 0
+            let fold = new_fold()
             while true {
                 let nf = try {
                     obj.next_field()?
@@ -2482,7 +2545,7 @@ priv fn try_compress_json_only(clean_text: str, max_lines: u64) -> Option<str> {
                 let has_err = important || json_raw_has_error_signal(raw_val)
 
                 if !has_err && fields_shown >= max_lines {
-                    fields_omitted = fields_omitted + 1
+                    fold_line(mut fold, "  \"$kname\": ${safe_truncate_str(bytes_to_lossy_str(raw_val), 200)}")
                     continue
                 }
 
@@ -2506,11 +2569,7 @@ priv fn try_compress_json_only(clean_text: str, max_lines: u64) -> Option<str> {
                 }
                 fields_shown = fields_shown + 1
             }
-            if fields_omitted > 0 {
-                out.push_str("  ... (")
-                out.push_u64(fields_omitted)
-                out.push_str(" more keys omitted)\n")
-            }
+            fold_end(mut fold, mut out, "  ", "more keys omitted")
             out.push_str("}\n")
             .Some(out.to_str() ?? "")
         },
@@ -2651,26 +2710,17 @@ priv fn compress_generic(lines: Vec<str>, max_lines: u64) -> str {
     }
 
     let out = std.bytes.Bytes.new()
-    let omitted: u64 = 0
+    let fold = new_fold()
     for k in 0..m {
         if keep[k] {
-            if omitted > 0 {
-                out.push_str("... (")
-                out.push_u64(omitted)
-                out.push_str(" lines omitted)\n")
-                omitted = 0
-            }
+            fold_end(mut fold, mut out, "", "lines omitted")
             out.push_str(dedup[k])
             out.push_byte(10u8)
         } else {
-            omitted = omitted + 1
+            fold_line(mut fold, dedup[k])
         }
     }
-    if omitted > 0 {
-        out.push_str("... (")
-        out.push_u64(omitted)
-        out.push_str(" lines omitted)\n")
-    }
+    fold_end(mut fold, mut out, "", "lines omitted")
     out.to_str() ?? ""
 }
 
@@ -2785,10 +2835,20 @@ priv fn is_snapshot_interactive_or_heading(line: str) -> bool {
     false
 }
 
+priv fn end_snapshot_run(mut run: Fold, mut out: std.bytes.Bytes, mut total: u64) {
+    if run.count >= 3 {
+        total = total + run.count
+        out.push_str("  ... [collapsed ${run.count} static/boilerplate DOM nodes]\n")
+        run = new_fold()
+    } else {
+        fold_end(mut run, mut out, "", "")
+    }
+}
+
 priv fn compress_snapshot_lines(lines: Vec<str>) -> str {
     let n = lines.len()
     let out = std.bytes.Bytes.new()
-    let collapsed_run: u64 = 0
+    let run = new_fold()
     let total_collapsed: u64 = 0
     let kept_count: u64 = 0
 
@@ -2807,26 +2867,16 @@ priv fn compress_snapshot_lines(lines: Vec<str>) -> str {
             if is_head_meta {
                 head_meta_kept = head_meta_kept + 1
             }
-            if collapsed_run > 0 {
-                out.push_str("  ... [collapsed ")
-                out.push_u64(collapsed_run)
-                out.push_str(" static/boilerplate DOM nodes]\n")
-                collapsed_run = 0
-            }
+            end_snapshot_run(mut run, mut out, mut total_collapsed)
             out.push_str(line)
             out.push_byte(10u8)
             kept_count = kept_count + 1
         } else {
-            collapsed_run = collapsed_run + 1
-            total_collapsed = total_collapsed + 1
+            fold_line(mut run, line)
         }
     }
 
-    if collapsed_run > 0 {
-        out.push_str("  ... [collapsed ")
-        out.push_u64(collapsed_run)
-        out.push_str(" static/boilerplate DOM nodes]\n")
-    }
+    end_snapshot_run(mut run, mut out, mut total_collapsed)
 
     if total_collapsed > 0 {
         let hdr = std.bytes.Bytes.with_capacity(out.len() + 96)
@@ -3234,6 +3284,7 @@ priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
 
         let shown: u64 = 0
         let overflow_lines: Vec<str> = Vec.new()
+        let fold = new_fold()
         let seen_text_in_file: Set<str> = Set.new()
 
         for mi in 0..mcount {
@@ -3249,10 +3300,13 @@ priv fn compress_search(lines: Vec<str>, max_lines: u64) -> str {
                 shown = shown + 1
             } else {
                 overflow_lines.push(it.line_num.clone())
+                fold_line(mut fold, "  :${it.line_num}: ${it.text}")
             }
         }
 
-        if !overflow_lines.is_empty() {
+        if overflow_lines.len() < 3 {
+            fold_end(mut fold, mut out, "", "")
+        } else {
             out.push_str("  (+")
             out.push_u64(overflow_lines.len())
             out.push_str(" more matches in ")
@@ -3389,6 +3443,10 @@ priv fn summarize_mcp_array(key_label: str, cur: std.json.Cursor, mut seen_links
     let err_items: Vec<str> = Vec.new()
     let tail_prev: str = ""
     let tail_last: str = ""
+    // Whether `tail_prev` and `tail_last` are plain items after the first two.
+    let prev_is_middle = false
+    let last_is_middle = false
+    let fold = new_fold()
 
     while true {
         let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
@@ -3402,6 +3460,9 @@ priv fn summarize_mcp_array(key_label: str, cur: std.json.Cursor, mut seen_links
         } else if is_err {
             err_items.push(compact_mcp_item(el, true))
         }
+        if prev_is_middle { fold_line(mut fold, "    [${count - 2}] $tail_prev") }
+        prev_is_middle = last_is_middle
+        last_is_middle = count >= 2 && !is_err
         tail_prev = tail_last.clone()
         tail_last = compact_mcp_item(el, is_err)
         count = count + 1
@@ -3431,17 +3492,7 @@ priv fn summarize_mcp_array(key_label: str, cur: std.json.Cursor, mut seen_links
         }
     }
     if count > 4 {
-        let kept_tail: u64 = 2
-        let omitted = if count > 2 + kept_tail + err_items.len() {
-            count - 2 - kept_tail - err_items.len()
-        } else {
-            0u64
-        }
-        if omitted > 0 {
-            out.push_str("    ... (")
-            out.push_u64(omitted)
-            out.push_str(" middle items omitted)\n")
-        }
+        fold_end(mut fold, mut out, "    ", "middle items omitted")
         out.push_str("    [")
         out.push_u64(count - 2)
         out.push_str("] ")
@@ -3482,7 +3533,7 @@ priv fn compact_mcp_object(
     out.push_str("{\n")
     let obj = cur
     let shown: u64 = 0
-    let omitted: u64 = 0
+    let fold = new_fold()
 
     while true {
         let nf = try { obj.next_field()? } catch { std.json.Bad { .. } => return .None }
@@ -3496,7 +3547,7 @@ priv fn compact_mcp_object(
         let has_err = important || json_raw_has_error_signal(raw_val)
 
         if !has_err && shown >= max_lines {
-            omitted = omitted + 1
+            fold_line(mut fold, "  \"$kname\": ${safe_truncate_str(raw_v_str, 200)}")
             continue
         }
 
@@ -3532,11 +3583,7 @@ priv fn compact_mcp_object(
         shown = shown + 1
     }
 
-    if omitted > 0 {
-        out.push_str("  ... (")
-        out.push_u64(omitted)
-        out.push_str(" more keys omitted)\n")
-    }
+    fold_end(mut fold, mut out, "  ", "more keys omitted")
     out.push_str("}\n")
     .Some(out.to_str() ?? "")
 }
@@ -3599,26 +3646,17 @@ priv fn compress_mcp(clean_text: str, lines: Vec<str>, max_lines: u64) -> str {
         }
     }
     let out = std.bytes.Bytes.new()
-    let omitted: u64 = 0
+    let fold = new_fold()
     for i in 0..n {
         if keep[i] {
-            if omitted > 0 {
-                out.push_str("... (")
-                out.push_u64(omitted)
-                out.push_str(" lines omitted)\n")
-                omitted = 0
-            }
+            fold_end(mut fold, mut out, "", "lines omitted")
             out.push_str(compact_long_generic_line(lines[i]))
             out.push_byte(10u8)
         } else {
-            omitted = omitted + 1
+            fold_line(mut fold, compact_long_generic_line(lines[i]))
         }
     }
-    if omitted > 0 {
-        out.push_str("... (")
-        out.push_u64(omitted)
-        out.push_str(" lines omitted)\n")
-    }
+    fold_end(mut fold, mut out, "", "lines omitted")
     out.to_str() ?? ""
 }
 
@@ -3911,6 +3949,19 @@ priv fn sanitize_single_line_bytes(data: [u8]) -> str {
     bytes_to_lossy_str(cleaned.view_of())
 }
 
+/// `gap` holds the `count` whole lines between two printed lines.
+priv fn emit_gap(mut out: std.bytes.Bytes, gap: [u8], count: u64) {
+    let fold = new_fold()
+    if count >= 3 {
+        fold.count = count
+    } else {
+        for l in split_lines_fast(bytes_to_lossy_str(gap)) {
+            fold_line(mut fold, compact_long_generic_line(sanitize_single_line_bytes(std.bytes.of_str(l))))
+        }
+    }
+    fold_end(mut fold, mut out, "", "lines omitted")
+}
+
 priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -> str {
     let n = body.len()
     let head_n = if max_lines >= 30 { 10u64 } else { max_lines / 3 }
@@ -3921,6 +3972,10 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     let head_lines: Vec<str> = Vec.new()
     let mid_lines: Vec<str> = Vec.new()
     let mid_line_nums: Vec<u64> = Vec.new()
+    // Byte ranges of the kept lines, to print a gap of one or two lines instead of a marker.
+    let head_end: u64 = 0
+    let mid_starts: Vec<u64> = Vec.new()
+    let mid_ends: Vec<u64> = Vec.new()
 
     // Fixed power-of-2 ring buffer of raw byte offsets for tail lines (zero heap allocation while streaming!)
     let tail_starts = Vec.filled(tail_cap, 0u64)
@@ -4104,15 +4159,20 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
                 in_diag = false
             }
             head_lines.push(move clean_l)
+            head_end = std.num.min(line_end + 1, n)
         } else if in_diag && diag_streak < 24 {
             let clean_l = sanitize_single_line_bytes(body[line_start..line_end])
             if is_critical_error_line(clean_l) {
                 mid_lines.push(move clean_l)
                 mid_line_nums.push(line_no)
+                mid_starts.push(line_start)
+                mid_ends.push(std.num.min(line_end + 1, n))
                 diag_streak = 0
             } else if is_diagnostic_continuation(clean_l) {
                 mid_lines.push(move clean_l)
                 mid_line_nums.push(line_no)
+                mid_starts.push(line_start)
+                mid_ends.push(std.num.min(line_end + 1, n))
                 diag_streak = diag_streak + 1
             } else {
                 in_diag = false
@@ -4141,6 +4201,8 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
                 if keep_it {
                     mid_lines.push(move clean_l)
                     mid_line_nums.push(line_no)
+                mid_starts.push(line_start)
+                mid_ends.push(std.num.min(line_end + 1, n))
                     in_diag = true
                     diag_streak = 0
                 }
@@ -4160,6 +4222,7 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     let out = std.bytes.Bytes.with_capacity(4096)
     let last_emitted_line: u64 = 0
     let have_emitted = false
+    let last_end = head_end
 
     for i in 0..head_lines.len() {
         out.push_str(head_lines[i])
@@ -4175,10 +4238,9 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
             continue
         }
         if have_emitted && ln > last_emitted_line + 1 {
-            out.push_str("... (")
-            out.push_u64(ln - last_emitted_line - 1)
-            out.push_str(" lines omitted)\n")
+            emit_gap(mut out, body[last_end..mid_starts[i]], ln - last_emitted_line - 1)
         }
+        last_end = mid_ends[i]
         out.push_str(mid_lines[i])
         out.push_byte(10u8)
         last_emitted_line = ln
@@ -4189,9 +4251,7 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     if total_lines > head_lines.len() {
         let start_ln = if tail_first_line < head_lines.len() { head_lines.len() } else { tail_first_line }
         if have_emitted && start_ln > last_emitted_line + 1 {
-            out.push_str("... (")
-            out.push_u64(start_ln - last_emitted_line - 1)
-            out.push_str(" lines omitted)\n")
+            emit_gap(mut out, body[last_end..tail_starts[start_ln & 15u64]], start_ln - last_emitted_line - 1)
         }
         let cur_ln = start_ln
         while cur_ln < total_lines {
@@ -4205,7 +4265,8 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
         }
     }
 
-    out.to_str() ?? ""
+    let text = out.to_str() ?? ""
+    if is_test { fold_library_frames(text) } else { text }
 }
 
 // ============================================================================
@@ -4231,28 +4292,38 @@ priv fn is_ident_byte(b: u8) -> bool {
         || b == 95u8
 }
 
-priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64) -> u64 {
-    // Check common secret key names (case-insensitive) at `pos`
-    if slice_starts_with_ci(raw, pos, n, "client_secret") { return 13 }
-    if slice_starts_with_ci(raw, pos, n, "webhook_secret") { return 14 }
-    if slice_starts_with_ci(raw, pos, n, "signing_secret") { return 14 }
-    if slice_starts_with_ci(raw, pos, n, "refresh_token") { return 13 }
-    if slice_starts_with_ci(raw, pos, n, "private_token") { return 13 }
-    if slice_starts_with_ci(raw, pos, n, "access_token") { return 12 }
-    if slice_starts_with_ci(raw, pos, n, "private_key") { return 11 }
-    if slice_starts_with_ci(raw, pos, n, "api_secret") { return 10 }
-    if slice_starts_with_ci(raw, pos, n, "jwt_secret") { return 10 }
-    if slice_starts_with_ci(raw, pos, n, "app_secret") { return 10 }
-    if slice_starts_with_ci(raw, pos, n, "secret_key") { return 10 }
-    if slice_starts_with_ci(raw, pos, n, "auth_token") { return 10 }
-    if slice_starts_with_ci(raw, pos, n, "x-api-key") { return 9 }
-    if slice_starts_with_ci(raw, pos, n, "password") { return 8 }
-    if slice_starts_with_ci(raw, pos, n, "id_token") { return 8 }
-    if slice_starts_with_ci(raw, pos, n, "api_key") { return 7 }
-    if slice_starts_with_ci(raw, pos, n, "apikey") { return 6 }
-    if slice_starts_with_ci(raw, pos, n, "passwd") { return 6 }
-    if slice_starts_with_ci(raw, pos, n, "secret") { return 6 }
+priv fn first_ci_match(raw: [u8], pos: u64, n: u64, names: [str]) -> u64 {
+    for name in names {
+        if slice_starts_with_ci(raw, pos, n, name) {
+            return name.len()
+        }
+    }
     0
+}
+
+/// Length of the secret key name at `pos` (case-insensitive), or 0. The first byte picks the
+/// candidates, so ordinary text costs one branch. Longer names come before their own prefixes.
+priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64) -> u64 {
+    match to_ascii_lower_byte(raw[pos]) {
+        99u8 => first_ci_match(raw, pos, n, ["client_secret"]),
+        119u8 => first_ci_match(raw, pos, n, ["webhook_secret"]),
+        115u8 => first_ci_match(raw, pos, n, ["signing_secret", "secret_key", "secret"]),
+        114u8 => first_ci_match(raw, pos, n, ["refresh_token"]),
+        112u8 => first_ci_match(raw, pos, n, ["private_token", "private_key", "password", "passwd"]),
+        97u8 => first_ci_match(raw, pos, n, ["access_token", "api_secret", "app_secret", "auth_token", "api_key", "apikey"]),
+        106u8 => first_ci_match(raw, pos, n, ["jwt_secret"]),
+        120u8 => first_ci_match(raw, pos, n, ["x-api-key"]),
+        105u8 => first_ci_match(raw, pos, n, ["id_token"]),
+        _ => 0,
+    }
+}
+
+/// True for bytes that can start a secret: `-` (PEM) and the first letters of token prefixes and key names.
+priv fn is_secret_start_byte(b: u8) -> bool {
+    match to_ascii_lower_byte(b) {
+        45u8 | 97u8 | 98u8 | 99u8 | 103u8 | 105u8 | 106u8 | 112u8 | 114u8 | 115u8 | 119u8 | 120u8 => true,
+        _ => false,
+    }
 }
 
 priv fn find_subslice_ascii(raw: [u8], from: u64, limit: u64, needle: str) -> Option<u64> {
@@ -4290,28 +4361,45 @@ pub fn redact_tokens(raw: [u8]) -> Vec<u8> {
 }
 
 priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
-    let n = raw.len()
-    let out = std.bytes.Bytes.with_capacity(n)
-    let i: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let _ = redact_range(raw, 0, raw.len(), include_kv, mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
 
-    while i < n {
+/// Append the redacted form of `raw[from..stop]` to `out` and return where to resume. A secret that
+/// starts before `stop` is always consumed whole, so the result can pass `stop`, and callers can
+/// redact a large log in chunks without a second full-size buffer.
+priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out: std.bytes.Bytes) -> u64 {
+    let n = raw.len()
+    let i = from
+    // `raw[run..i]` is unchanged text that is not in `out` yet.
+    let run = from
+
+    while i < stop {
         let b = raw[i]
+        if !is_secret_start_byte(b) {
+            i = i + 1
+            continue
+        }
 
         // 1. PEM Private Key Block: `-----BEGIN ... PRIVATE KEY-----` ... `-----END ... PRIVATE KEY-----`
         if b == 45u8 && slice_starts_with_ascii(raw, i, n, "-----BEGIN ") {
             let hdr_lim = if i + 64 < n { i + 64 } else { n }
             if find_subslice_ascii(raw, i + 11, hdr_lim, "PRIVATE KEY-----") is .Some(pk_pos) {
+                out.push_bytes(raw[run..i])
                 out.push_str("-----BEGIN PRIVATE KEY-----\n[REDACTED:private_key]\n-----END PRIVATE KEY-----")
                 let search_from = pk_pos + 16
                 if find_subslice_ascii(raw, search_from, n, "-----END ") is .Some(end_hdr) {
                     let end_lim = if end_hdr + 64 < n { end_hdr + 64 } else { n }
                     if find_subslice_ascii(raw, end_hdr + 9, end_lim, "PRIVATE KEY-----") is .Some(end_pk) {
                         i = end_pk + 16
+                        run = i
                         continue
                     }
                 }
                 // Truncated PEM block: redact until end of buffer
                 i = n
+                run = i
                 continue
             }
         }
@@ -4338,8 +4426,10 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                     j = j + 1
                 }
                 if j >= i + pref_len + 10 {
+                    out.push_bytes(raw[run..i])
                     out.push_str("[REDACTED:github_token]")
                     i = j
+                    run = i
                     continue
                 }
             }
@@ -4361,8 +4451,10 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                 j = j + 1
             }
             if j >= i + min_tail {
+                out.push_bytes(raw[run..i])
                 out.push_str("[REDACTED:api_key]")
                 i = j
+                run = i
                 continue
             }
         }
@@ -4379,8 +4471,10 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                 true
             }
             if ok_aws && (i + 20 == n || !is_ident_byte(raw[i + 20])) {
+                out.push_bytes(raw[run..i])
                 out.push_str("[REDACTED:aws_key]")
                 i = i + 20
+                run = i
                 continue
             }
         }
@@ -4399,8 +4493,10 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                     j = j + 1
                 }
                 if j >= tok_start + 8 {
+                    out.push_bytes(raw[run..i])
                     out.push_str("Bearer [REDACTED]")
                     i = j
+                    run = i
                     continue
                 }
             }
@@ -4438,7 +4534,7 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                                 }
                             }
                             if val_end > val_start && !slice_starts_with_ascii(raw, val_start, val_end, "[REDACTED") {
-                                out.push_bytes(raw[i..val_start])
+                                out.push_bytes(raw[run..val_start])
                                 out.push_str("[REDACTED]")
                                 if val_end < n && raw[val_end] == q {
                                     out.push_byte(q)
@@ -4446,6 +4542,7 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                                 } else {
                                     i = val_end
                                 }
+                                run = i
                                 continue
                             }
                         } else if !slice_starts_with_ascii(raw, sep_end, n, "[REDACTED") {
@@ -4462,9 +4559,10 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
                             let is_trivial = (vlen == 4 && (slice_starts_with_ci(raw, val_start, val_end, "null") || slice_starts_with_ci(raw, val_start, val_end, "true")))
                                 || (vlen == 5 && slice_starts_with_ci(raw, val_start, val_end, "false"))
                             if vlen >= 1 && !is_trivial {
-                                out.push_bytes(raw[i..val_start])
+                                out.push_bytes(raw[run..val_start])
                                 out.push_str("[REDACTED]")
                                 i = val_end
+                                run = i
                                 continue
                             }
                         }
@@ -4473,11 +4571,11 @@ priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
             }
         }
 
-        out.push_byte(b)
         i = i + 1
     }
 
-    std.bytes.Bytes.into_vec(move out)
+    out.push_bytes(raw[run..i])
+    i
 }
 
 // ============================================================================
@@ -4837,6 +4935,8 @@ pub fn is_bcomp_off() -> bool needs { std.sys.Env } {
     val == "1" || val == "true" || val == "TRUE"
 }
 
+priv const RAW_LOG_CHUNK_BYTES: u64 = 262144
+
 priv fn save_raw_output(
     raw: [u8],
     save_dir: str,
@@ -4859,7 +4959,6 @@ priv fn save_raw_output(
     // Lightweight automatic hourly sweep of stale (>24h) raw logs
     maybe_auto_gc_raw_dir(dir)
 
-    let redacted = redact_secrets(raw)
     let wall_ns = std.sys.Clock.wall().ns
     let mono_ns = std.sys.Clock.now()
     let pid = std.sys.Process.pid()
@@ -4869,7 +4968,15 @@ priv fn save_raw_output(
     let wrote = try {
         let af = std.sys.AtomicFile.create(full, 384u32)?
         let write_ok = try {
-            af.write_all(redacted.view_of())?
+            // Redact and write in bounded chunks: a 32 MiB log needs no second 32 MiB buffer.
+            let chunk = std.bytes.Bytes.with_capacity(RAW_LOG_CHUNK_BYTES + 4096)
+            let pos: u64 = 0
+            while pos < raw.len() {
+                chunk.clear()
+                let stop = std.num.min(pos + RAW_LOG_CHUNK_BYTES, raw.len())
+                pos = redact_range(raw, pos, stop, true, mut chunk)
+                af.write_all(chunk.view_of())?
+            }
             true
         } catch {
             std.sys.IoError { .. } => false
@@ -5105,7 +5212,7 @@ pub struct BoundedStreamCapture {
     pub head_cap: u64,
     pub tail_cap: u64,
     pub head: std.bytes.Bytes,
-    pub tail: Vec<u8>,
+    pub tail: std.bytes.Bytes,
     pub tail_pos: u64,
     pub total_bytes: u64,
     pub truncated: bool,
@@ -5120,7 +5227,7 @@ pub fn bounded_capture_new(cap: u64) -> BoundedStreamCapture {
         head_cap: head_cap,
         tail_cap: tail_cap,
         head: std.bytes.Bytes.new(),
-        tail: Vec.new(),
+        tail: std.bytes.Bytes.new(),
         tail_pos: 0,
         total_bytes: 0,
         truncated: false,
@@ -5154,28 +5261,24 @@ pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
         }
         let start = n - b.tail_cap
         b.tail.clear()
-        let j = start
-        while j < n {
-            b.tail.push(data[j])
-            j = j + 1
-        }
+        b.tail.push_bytes(data[start..n])
         b.tail_pos = 0
         return
     }
     let idx = off
-    while idx < n && b.tail.len() < b.tail_cap {
-        b.tail.push(data[idx])
-        idx = idx + 1
+    if b.tail.len() < b.tail_cap {
+        let take = std.num.min(n - idx, b.tail_cap - b.tail.len())
+        b.tail.push_bytes(data[idx..(idx + take)])
+        idx = idx + take
     }
     if idx < n {
+        // The tail is a full ring: overwrite the oldest bytes, wrapping at the cap.
         b.truncated = true
         while idx < n {
-            b.tail[b.tail_pos] = data[idx]
-            b.tail_pos = b.tail_pos + 1
-            if b.tail_pos >= b.tail_cap {
-                b.tail_pos = 0
-            }
-            idx = idx + 1
+            let take = std.num.min(n - idx, b.tail_cap - b.tail_pos)
+            let _ = std.slice.copy_from(mut b.tail.slice_mut(b.tail_pos, b.tail_pos + take), data[idx..(idx + take)])
+            b.tail_pos = if b.tail_pos + take >= b.tail_cap { 0 } else { b.tail_pos + take }
+            idx = idx + take
         }
     }
 }
@@ -5188,27 +5291,26 @@ pub fn bounded_capture_omitted_bytes(b: BoundedStreamCapture) -> u64 {
     if b.total_bytes > kept { b.total_bytes - kept } else { 0u64 }
 }
 
-pub fn bounded_capture_assemble(b: BoundedStreamCapture) -> Vec<u8> {
-    if !b.truncated {
-        let out = std.bytes.Bytes.with_capacity(b.head.len() + b.tail.len())
-        out.push_bytes(b.head.view_of())
-        out.push_bytes(b.tail.view_of())
+/// Join head and tail, reusing the head buffer so a large capture is never held twice.
+pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
+    let omitted = bounded_capture_omitted_bytes(b)
+    let BoundedStreamCapture { head, tail, tail_pos, total_bytes, truncated, cap, .. } = move b
+    let out = move head
+    if !truncated {
+        if !tail.is_empty() {
+            out.reserve(tail.len())
+            out.push_bytes(tail.view_of())
+        }
         return std.bytes.Bytes.into_vec(move out)
     }
-    let omitted = bounded_capture_omitted_bytes(b)
-    let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(b.total_bytes)} bytes total, omitted ${fmt_u64_commas(omitted)} middle bytes (cap: ${fmt_u64_commas(b.cap)} bytes) ...]\n"
-    let out = std.bytes.Bytes.with_capacity(b.head.len() + b.tail.len() + notice.len())
-    out.push_bytes(b.head.view_of())
+    let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(total_bytes)} bytes total, omitted ${fmt_u64_commas(omitted)} middle bytes (cap: ${fmt_u64_commas(cap)} bytes) ...]\n"
+    out.reserve(notice.len() + tail.len())
     out.push_str(notice)
-    let tlen = b.tail.len()
-    let tview = b.tail.view_of()
-    if b.tail_pos < tlen {
-        out.push_bytes(tview[b.tail_pos..tlen])
-    }
-    if b.tail_pos > 0 {
-        let end = if b.tail_pos < tlen { b.tail_pos } else { tlen }
-        out.push_bytes(tview[0..end])
-    }
+    let tlen = tail.len()
+    let tview = tail.view_of()
+    let split = std.num.min(tail_pos, tlen)
+    out.push_bytes(tview[split..tlen])
+    out.push_bytes(tview[0..split])
     std.bytes.Bytes.into_vec(move out)
 }
 
@@ -5410,8 +5512,9 @@ pub fn run_wrapped_command_captured(
     let err_drained = captured.stderr.total_bytes
     let err_omitted = bounded_capture_omitted_bytes(captured.stderr)
     let out_truncated = captured.stdout.truncated
-    let raw_stdout = bounded_capture_assemble(captured.stdout)
-    let raw_stderr = bounded_capture_assemble(captured.stderr)
+    let CapturedChildOutput { stdout: cap_stdout, stderr: cap_stderr, .. } = move captured
+    let raw_stdout = bounded_capture_assemble(move cap_stdout)
+    let raw_stderr = bounded_capture_assemble(move cap_stderr)
 
     let env_boundary = std.sys.Env.var("BCOMP_BOUNDARY") ?? ""
     let compress_here = !is_bcomp_off()

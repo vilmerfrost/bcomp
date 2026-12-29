@@ -1074,7 +1074,7 @@ priv fn load_session_injected_ids(path: str) -> Set<str> needs { std.sys.Fs } {
     seen
 }
 
-priv fn save_session_injected_ids(path: str, seen: Set<str>) needs { std.sys.Fs, std.sys.Clock } {
+priv fn save_session_injected_ids(path: str, seen: Set<str>) needs { std.sys.Fs } {
     let parent_dir = std.path.parent(path) ?? "."
     if !parent_dir.is_empty() && parent_dir != "." {
         let mk_ok = try {
@@ -1109,49 +1109,7 @@ priv fn save_session_injected_ids(path: str, seen: Set<str>) needs { std.sys.Fs,
     }
 
     let payload = std.bytes.Bytes.into_vec(move b)
-    let tmp_path = "${path}.tmp.${std.time.wall_ns().to_u64()}"
-    let wrote_tmp = try {
-        let fd = std.sys.Fs.open(tmp_path, std.sys.OpenHow.Truncate)?
-        let w_ok = try {
-            std.sys.Fs.write_all(fd, payload.view_of())?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        std.sys.Fs.close_quiet(move fd)
-        w_ok
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if wrote_tmp {
-        let renamed = try {
-            std.sys.Fs.rename(tmp_path, path)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !renamed {
-            let _ = try {
-                std.sys.Fs.remove(tmp_path)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-            let _ = try {
-                let fd = std.sys.Fs.open(path, std.sys.OpenHow.Truncate)?
-                let _ = try {
-                    std.sys.Fs.write_all(fd, payload.view_of())?
-                    true
-                } catch {
-                    std.sys.IoError { .. } => false
-                }
-                std.sys.Fs.close_quiet(move fd)
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        }
-    }
+    bcomp.read_cache.save_cache_file(path, payload.view_of())
 }
 
 // ============================================================================

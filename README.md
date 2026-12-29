@@ -17,6 +17,8 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 | `bcomp audit`, `bcomp bench` | Show where the tokens in your local transcripts went. Read-only. |
 | `bcomp hook`, `bcomp mcp` | Plug the same features into Claude Code hooks or any MCP client. |
 
+Every command has its own `--help` with an example you can copy, for example `bcomp run --help`.
+
 `bcomp run` stays out of the way when it should:
 
 - Pack ranking adds 125 points for two distinct exact basename tokens or 250 for three or more, before test and documentation penalties. Directory and extension matches do not count toward this bonus.
@@ -25,7 +27,24 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 16 adversarial checks on these promises (`16/16` pass).
+`./bcomp torture-check --all` runs 17 adversarial checks on these promises (`17/17` pass).
+
+## What a shortened output looks like
+
+- **Three lines or more.** `... (N lines omitted)` always stands for at least three lines. One or two lines are printed as they are.
+- **Library frames.** In a Python traceback, runs of frames from `unittest/case.py`, the standard library and `site-packages` become one line with a count. Your own frames and the exception stay.
+- **The full log is one step away.** When a raw log was saved, its path is the last line of the output.
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | Success, and every `--help`. |
+| `1` | The command could not finish, for example because a file could not be written, or `torture-check` found a failure. |
+| `2` | A wrong call: an unknown command or flag, a value flag given twice, or a file or directory that does not exist. The message names it. |
+| other | `bcomp run` returns the exit code of the command it wrapped. |
+
+`bcomp hook` always exits `0`, so a mistake there can never block an agent.
 
 ## Compress domain logs and compare retries
 
@@ -37,7 +56,7 @@ bcomp run --kind docker -- docker compose logs
 bcomp run --kind blood -- blood test
 ```
 
-Both `filter` and `run` detect these formats. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists up to three sample locations. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
+Both `filter` and `run` detect these formats. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists up to five sample locations. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
 
 The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Unmatched diagnostics on either stream count as new failures. The delta footer points to the redacted raw log for both streams when the write succeeds. Machine-output bypasses and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
 
@@ -65,7 +84,7 @@ Median of 5 rounds on Apple Silicon macOS with a 587 KB release binary (Blood 0.
 ## Build
 
 ```sh
-blood check && blood test          # needs Blood 0.0.25
+blood check && blood test          # needs Blood 0.0.26
 blood build --release -o bcomp     # builds a ~2.4 MB native binary
 ```
 

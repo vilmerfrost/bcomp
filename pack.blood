@@ -2115,33 +2115,7 @@ priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs
     })
 }
 
-priv fn write_file_atomic(path: str, payload: Vec<u8>) needs { std.sys.Fs, std.sys.Clock } {
-    let tmp_path = "${path}.tmp.${std.time.wall_ns().to_u64()}"
-    let wrote_tmp = try {
-        std.sys.Fs.write(tmp_path, payload)?
-        true
-    } catch {
-        std.sys.IoError { .. } => false
-    }
-    if wrote_tmp {
-        let renamed = try {
-            std.sys.Fs.rename(tmp_path, path)?
-            true
-        } catch {
-            std.sys.IoError { .. } => false
-        }
-        if !renamed {
-            let _ = try {
-                std.sys.Fs.write(path, payload)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false
-            }
-        }
-    }
-}
-
-priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob: [u8]) needs { std.sys.Fs, std.sys.Clock } {
+priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob: [u8]) needs { std.sys.Fs } {
     let parent_dir = std.path.parent(idx_path) ?? "."
     if !parent_dir.is_empty() && parent_dir != "." {
         let mk_ok = try {
@@ -2234,8 +2208,8 @@ priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob
         }
     }
 
-    write_file_atomic(det_path, std.bytes.Bytes.into_vec(move blob))
-    write_file_atomic(idx_path, std.bytes.Bytes.into_vec(move b))
+    bcomp.read_cache.save_cache_file(det_path, blob.view_of())
+    bcomp.read_cache.save_cache_file(idx_path, b.view_of())
 }
 
 // ============================================================================
@@ -2516,10 +2490,40 @@ priv fn dirs_unchanged(repo_root: str, dirs: Vec<DirStamp>) -> bool needs { std.
     true
 }
 
+priv fn index_one_file(repo_root: str, rel_path: str, lang: u8) -> Option<IndexedFile> needs { std.sys.Fs } {
+    let abs = "${repo_root}/${rel_path}"
+    try {
+        let st = std.sys.Fs.stat(abs)?
+        if st.len > MAX_INDEXABLE_FILE_BYTES { return .None }
+        let raw = std.sys.Fs.read(abs)?
+        if is_binary_bytes(raw.view_of()) { return .None }
+        .Some(parse_indexed_file(rel_path, lang, st.modified.ns, st.len, raw.view_of()))
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+/// Read and parse every candidate, in the order of `candidates`. Only a cold build of a larger repository
+/// uses threads; a warm run stays on one.
+priv fn index_all_files(repo_root: str, candidates: Vec<(str, u8)>) -> Vec<IndexedFile> needs { std.sys.Fs, std.tasks.Tasks } {
+    let files: Vec<IndexedFile> = Vec.with_capacity(candidates.len())
+    if candidates.len() < 64 {
+        for (rel_path, lang) in candidates {
+            if index_one_file(repo_root, rel_path, lang) is .Some(f) { files.push(move f) }
+        }
+        return files
+    }
+    let parsed = std.tasks.par_map_dynamic(candidates, 16, |c| index_one_file(repo_root, c.0, c.1))
+    for p in move parsed {
+        if move p is .Some(f) { files.push(move f) }
+    }
+    files
+}
+
 priv fn load_or_refresh_repo_index(
     repo_root: str,
     cache_dir: str,
-) -> (RepoCache, str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+) -> (RepoCache, str, u64) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let (idx_path, det_path) = repo_cache_paths(cache_dir, repo_root)
     let cur_head = read_git_head_sha(repo_root)
     let loaded = load_repo_cache(idx_path, det_path)
@@ -2714,28 +2718,7 @@ priv fn load_or_refresh_repo_index(
             let candidates: Vec<(str, u8)> = Vec.new()
             walk_repo_dirs(repo_root, "", mut rules, mut dirs_out, mut candidates)
 
-            let files: Vec<IndexedFile> = Vec.with_capacity(candidates.len())
-            for i in 0..candidates.len() {
-                let (rel_path, lang) = candidates[i]
-                let abs = "${repo_root}/${rel_path}"
-                let st = try {
-                    std.sys.Fs.stat(abs)?
-                } catch {
-                    std.sys.IoError { .. } => continue
-                }
-                if st.len > MAX_INDEXABLE_FILE_BYTES {
-                    continue
-                }
-                let raw = try {
-                    std.sys.Fs.read(abs)?
-                } catch {
-                    std.sys.IoError { .. } => continue
-                }
-                if is_binary_bytes(raw.view_of()) {
-                    continue
-                }
-                files.push(parse_indexed_file(rel_path, lang, st.modified.ns, st.len, raw.view_of()))
-            }
+            let files = index_all_files(repo_root, candidates)
 
             let commits = if cur_head.is_empty() {
                 Vec.new()
@@ -3655,7 +3638,7 @@ priv fn finish_capsule(move prelim_body: str, budget: u64, full_target_tokens: u
     capsule
 }
 
-pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks } {
     let t0 = std.perf.now_ns()
 
     let repo_raw = if opts.repo.trim().is_empty() { "." } else { opts.repo.trim() }
@@ -3986,7 +3969,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Clo
             }
             if sym_included < total_syms {
                 let omitted = total_syms - sym_included
-                let more = "  ... (+${omitted} more symbols)\n"
+                let more = "  ... (+$omitted more symbol${if omitted == 1 { "" } else { "s" }})\n"
                 if out.len() + more.len() <= p1_limit {
                     out.push_str(more)
                 }

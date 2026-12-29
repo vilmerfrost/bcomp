@@ -711,7 +711,7 @@ test "bounded_stream_capture_head_tail_window_and_omitted_count" {
     assert(!cap.truncated)
     assert(cap.total_bytes == 11)
     assert(bounded_capture_omitted_bytes(cap) == 0)
-    let small_out = std.text.from_utf8_lossy(bounded_capture_assemble(cap).view_of())
+    let small_out = std.text.from_utf8_lossy(bounded_capture_assemble(move cap).view_of())
     assert(small_out == "hello world")
 
     // Overflow past 100B cap (50B head + 50B rolling tail)
@@ -738,7 +738,7 @@ test "bounded_stream_capture_head_tail_window_and_omitted_count" {
     assert(big.head.len() == 50)
     assert(big.tail.len() == 50)
     assert(bounded_capture_omitted_bytes(big) == raw.len() - 100)
-    let assembled = std.text.from_utf8_lossy(bounded_capture_assemble(big).view_of())
+    let assembled = std.text.from_utf8_lossy(bounded_capture_assemble(move big).view_of())
     assert(assembled.contains("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ__"))
     assert(assembled.contains("__TAIL_END_0123456789_ZYXWVUTSRQPONMLKJIHGFEDCBA!!"))
     assert(assembled.contains("bcomp capture cap reached"))

@@ -63,14 +63,15 @@ priv fn compress_typescript(lines: Vec<str>) -> str {
         }
         let j = positions.get(code) ?? 0u64
         groups[j].count = groups[j].count + 1
-        if groups[j].locations.len() < 3 { groups[j].locations.push(location.clone()) }
+        if groups[j].locations.len() < 5 { groups[j].locations.push(location.clone()) }
         if seen.insert(message.clone()) {
             groups[j].messages.push("$location $message")
         }
     }
     for g in groups {
-        out.push("${g.code} ×${g.count} ${std.text.join(g.locations, " ")}")
-        if g.count > 3 { out.push(" (+${g.count - 3} more)") }
+        let shown: u64 = if g.count > 5 { 3 } else { g.locations.len() }
+        out.push("${g.code} ×${g.count} ${std.text.join(g.locations[0..shown].to_vec(), " ")}")
+        if g.count > shown { out.push(" (+${g.count - shown} more)") }
         out.push("\n${std.text.join(g.messages, "\n")}\n")
     }
     out
@@ -120,7 +121,8 @@ priv fn docker_noise(lo: str) -> bool {
 
 priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
     if k is .Tsc { return compress_typescript(lines) }
-    let out = ""
+    // (line, hidden when three or more such lines exist)
+    let rows: Vec<(str, bool)> = []
     let count = 0u64
     let last_job = ""
     let last_step = ""
@@ -131,12 +133,12 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
             last_job = job_name.clone()
             last_step = ""
             failing = false
-            if !job_name.is_empty() { out.push("[job: $job_name]\n") }
+            if !job_name.is_empty() { rows.push(("[job: $job_name]", false)) }
         }
         if step != last_step {
             last_step = step.clone()
             failing = false
-            if !step.is_empty() { out.push("$step\n") }
+            if !step.is_empty() { rows.push((step.clone(), false)) }
         }
         let t = line.trim()
         let lo = to_ascii_lower_str(t)
@@ -157,11 +159,14 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>) -> str {
         }
         if noise && !critical && !(failing && (k is .Vitest || k is .Blood || k is .Test) && raw.starts_with("    ")) {
             count = count + 1
+            rows.push((line, true))
         } else {
-            out.push("$line\n")
+            rows.push((line, false))
         }
     }
-    if count == 0 { return out }
+    let out = ""
+    for (line, noise) in rows { if !noise || count < 3 { out.push("$line\n") } }
+    if count < 3 { return out }
     let label = if k is .Docker || k is .Ci { "setup/ready" } else { "passing" }
     "[${filter_kind_name(k)}: collapsed $count $label]\n$out"
 }
