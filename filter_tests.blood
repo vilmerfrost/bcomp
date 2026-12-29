@@ -24,6 +24,11 @@ test "auto_classifier_cmd_and_sniffing" {
     let test_lines = test_text.lines()
     assert(classify_output("", test_lines, test_text) is .Test)
 
+    // A wrapper can emit just the traceback, with no unittest command or summary.
+    let trace = "Traceback (most recent call last):\n  File \"/lib/python3.12/unittest/case.py\", line 600, in run\n    self.run()\n  File \"/lib/python3.12/unittest/case.py\", line 700, in run\n    self.run()\n  File \"test_shop.py\", line 8, in test_sum\n    self.fail()\nAssertionError: total\n"
+    assert(classify_output("cat failures.log", trace.lines(), trace) is .Test)
+    assert(classify_output("", ["see /lib/python3.12/unittest/case.py"], "") is .Generic)
+
     let build_text = "Compiling foo v0.1.0\nerror[E0308]: mismatched types\n"
     let build_lines = build_text.lines()
     assert(classify_output("", build_lines, build_text) is .Build)

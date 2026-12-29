@@ -1190,6 +1190,7 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
 
         // Strong test signals
         if t.starts_with("test result:")
+            || (t.starts_with("File \"") && is_runner_frame(t) && is_frame_head(t))
             || t.starts_with("=== RUN ")
             || t.starts_with("--- PASS:")
             || t.starts_with("--- FAIL:")

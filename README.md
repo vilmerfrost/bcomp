@@ -32,7 +32,7 @@ Every command has its own `--help` with an example you can copy, for example `bc
 ## What a shortened output looks like
 
 - **Three lines or more.** `... (N lines omitted)` always stands for at least three lines. One or two lines are printed as they are.
-- **Library frames.** In a Python traceback, runs of frames from `unittest/case.py`, the standard library and `site-packages` become one line with a count. Your own frames and the exception stay.
+- **Library frames.** Auto mode recognizes Python test runner frames even when a wrapper omits the test summary. Runs of at least three lines from `unittest`, `_pytest`, `pluggy` or the standard library become one line with a count. Your own frames, other third-party frames and the exception stay.
 - **The full log is one step away.** When a raw log was saved, its path is the last line of the output.
 
 ## Exit codes
