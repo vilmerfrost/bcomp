@@ -171,8 +171,8 @@ fn command_intro(sub: str) -> (str, str, str) {
 }
 
 const HELP_EXIT: str = """
-Exit codes: 0 done · 1 cannot write the output, a failed summarize gate, or a failed torture check · 2 bad flag or
-  value, or path not found · `run` exits with the code of the command (2 on bad flag, 127 when missing)
+Exit codes: 0 done · 1 cannot write output, a failed summarize gate, a failed compare or flake run, or a failed torture check
+  2 bad flag or value, or path not found · `run` exits with the code of the command (2 on bad flag, 127 when missing)
 Off switch: BCOMP_OFF=1 prints everything unchanged, prints no rules and makes the hook do nothing.
 """
 

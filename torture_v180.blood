@@ -16,6 +16,24 @@ fn fixture(path: str, s: str) -> bool needs { std.sys.Fs } {
     (try std.sys.write_text(path,s)) is .Ok(_)
 }
 
+fn check_private_handle(work: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let a = "$work/private.xml"
+    let b = "$work/private.txt"
+    let token = "ghp_${"A".repeat(36)}"
+    let user = "alice"
+    let home = "/Users/$user/private-client/auth"
+    let removed = "bob"
+    let old = "<testsuite><testcase classname='$home' name='login $token' time='0.001'/><testcase name='/home/$removed/old'/></testsuite>"
+    let next = "× $home > login $token 3ms\n✓ C:\\Users\\carol\\new"
+    if !fixture(a,old) || !fixture(b,next) { return false }
+    let out = invoke(["compare",a,b,"--handle"],1)
+    let .Ok(env) = try bsafe.handle.decode_envelope(out.trim()) else { return false }
+    for value in [user,removed,"carol",token] {
+        if out.contains(value) || env.payload_json.contains(value) { return false }
+    }
+    env.payload_json.contains(bsafe.handle.HOME_MARK) && env.payload_json.contains("\"delta_ms\":2")
+}
+
 fn check_reports(work: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     let a = "$work/base.xml"
     let b = "$work/new.xml"
@@ -87,8 +105,8 @@ fn check_profiles(work: str) -> (bool,u64) needs { std.sys.Fs, std.sys.Process, 
 fn analysis_checks(mut cases: Vec<TortureCaseResult>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let work = make_work_dir("analysis")
     defer cleanup_dir(work)
-    cases.push(TortureCaseResult { id: 26, name: "compare_reports", passed: check_reports(work),
-        detail: "JUnit properties, error, Vitest, diff handle, truncated XML and JSON" })
+    cases.push(TortureCaseResult { id: 26, name: "compare_reports", passed: check_reports(work) && check_private_handle(work),
+        detail: "JUnit properties, error, Vitest, redacted diff handle, truncated XML and JSON" })
     cases.push(TortureCaseResult { id: 27, name: "loaded_flake", passed: check_flake(work),
         detail: "one in three, expand, early stop, two concurrent processes, stable pass" })
     let (ok,ns) = check_profiles(work)

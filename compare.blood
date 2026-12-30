@@ -293,6 +293,22 @@ fn describe_changes(r: Changes) -> str {
     s
 }
 
+fn scrub_ids(mut ids: Vec<str>) {
+    for i in 0..ids.len() { ids[i] = bsafe.handle.strip_home_paths(ids[i]) }
+}
+
+// Scrub only after matching and sorting. Different IDs can share the same home marker.
+fn scrub_handle_paths(mut r: Changes) {
+    scrub_ids(mut r.new_failures)
+    scrub_ids(mut r.fixed)
+    scrub_ids(mut r.persisting_failures)
+    scrub_ids(mut r.new_skips)
+    scrub_ids(mut r.added_tests)
+    scrub_ids(mut r.removed_tests)
+    for i in 0..r.regressions.len() { r.regressions[i].id = bsafe.handle.strip_home_paths(r.regressions[i].id) }
+    for i in 0..r.improvements.len() { r.improvements[i].id = bsafe.handle.strip_home_paths(r.improvements[i].id) }
+}
+
 fn run_compare(o: AnalysisOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
     let old = TestRun {}
     let new = TestRun {}
@@ -303,6 +319,7 @@ fn run_compare(o: AnalysisOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.
     let r = changes(old,new)
     let red = !r.new_failures.is_empty() || (o.strict && !r.regressions.is_empty())
     if o.handle {
+        scrub_handle_paths(mut r)
         let tree = bsafe.handle.tree_fingerprint([a,b])
         let env = bsafe.handle.HandleEnvelope {
             kind: .Diff, handle_id: "bcomp-$tree",
