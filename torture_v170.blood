@@ -40,7 +40,7 @@ pub fn run_torture_22_f61_exit_raw_expand_tiny() -> TortureCaseResult
     let ansi_script = "i=0; while [ $$i -lt 40 ]; do printf 'PASS: ok_%d\\n' $$i; i=$$((i+1)); done; printf '\\033[31mFAIL: auth_flow\\033[0m\\r\\n\\033[1mAssertionError: expected 200 != 401\\033[0m\\r\\n1 failed, 40 passed\\n'; exit 1"
     let run1 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
         program: "/bin/sh",
-        args: ["-c", ansi_script.clone()],
+        args: ["-c", ansi_script],
         save_raw_dir: work.clone(),
         pulse_secs: 0,
     }, false)
@@ -63,20 +63,29 @@ pub fn run_torture_22_f61_exit_raw_expand_tiny() -> TortureCaseResult
         bad.push("expand F1@run ANSI+CRLF")
     }
 
-    // 4. Session-qualified expand (`F1@<session>`) works across --session runs.
+    // 4. Session-qualified expand (`F1@<session>`) works across --session runs AND keeps
+    //    stdout (`<session>`) and stderr (`<session>_err`) distinct when both compress!
     let sid = "sess_${std.sys.Process.pid()}_${std.sys.Clock.now()}"
     let snap = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$sid.json")
     defer { let _ = try { std.sys.Fs.remove(snap)?; true } catch { std.sys.IoError { .. } => false } }
+    let both_script = "i=0; while [ $$i -lt 40 ]; do printf 'PASS: ok_%d\\n' $$i; printf 'PASS: err_ok_%d\\n' $$i >&2; i=$$((i+1)); done; printf 'FAIL: alpha\\nAssertionError: alpha_bad\\n'; printf 'FAIL: beta\\nAssertionError: beta_bad\\n' >&2; exit 1"
     let srun = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
         program: "/bin/sh",
-        args: ["-c", ansi_script],
+        args: ["-c", both_script],
         save_raw_dir: work.clone(),
         session: sid.clone(),
         pulse_secs: 0,
     }, false)
-    let sexp = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1@$sid", "", work, true) ?? []).view_of())
-    if srun.exit_code != 1 || !sexp.contains("FAIL: auth_flow") {
-        bad.push("expand F1@session")
+    let sout = std.text.from_utf8_lossy(srun.stdout.view_of())
+    let serr = std.text.from_utf8_lossy(srun.stderr.view_of())
+    let sexp_out = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1@$sid", "", work, true) ?? []).view_of())
+    let sexp_err = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1@${sid}_err", "", work, true) ?? []).view_of())
+    let sraw_out = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(sid, work, true) ?? []).view_of())
+    let sraw_err = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("${sid}_err", work, true) ?? []).view_of())
+    if srun.exit_code != 1 || !sout.contains("| run: $sid |") || !serr.contains("| run: ${sid}_err |")
+        || !sexp_out.contains("FAIL: alpha") || sexp_out.contains("FAIL: beta")
+        || !sexp_err.contains("FAIL: beta") || !sraw_out.contains("FAIL: alpha") || !sraw_err.contains("FAIL: beta") {
+        bad.push("expand F1@session stdout+stderr")
     }
 
     // 5. First failing assertion + final verdict survive even under `--max-lines 2`.
@@ -135,6 +144,32 @@ pub fn run_torture_23_f62_domains_v17() -> TortureCaseResult
         bad.push("expand D1 DOM dump")
     }
 
+    // 1b. Vitest slowest-test retention when ALL durations are < 500 ms (e.g. 499 ms) AND
+    //     multi-line HTML DOM dump (`<div>\n  Row\n</div>` x 50) folding + `expand D1`.
+    let vitest_sub = ""
+    for i in 0u64..35u64 { vitest_sub.push(" ✓ src/fast.test.ts > fast_$i (3 ms)\n") }
+    vitest_sub.push(" ✓ src/medium.test.ts > slow_under_500 (499 ms)\n")
+    vitest_sub.push(" FAIL  src/list.test.tsx > renders rows\n")
+    vitest_sub.push("<body>\n")
+    for i in 0u64..40u64 { vitest_sub.push("  <div>\n    Row $i\n  </div>\n") }
+    vitest_sub.push("</body>\nAssertionError: missing row\nTests  1 failed | 36 passed (37)\n")
+    let vsub_res = bcomp.filter.filter_bytes(std.bytes.of_str(vitest_sub).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw_dir: work.clone(),
+        boundary: .ToolResult,
+    })
+    let vsub_out = out_text_of(vsub_res)
+    if !vsub_out.contains("slow_under_500 (499 ms)") {
+        bad.push("vitest slowest <500ms")
+    }
+    if !vsub_out.contains("[dom dump: folded ") || !vsub_out.contains("expand: D1]") || vsub_out.contains("Row 25") {
+        bad.push("vitest multiline DOM fold")
+    }
+    let d1_ml = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", vsub_res.raw_path, "", true) ?? []).view_of())
+    if !d1_ml.contains("Row 25") || !d1_ml.contains("</body>") {
+        bad.push("expand D1 multiline DOM")
+    }
+
     // 2. Lint delta summaries (new vs unchanged)
     let lint_log = "[new] src/auth.ts:14:5 error: no-unsafe-any\n[new] src/auth.ts:28:1 warning: prefer-const\n"
     for i in 0u64..20u64 { lint_log.push("[unchanged] src/legacy_$i.ts:10:1 warning: no-console\n") }
@@ -164,15 +199,17 @@ pub fn run_torture_23_f62_domains_v17() -> TortureCaseResult
         bad.push("affected grouping")
     }
 
-    // 4. Compact JSON projection (`--project`)
+    // 4. Compact JSON projection (`--project`) via `filter_bytes` must emit pure valid JSON with NO trailing footer!
     let json_in = r#"[{"id":1,"status":"ok","error":{"msg":"none"},"blob":"xxxxxxxxxxxx"},{"id":2,"status":"fail","error":{"msg":"timeout"},"blob":"yyyyyyyyyyyy"}]"#
-    let pres = bcomp.filter.filter_in_memory(std.bytes.of_str(json_in).view_of(), bcomp.filter.FilterOptions {
+    let pres = bcomp.filter.filter_bytes(std.bytes.of_str(json_in).view_of(), bcomp.filter.FilterOptions {
         project: "id,status,error.msg",
-        save_raw: false,
+        save_raw_dir: work.clone(),
+        boundary: .ToolResult,
     })
     let pout = out_text_of(pres)
-    if pout != "[{\"id\":1,\"status\":\"ok\",\"error.msg\":\"none\"},{\"id\":2,\"status\":\"fail\",\"error.msg\":\"timeout\"}]\n" {
-        bad.push("json project")
+    if pout != "[{\"id\":1,\"status\":\"ok\",\"error.msg\":\"none\"},{\"id\":2,\"status\":\"fail\",\"error.msg\":\"timeout\"}]\n"
+        || pout.contains("[bcomp:") {
+        bad.push("json project clean stdout")
     }
 
     // 5. `blood lint` advice lines (both `advice:` and real `advice lint[...]` format) NEVER dropped
@@ -294,11 +331,15 @@ pub fn run_torture_24_f63_cwd_pulses_hints_sigint_summarize() -> TortureCaseResu
         }
     }
 
-    // 5. `bcomp summarize` formats parallel gates (text + JSON)
+    // 5. `bcomp summarize` formats parallel gates (text + JSON), handles exact counts, and fails closed on truncated JSON
     let f_ok = std.path.join(work, "check.log")
     let f_fail = std.path.join(work, "test.log")
+    let f_ten = std.path.join(work, "ten.log")
+    let f_one_zero = std.path.join(work, "one_zero.log")
     let _ = try { std.sys.write_text(f_ok, "ok: check\n")?; true } catch { std.sys.IoError { .. } => false }
     let _ = try { std.sys.write_text(f_fail, "FAIL: login\nAssertionError: 401 != 200\n1 failed, 9 passed\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(f_ten, "10 failed, 4 passed\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(f_one_zero, "1 failed, 0 errors\n")?; true } catch { std.sys.IoError { .. } => false }
     let g1 = bcomp.filter.parse_gate_spec("check:0:$f_ok")
     let g2 = bcomp.filter.parse_gate_spec("test:1:$f_fail")
     match (g1, g2) {
@@ -318,6 +359,15 @@ pub fn run_torture_24_f63_cwd_pulses_hints_sigint_summarize() -> TortureCaseResu
             }
         },
         _ => bad.push("gate spec parse"),
+    }
+    match bcomp.filter.run_summarize(bcomp.filter.SummarizeOptions { files: [f_ten, f_one_zero] }, []) {
+        .Ok(rep) => {
+            if rep.ok || rep.failed != 2 || rep.passed != 0 { bad.push("summarize exact numeric counts") }
+        },
+        .Err(e) => bad.push("summarize count err: $e"),
+    }
+    if bcomp.filter.run_summarize(bcomp.filter.SummarizeOptions {}, std.bytes.of_str("{\"name\":\"test\",\"exit_code\":").view_of()).is_ok() {
+        bad.push("summarize accepted truncated JSON")
     }
 
     TortureCaseResult {
@@ -349,7 +399,7 @@ pub fn run_torture_25_d11_cli_help_contract() -> TortureCaseResult {
         if !raw_h.contains(word) { bad.push("raw help missing $word") }
     }
     let sum_h = bcomp.command_help("summarize")
-    for word in ["--gate", "--json"] {
+    for word in ["--gate", "--json", "failed summarize gate"] {
         if !sum_h.contains(word) { bad.push("summarize help missing $word") }
     }
     let tc_h = bcomp.command_help("torture-check")

@@ -131,7 +131,7 @@ fn command_intro(sub: str) -> (str, str, str) {
         "ci" => ("Extract unique failures, assertions, the first project frame, diffs and local reruns. Saves a scrubbed capture for expand.", "bcomp ci build.log --json", "[FILE or -] [--json]"),
         "expand" => ("Print one scrubbed failure or DOM dump by ID (F1, F1@run, D1@run) with ANSI stripping on by default, without rerunning anything.", "bcomp expand F1@r1a2b3c4", "ID[@RUN] [--raw-log FILE] [--raw-dir PATH]"),
         "raw" => ("Print the full scrubbed raw log for a run ID, session ID, `latest`, or pinned bcomp-*.log path.", "bcomp raw latest", "[RUN_ID|FILE] [--raw-dir PATH] [--strip-ansi]"),
-        "summarize" => ("Format parallel gate logs or JSON/JSONL gate results with PASS/FAIL verdicts and first failing assertions.", "bcomp summarize --gate check:0:check.log --gate test:1:test.log", "[--gate SPEC...] [--json] [FILE...]"),
+        "summarize" => ("Format parallel gate logs or JSON/JSONL gate results with PASS/FAIL verdicts and first failing assertions. Exits 0 if all pass, 1 if any gate failed.", "bcomp summarize --gate check:0:check.log --gate test:1:test.log", "[--gate SPEC...] [--json] [FILE...]"),
         "filter" => ("Use this instead of `tail` and `grep error` on a log. A plain pipe passes through unchanged unless you add --boundary tool-result.", "bcomp filter --file build.log --boundary tool-result", "[flags]"),
         "pack" => ("Use this instead of opening files one by one. Prints the files, callers, tests and commits for a task inside a token budget.", "bcomp pack --task \"retry failed uploads\" --budget 4000", "[flags]"),
         "read-check" => ("Use this instead of reading a file again. Says HIT when it did not change since your last read.", "bcomp read-check --session s1 --file src/app.py", "[flags]"),
@@ -150,8 +150,8 @@ fn command_intro(sub: str) -> (str, str, str) {
 }
 
 const HELP_EXIT: str = """
-Exit codes: 0 done · 1 cannot write the output, or a failed torture check · 2 bad flag or value, or path not
-  found · `run` exits with the code of the command (2 also when it gets a bad flag, 127 when the command is missing)
+Exit codes: 0 done · 1 cannot write the output, a failed summarize gate, or a failed torture check · 2 bad flag or
+  value, or path not found · `run` exits with the code of the command (2 on bad flag, 127 when missing)
 Off switch: BCOMP_OFF=1 prints everything unchanged, prints no rules and makes the hook do nothing.
 """
 

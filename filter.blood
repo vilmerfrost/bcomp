@@ -4958,6 +4958,11 @@ pub fn filter_bytes(
         return res
     }
 
+    // `--project` outputs pure valid JSON/JSONL directly without appending a non-JSON text footer.
+    if !opts.project.is_empty() && res.kind is .Json {
+        return res
+    }
+
     let failures = FailureScan {}
     let raw_path = if opts.save_raw {
         save_raw_output_tagged(raw, opts.save_raw_dir, res.kind, opts.run_tag, mut failures)
@@ -5549,6 +5554,11 @@ pub fn run_wrapped_command_captured(
 
     let err_final: Vec<u8> = Vec.new()
     if !raw_stderr.is_empty() {
+        let err_run_tag = if !opts.session.is_empty() && !saved_raw_path.is_empty() {
+            stderr_session_tag(opts.session)
+        } else {
+            opts.session.clone()
+        }
         let fopts_err = FilterOptions {
             kind: opts.kind,
             max_lines: opts.max_lines,
@@ -5562,7 +5572,7 @@ pub fn run_wrapped_command_captured(
             capture_omitted_bytes: err_omitted,
             strip_ansi: opts.strip_ansi,
             force_compress: opts.force_compress,
-            run_tag: opts.session.clone(),
+            run_tag: move err_run_tag,
         }
         let filtered_err = filter_bytes(raw_stderr.view_of(), fopts_err)
         if saved_raw_path.is_empty() && !filtered_err.raw_path.is_empty() {

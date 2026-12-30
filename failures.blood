@@ -19,6 +19,8 @@ struct FailureScan {
     dom_start: Option<u64> = .None,
     dom_end: u64 = 0,
     dom_lines: u64 = 0,
+    dom_tag_lines: u64 = 0,
+    dom_pending_lines: u64 = 0,
     names: Map<str, u64> = Map.new(),
     offset: u64 = 0,
     current: Option<u64> = .None,
@@ -140,12 +142,14 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64) {
 }
 
 fn finish_dom_range(mut scan: FailureScan) {
-    if scan.dom_start is .Some(a) && scan.dom_lines >= 8 && scan.dom_end > a {
+    if scan.dom_start is .Some(a) && scan.dom_lines >= 8 && scan.dom_tag_lines >= 4 && scan.dom_end > a {
         scan.dom_ranges.push((a, scan.dom_end))
     }
     scan.dom_start = .None
     scan.dom_end = 0
     scan.dom_lines = 0
+    scan.dom_tag_lines = 0
+    scan.dom_pending_lines = 0
 }
 
 // Jest uses a file heading before a list of named tests. Emit the file
@@ -250,22 +254,26 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
         let end = std.bytes.next_line(data, mut at)
         let raw = data[start..end]
         let t = trimmed_bytes(raw)
-        if t.is_empty() {
-            if scan.dom_start.is_some() { finish_dom_range(mut scan) }
-            continue
-        }
-        // Track rendered HTML/DOM dump runs for `expand D1` handles.
-        if (t[0] == 60u8 || begins(t, "Ignored nodes: comments")) && is_html_dom_bytes(t) {
+        // Track rendered HTML/DOM dump runs (including multi-line indented text/blank lines) for `expand D1`.
+        if !t.is_empty() && (t[0] == 60u8 || begins(t, "Ignored nodes: comments")) && is_html_dom_bytes(t) {
             if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
             scan.dom_end = scan.offset + at
-            scan.dom_lines += 1
+            scan.dom_lines += scan.dom_pending_lines + 1
+            scan.dom_tag_lines += 1
+            scan.dom_pending_lines = 0
             if scan.current is .Some(ci) && scan.capture {
                 scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
             }
             continue
-        } else if scan.dom_start.is_some() {
+        }
+        if scan.dom_start.is_some() {
+            if scan.dom_pending_lines < 6 && is_dom_inner_continuation(raw) {
+                scan.dom_pending_lines += 1
+                continue
+            }
             finish_dom_range(mut scan)
         }
+        if t.is_empty() { continue }
         if passed_row(t) || skipped_row(t) {
             scan.current = .None
             continue

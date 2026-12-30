@@ -158,24 +158,79 @@ pub fn parse_gate_spec(spec: str) -> Result<GateSpec, str> {
     .Err("invalid --gate '$spec' (expected NAME:EXIT[:FILE] or NAME=FILE)")
 }
 
+/// Extract an exact decimal count immediately before `label` (`<N> <label>`) or after `label=` (`<label>=<N>`),
+/// requiring strict non-digit / non-ident token boundaries so `10 failed` never matches `0 failed`.
+priv fn extract_metric_count(lo: str, label: str) -> Option<u64> {
+    let n = lo.len()
+    let m = label.len()
+    if n < m + 2 { return .None }
+    let pos: u64 = 0
+    while pos + m <= n {
+        let hit = lo.find_from(label, pos) ?? n
+        if hit == n { break }
+        let after = hit + m
+        let after_ok = after == n || !is_ident_byte(lo.byte(after))
+        // Form 1: `<digits> <label>` (never steal `key=10` from the previous field or `label=0` from Form 2)
+        let form1_after_ok = after_ok && (after == n || lo.byte(after) != 61u8)
+        if form1_after_ok && hit >= 2 && lo.byte(hit - 1) == 32u8 && is_ascii_digit(lo.byte(hit - 2)) {
+            let d = hit - 2
+            while d > 0 && is_ascii_digit(lo.byte(d - 1)) { d -= 1 }
+            let before_ok = d == 0 || (!is_ident_byte(lo.byte(d - 1)) && lo.byte(d - 1) != 61u8)
+            if before_ok {
+                let parsed: Option<u64> = try std.num.parse_u64(lo[d..(hit - 1)])
+                if parsed is .Some(v) { return .Some(v) }
+            }
+        }
+        // Form 2: `<label>=<digits>` or `<label> <digits>` (for `exit code N` / `exit status N`)
+        let before_ok = hit == 0 || !is_ident_byte(lo.byte(hit - 1))
+        if before_ok && after + 1 < n && (lo.byte(after) == 61u8 || lo.byte(after) == 32u8) && is_ascii_digit(lo.byte(after + 1)) {
+            let d_end = after + 1
+            while d_end < n && is_ascii_digit(lo.byte(d_end)) { d_end += 1 }
+            let end_ok = d_end == n || !is_ident_byte(lo.byte(d_end))
+            if end_ok {
+                let parsed: Option<u64> = try std.num.parse_u64(lo[(after + 1)..d_end])
+                if parsed is .Some(v) { return .Some(v) }
+            }
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+priv fn has_nonzero_failure_count(lo: str) -> bool {
+    for label in ["failed", "failing", "failures", "error", "errors", "lint findings", "exit code", "exit status"] {
+        if extract_metric_count(lo, label) is .Some(v) && v > 0 { return true }
+    }
+    false
+}
+
+priv fn has_explicit_clean_verdict(lo: str) -> bool {
+    if has_nonzero_failure_count(lo) { return false }
+    if lo == "ok: check" || lo == "ok" || lo == "pass" || lo == "all pass" { return true }
+    if extract_metric_count(lo, "failed") == .Some(0) { return true }
+    if extract_metric_count(lo, "errors") == .Some(0) { return true }
+    if extract_metric_count(lo, "lint findings") == .Some(0) { return true }
+    if extract_metric_count(lo, "exit code") == .Some(0) { return true }
+    if extract_metric_count(lo, "exit status") == .Some(0) { return true }
+    false
+}
+
 priv fn infer_gate_exit(text: str) -> u8 {
     let (_, verdict) = first_assertion_and_verdict(text)
     let lo_v = to_ascii_lower_str(verdict)
-    if lo_v.contains("failed=0") || lo_v.contains("0 failed") || lo_v.contains("0 lint findings")
-        || lo_v == "ok: check" || lo_v == "ok" || lo_v == "pass" {
-        return 0u8
-    }
-    for line in text.lines() {
+    if has_nonzero_failure_count(lo_v) { return 1u8 }
+    let saw_fail = for line in text.lines() {
         let t = line.trim()
-        if t.is_empty() || passed_row(t) || skipped_row(t) { continue }
+        if t.is_empty() || (passed_row(t) && !t.starts_with("ok listed=")) || skipped_row(t) { continue }
+        let lo = to_ascii_lower_str(t)
+        if has_nonzero_failure_count(lo) { break true }
         if is_assertion_line(t) || is_critical_error_line(t) {
-            let lo = to_ascii_lower_str(t)
-            if lo.contains("0 failed") || lo.contains("failed=0") || lo.contains("0 errors") || lo.contains("exit code 0") {
-                continue
-            }
-            return 1u8
+            if has_explicit_clean_verdict(lo) { continue }
+            break true
         }
-    }
+    } else { false }
+    if saw_fail { return 1u8 }
+    if has_explicit_clean_verdict(lo_v) { return 0u8 }
     0u8
 }
 
@@ -208,55 +263,88 @@ priv fn summarize_one_gate(name: str, exit_opt: Option<u8>, duration_ms: u64, ra
     }
 }
 
-priv fn decode_gate_json_item(cur: std.json.Cursor) -> Option<GateSummaryItem> {
-    if !((cur.kind() ?? std.json.Kind.Null) is .Object) { return .None }
-    let name = (cur.opt_str("name") ?? Option.None) ?? "gate"
-    let exit_opt: Option<u8> = match cur.opt_u64("exit_code") ?? Option.None {
+priv fn is_complete_valid_json(raw: [u8]) -> bool {
+    try {
+        let p = std.json.Cursor.new(raw)
+        p.skip_value()?
+        p.at_end()
+    } catch { std.json.Bad { .. } => false }
+}
+
+priv fn decode_gate_json_item(cur: std.json.Cursor) -> Result<GateSummaryItem, str> {
+    let kind = try { cur.kind()? } catch { std.json.Bad { .. } => return .Err("summarize: malformed JSON gate entry") }
+    if !(kind is .Object) { return .Err("summarize: expected JSON object for gate entry") }
+    let raw = try { cur.raw()? } catch { std.json.Bad { .. } => return .Err("summarize: truncated JSON gate object") }
+    if !is_complete_valid_json(raw) { return .Err("summarize: truncated or malformed JSON gate object") }
+    let name = try { cur.opt_str("name")? ?? "gate" } catch { std.json.Bad { .. } => return .Err("summarize: invalid 'name' field in gate JSON") }
+    let exit_u64 = try { cur.opt_u64("exit_code")? } catch { std.json.Bad { .. } => return .Err("summarize: invalid 'exit_code' field in gate JSON") }
+    let passed_b = try { cur.opt_bool("passed")? } catch { std.json.Bad { .. } => return .Err("summarize: invalid 'passed' field in gate JSON") }
+    let exit_opt: Option<u8> = match exit_u64 {
         .Some(v) => .Some(if v > 255u64 { 255u8 } else { v.to_u8() }),
-        .None => match cur.opt_bool("passed") ?? Option.None {
+        .None => match passed_b {
             .Some(true) => .Some(0u8),
             .Some(false) => .Some(1u8),
             .None => .None,
         },
     }
-    let dur = (cur.opt_u64("duration_ms") ?? Option.None) ?? 0u64
-    let raw_path = (cur.opt_str("raw_path") ?? Option.None) ?? ""
-    let output = (cur.opt_str("output") ?? Option.None) ?? ""
-    .Some(summarize_one_gate(name, exit_opt, dur, raw_path, std.bytes.of_str(output).view_of()))
+    let dur = try { cur.opt_u64("duration_ms")? ?? 0u64 } catch { std.json.Bad { .. } => return .Err("summarize: invalid 'duration_ms' field in gate JSON") }
+    let raw_path = try { cur.opt_str("raw_path")? ?? "" } catch { std.json.Bad { .. } => return .Err("summarize: invalid 'raw_path' field in gate JSON") }
+    let output = try { cur.opt_str("output")? ?? "" } catch { std.json.Bad { .. } => return .Err("summarize: invalid 'output' field in gate JSON") }
+    .Ok(summarize_one_gate(name, exit_opt, dur, raw_path, std.bytes.of_str(output).view_of()))
 }
 
 priv fn parse_gates_from_stdin(stdin_bytes: [u8]) -> Result<Vec<GateSummaryItem>, str> {
     let text = bytes_to_lossy_str(stdin_bytes).trim()
     if text.is_empty() { return .Err("summarize: no gates or files provided (pass --gate, log files, or JSON on stdin)") }
+    let bytes = std.bytes.of_str(text)
+    let first = bytes[0]
     let items: Vec<GateSummaryItem> = []
-    let root = std.json.Cursor.new(std.bytes.of_str(text))
-    let rk = root.kind() ?? std.json.Kind.Null
-    if rk is .Array {
-        let arr = root
+    if first == 91u8 { // '['
+        if !is_complete_valid_json(bytes.view_of()) {
+            return .Err("summarize: malformed or truncated JSON array on stdin")
+        }
+        let arr = std.json.Cursor.new(bytes.view_of())
         while true {
-            let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+            let ne = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .Err("summarize: malformed JSON array element") }
             let .Some(el) = ne else { break }
-            if decode_gate_json_item(el) is .Some(item) { items.push(move item) }
+            match decode_gate_json_item(el) {
+                .Ok(item) => items.push(move item),
+                .Err(msg) => return .Err(msg),
+            }
         }
         return if items.is_empty() { .Err("summarize: JSON array contained no gate objects") } else { .Ok(items) }
     }
-    if rk is .Object {
-        // Check for single JSON object vs JSONL stream
-        let probe = std.json.Cursor.new(std.bytes.of_str(text))
-        let single_ok = try { probe.skip_value()?; probe.at_end() } catch { std.json.Bad { .. } => false }
-        if single_ok {
-            if decode_gate_json_item(root) is .Some(item) { items.push(move item) }
-            return if items.is_empty() { .Err("summarize: invalid gate JSON object") } else { .Ok(items) }
+    if first != 123u8 { // must be '{'
+        return .Err("summarize: stdin must be a valid JSON array or JSONL of gate objects")
+    }
+    if is_complete_valid_json(bytes.view_of()) {
+        let root = std.json.Cursor.new(bytes.view_of())
+        match decode_gate_json_item(root) {
+            .Ok(item) => {
+                items.push(move item)
+                return .Ok(items)
+            },
+            .Err(msg) => return .Err(msg),
         }
     }
+    // Otherwise parse strictly as JSONL: every non-empty line must be a complete valid JSON object.
+    let line_no: u64 = 0
     for line in text.lines() {
+        line_no += 1
         let t = line.trim()
         if t.is_empty() { continue }
-        let cur = std.json.Cursor.new(std.bytes.of_str(t))
-        if decode_gate_json_item(cur) is .Some(item) { items.push(move item) }
+        let lb = std.bytes.of_str(t)
+        if !is_complete_valid_json(lb.view_of()) {
+            return .Err("summarize: malformed or truncated JSON on line $line_no")
+        }
+        let cur = std.json.Cursor.new(lb.view_of())
+        match decode_gate_json_item(cur) {
+            .Ok(item) => items.push(move item),
+            .Err(msg) => return .Err(msg),
+        }
     }
     if items.is_empty() {
-        .Err("summarize: stdin must be a JSON array or JSONL of gate objects")
+        .Err("summarize: stdin must be a valid JSON array or JSONL of gate objects")
     } else {
         .Ok(items)
     }
@@ -369,5 +457,20 @@ test "summarize parses JSON array and formats parallel gate verdicts" {
         assert txt.contains("PASS  check")
         assert txt.contains("FAIL  test")
         assert txt.contains("AssertionError: 401 != 200")
+    }
+}
+
+test "summarize verdict inference uses exact numeric counts and fails closed on malformed JSON" {
+    assert infer_gate_exit("10 failed, 4 passed\n") == 1u8
+    assert infer_gate_exit("1 failed, 0 errors\n") == 1u8
+    assert infer_gate_exit("0 failed, 2 errors\n") == 1u8
+    assert infer_gate_exit("0 failed, 10 passed\n") == 0u8
+    assert infer_gate_exit("ok listed=10 passed=10 failed=0\n") == 0u8
+    assert infer_gate_exit("ok listed=10 passed=0 failed=10\n") == 1u8
+
+    provide { std.sys.Host } {
+        assert run_summarize(SummarizeOptions {}, std.bytes.of_str("{\"name\":\"test\",\"exit_code\":").view_of()).is_err()
+        assert run_summarize(SummarizeOptions {}, std.bytes.of_str("[{\"name\":\"a\",\"exit_code\":0").view_of()).is_err()
+        assert run_summarize(SummarizeOptions {}, std.bytes.of_str("{\"name\":\"a\",\"exit_code\":0}\n{\"name\":\"b\",\"exit_code\":").view_of()).is_err()
     }
 }

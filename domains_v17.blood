@@ -35,7 +35,22 @@ priv fn is_html_dom_line(line: str) -> bool {
     is_html_dom_bytes(t)
 }
 
-/// Fold runs of `>= 8` HTML/DOM lines into compact summaries carrying an `expand: D<k>` handle.
+/// True if a non-tag line can appear inside a multi-line rendered DOM dump (indented text/props or blank line,
+/// never a test failure heading, assertion, stack frame, or summary).
+priv fn is_dom_inner_continuation(raw: [u8]) -> bool {
+    let t = trimmed_bytes(raw)
+    if t.is_empty() { return true }
+    if passed_row(t) || skipped_row(t) || critical_bytes(t) { return false }
+    if begins(t, "FAIL") || begins(t, "Tests ") || begins(t, "Test Files") || begins(t, "Test Suites")
+        || begins(t, "❯ ") || begins(t, "at ") || begins(t, "File \"") || begins(t, "___") || begins(t, "===")
+        || begins(t, "● ") || begins(t, "× ") || begins(t, "✗ ") || begins(t, "✖ ") {
+        return false
+    }
+    raw[0] == 32u8 || raw[0] == 9u8
+}
+
+/// Fold runs of `>= 8` HTML/DOM lines (`>= 4` tag lines, allowing indented text/blank lines inside)
+/// into compact summaries carrying an `expand: D<k>` handle.
 priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let n = lines.len()
@@ -48,6 +63,30 @@ priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
             continue
         }
         let start = i
+        let last_tag = i
+        let tag_lines: u64 = 0
+        let pending: u64 = 0
+        while i < n {
+            let l = lines[i]
+            if is_html_dom_line(l) {
+                tag_lines += 1
+                last_tag = i
+                pending = 0
+                i += 1
+            } else if pending < 6 && is_dom_inner_continuation(l) {
+                pending += 1
+                i += 1
+            } else {
+                break
+            }
+        }
+        let block_end = last_tag + 1
+        let count = block_end - start
+        if count < 8 || tag_lines < 4 {
+            for k in start..block_end { out.push(lines[k].clone()) }
+            i = block_end
+            continue
+        }
         let bytes: u64 = 0
         let buttons: u64 = 0
         let inputs: u64 = 0
@@ -55,8 +94,8 @@ priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
         let links: u64 = 0
         let testids: u64 = 0
         let errors: Vec<str> = []
-        while i < n && is_html_dom_line(lines[i]) {
-            let l = lines[i]
+        for k in start..block_end {
+            let l = lines[k]
             let lo = to_ascii_lower_str(l)
             bytes += l.len() + 1
             if lo.contains("<button") { buttons += 1 }
@@ -65,12 +104,6 @@ priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
             if lo.contains("<a ") { links += 1 }
             if lo.contains("data-testid=") { testids += 1 }
             if is_critical_error_line(l) { errors.push(l.clone()) }
-            i += 1
-        }
-        let count = i - start
-        if count < 8 {
-            for k in start..i { out.push(lines[k].clone()) }
-            continue
         }
         dom_idx += 1
         let anchor = safe_truncate_str(lines[start].trim(), 96)
@@ -84,6 +117,7 @@ priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
         out.push("  $anchor")
         out.push("  [dom dump: folded $count HTML lines (${fmt_u64_commas(bytes)}B)$tag_info | expand: D$dom_idx]")
         for e in errors { out.push(e.clone()) }
+        i = block_end
     }
     out
 }
@@ -154,7 +188,8 @@ priv fn is_vitest_timing_header(t: str) -> bool {
 priv const SLOW_TEST_THRESHOLD_MS: u64 = 500
 
 priv fn extract_slow_vitest_lines(raw: [u8]) -> Vec<(u64, str)> {
-    let slow: Vec<(u64, str)> = []
+    let timed: Vec<(u64, str)> = []
+    let slow_over: Vec<(u64, str)> = []
     let pos: u64 = 0
     while pos < raw.len() {
         let start = pos
@@ -162,14 +197,27 @@ priv fn extract_slow_vitest_lines(raw: [u8]) -> Vec<(u64, str)> {
         let row = trimmed_bytes(raw[start..end])
         if !passed_row(row) { continue }
         let line = bytes_to_lossy_str(raw[start..end])
-        if parse_test_duration_ms(line) is .Some(ms) && ms >= SLOW_TEST_THRESHOLD_MS {
-            slow.push((ms, line.trim()))
+        if parse_test_duration_ms(line) is .Some(ms) && ms > 0 {
+            let trimmed = line.trim()
+            if ms >= SLOW_TEST_THRESHOLD_MS {
+                slow_over.push((ms, trimmed.clone()))
+            }
+            timed.push((ms, move trimmed))
         }
     }
-    slow.sort_by(|a, b| if a.0 > b.0 { std.Ordering.Less } else if a.0 < b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+    if !slow_over.is_empty() {
+        slow_over.sort_by(|a, b| if a.0 > b.0 { std.Ordering.Less } else if a.0 < b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+        let out: Vec<(u64, str)> = []
+        let cap = std.num.min(slow_over.len(), 5u64)
+        for i in 0u64..cap { out.push(slow_over[i].clone()) }
+        return out
+    }
+    // Even when all timed tests are < 500 ms (e.g. 499 ms), preserve the top 3 slowest once passing tests collapse.
+    if timed.len() < 3 { return [] }
+    timed.sort_by(|a, b| if a.0 > b.0 { std.Ordering.Less } else if a.0 < b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
     let out: Vec<(u64, str)> = []
-    let cap = std.num.min(slow.len(), 5u64)
-    for i in 0u64..cap { out.push(slow[i].clone()) }
+    let cap = std.num.min(timed.len(), 3u64)
+    for i in 0u64..cap { out.push(timed[i].clone()) }
     out
 }
 

@@ -95,6 +95,19 @@ pub fn session_run_tag(session: str) -> str {
     "s_${hex[0..take]}"
 }
 
+/// Distinct stderr tag for a session so stdout (`demo`) and stderr (`demo_err`) never collide.
+pub fn stderr_session_tag(session: str) -> str {
+    if session.is_empty() { return "" }
+    let base = session_run_tag(session)
+    if base.len() <= 28 {
+        "${base}_err"
+    } else {
+        let hex = bcomp.read_cache.sha256_hex(std.bytes.of_str("${session}:stderr"))
+        let take = std.num.min(hex.len(), 8u64)
+        "s_${hex[0..take]}_err"
+    }
+}
+
 @overflow(wrap)
 pub fn generate_run_tag(session: str, wall_ns: i64, pid: u32, mono_ns: u64) -> str {
     if !session.is_empty() {
@@ -173,6 +186,9 @@ pub fn resolve_capture_path(run_ref: str, raw_dir: str, require_idx: bool) -> Op
     let entries = match try std.sys.Fs.list(dir) { .Ok(v) => v, .Err(_) => return .None }
     let latest_mode = run_ref.is_empty() || run_ref == "latest"
     let norm_tag = if latest_mode { "" } else { session_run_tag(run_ref) }
+    let err_alias = if !latest_mode && run_ref.len() > 4 && (run_ref.ends_with("_err") || run_ref.ends_with("-err")) {
+        stderr_session_tag(run_ref[0..(run_ref.len() - 4)])
+    } else { "" }
     let best = ""
     let best_ns = -1i64
     for entry in entries {
@@ -182,8 +198,9 @@ pub fn resolve_capture_path(run_ref: str, raw_dir: str, require_idx: bool) -> Op
         if !latest_mode {
             let direct = entry.name.ends_with("-$run_ref.log")
             let hashed = !norm_tag.is_empty() && entry.name.ends_with("-$norm_tag.log")
+            let err_hit = !err_alias.is_empty() && entry.name.ends_with("-$err_alias.log")
             let exact = entry.name == "$run_ref.log"
-            if !direct && !hashed && !exact { continue }
+            if !direct && !hashed && !err_hit && !exact { continue }
         }
         let full = std.path.join(dir, entry.name)
         if require_idx && !(std.sys.Fs.exists("$full.idx") ?? false) { continue }
