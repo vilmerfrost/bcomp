@@ -1,7 +1,7 @@
 namespace bcomp.torture_tests
 
 test "session bypass preserves machine output and leaves no snapshot" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let id = "parity-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
         let path = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$id.json")
         for (format, expected, flag) in [
@@ -120,28 +120,28 @@ test "torture_12_turn0_export_roundtrip_passes" {
 }
 
 test "torture_13_json_and_porcelain_auto_bypass_passes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_13_json_and_porcelain_auto_bypass()
         assert(r.passed)
     }
 }
 
 test "torture_14_readonly_tmpdir_degradation_passes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_14_readonly_tmpdir_degradation()
         assert(r.passed)
     }
 }
 
 test "torture_15_bounded_capture_cap_and_drain_passes" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_15_bounded_capture_cap_and_drain()
         assert(r.passed)
     }
 }
 
 test "domain compression, session deltas and bounded definition slices" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let r = bcomp.torture.run_torture_16_domains_sessions_slices()
         if !r.passed { dbg(r.detail) }
         assert r.passed
@@ -307,7 +307,7 @@ test "torture_suite_all_8_pass_and_cli_parses_flags" {
 }
 
 test "session keeps unmatched stdout and stderr and links both in a raw log" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("delta-loose")?
         defer std.r#test.TempDir.close(move tmp)?
         let id = "unmatched-${std.sys.Process.pid()}-${std.sys.Clock.now()}"

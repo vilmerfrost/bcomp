@@ -374,7 +374,7 @@ test "bcomp_off_exact_raw_passthrough_including_binary_bytes" {
 }
 
 test "run_wrapped_command_preserves_exit_codes_and_captures_stderr" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys } {
         let tmp = std.r#test.TempDir.with_prefix("bcomp_run_")?
         defer std.r#test.TempDir.close(move tmp)?
 

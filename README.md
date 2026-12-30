@@ -9,10 +9,12 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 
 | Command | What you get |
 |---|---|
-| `bcomp run -- <cmd>` | Runs a command and prints compressed output. Error lines and the exit code are kept. |
-| `bcomp filter` | Compresses test, git, build, JSON, search, snapshot and MCP output from stdin or a file. Plain pipes pass through verbatim unless you add `--boundary tool-result`. |
+| `bcomp run -- <cmd>` | Runs a command (optionally with `--cwd DIR`, `--pulse-secs N`, `--project FIELDS`) and prints compressed output. Tiny clean outputs (`<= 8` lines, `<= 512` bytes, exit `0`) pass through without framing noise while still redacting secrets. |
+| `bcomp filter` | Compresses test, git, build, JSON (or `--project FIELDS`), lint, affected, snapshot, search and MCP output from stdin or a file. Plain pipes pass through verbatim unless you add `--boundary tool-result`. |
 | `bcomp ci [FILE or -] [--json]` | Extracts distinct failures and local reruns from a CI log. Defaults to stdin. |
-| `bcomp expand F1 [--raw-log FILE]` | Prints the scrubbed bytes for a failure without rerunning anything. |
+| `bcomp expand F1[@run] [--raw-log FILE]` | Prints the scrubbed bytes for a failure (`F1`, `F1@run`) or folded DOM dump (`D1@run`) with ANSI stripping on by default, without rerunning anything. |
+| `bcomp raw [RUN_ID\|FILE]` | Prints the full scrubbed raw log for a run ID, session ID, `latest`, or pinned `bcomp-*.log` path. |
+| `bcomp summarize` | Formats parallel gate results (`--gate NAME:EXIT[:FILE]`, log files, or stdin JSON/JSONL) with PASS/FAIL verdicts and first failing assertions. |
 | `bcomp pack --task "..."` | Packs the files, callers, tests and commits a task needs into a hard token budget (4,000 by default). |
 | `bcomp rules match` | Prints only the rules that match the file or command at hand. |
 | `bcomp read-check` | Tells an agent when a file it already read has not changed. |
@@ -26,11 +28,13 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - Pack ranking adds 125 points for two distinct exact basename tokens or 250 for three or more, before test and documentation penalties. Directory and extension matches do not count toward this bonus.
 - **Machine output.** Within the capture limit, stdout passes through verbatim for a JSON object or array, NDJSON (two or more nonblank object or array lines), or data containing a NUL byte or the command has `--json` or `--porcelain`. `--force-compress` turns this off.
 - **Memory is capped.** Each stream keeps at most 32 MiB in RAM. Set `--max-capture-bytes N` to change it. The head and tail are kept and the command still runs to the end.
-- **Interruptions.** During capture, `run` forwards SIGINT or SIGTERM to the direct child, prints the captured output and exits with 130 or 143. Once the child exits, `run` closes inherited pipes after 200 ms of silence. Redirect background jobs to a file if they need to keep writing.
+- **Tiny pass-through.** Clean exit `0` outputs with `<= 8` lines and `<= 512` bytes pass straight through without `[bcomp: ...]` framing noise while still redacting secrets. `--force-compress` disables this bypass.
+- **Interruptions & live pulses.** During capture, `run` puts the child in its own process group, emits quiet stderr liveness pulses every `--pulse-secs` seconds (default `15`, `0` disables; never polluting stdout), forwards SIGINT or SIGTERM to the entire child process group, flushes partial output and exits with `130` or `143`. Once the child exits, `run` closes inherited pipes after 200 ms of silence. Redirect background jobs to a file if they need to keep writing.
+- **Working directory & hints.** Pass `--cwd DIR` to run in another folder without `cd ... &&`. Non-executable scripts (for example `.py` files exiting `126`) and missing project files print actionable hints (`python3 <file>`, `--cwd <dir>`).
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 21 adversarial checks on these promises.
+`./bcomp torture-check --all` runs 25 adversarial checks on these promises.
 
 ## What a shortened output looks like
 
@@ -45,13 +49,15 @@ Every command has its own `--help` with an example you can copy, for example `bc
 ```sh
 bcomp ci build.log
 bcomp expand F1
+bcomp expand F1@r4f8a12c0
+bcomp raw r4f8a12c0
 bcomp ci --json < build.log
 bcomp expand F2 --raw-log /tmp/bcomp-raw/bcomp-ci-123-456-789.log
 ```
 
 `ci` strips GitHub Actions prefixes and skips setup chatter. Each entry in the JSON `failures` array has an `id`, `name`, `assertion`, first project `frame`, `diff` lines and suggested `rerun`. Missing details are empty. Review reruns before using them. The command displays suggestions and never executes them.
 
-`ci` saves a scrubbed capture. Compressed `run` and `filter` output also lists IDs when a capture with recognized failures was saved. IDs start at `F1` in first-seen order within each log. Repeated test names share one ID. `expand` defaults to the latest indexed log in the temporary `bcomp-raw` directory. For an older capture, a custom directory or separate stdout and stderr logs, pass the exact raw path printed in the footer. Missing IDs and stale indexes exit with code 2.
+`ci` saves a scrubbed capture. Compressed `run` and `filter` output also lists IDs and prints a `run: <id>` tag in the footer when a capture was saved. IDs start at `F1` in first-seen order within each log, and folded Vitest/Jest DOM dumps receive `D1`, `D2`, … handles. Repeated test names share one ID. `expand` defaults to the latest indexed log in the temporary `bcomp-raw` directory and strips ANSI escape sequences by default (`--no-strip-ansi` keeps them) while preserving CRLF line endings. Use `F1@<run>` (auto run ID or `--session` ID) or `bcomp raw <run>` to inspect a specific run without typing the full path. For a custom directory pass `--raw-dir PATH`, or pass `--raw-log FILE` for an exact path. Missing IDs and stale indexes exit with code 2.
 
 For Vitest, `expand` prints the detailed `FAIL` section for a test listed earlier with `×`. It stops before the `Tests` totals. Use `F` followed by a positive ASCII decimal number without a sign or leading zeros. The capture name must match `bcomp-*.log`. Paths containing a `..` component and symbolic links in place of the log or its index exit with code 2.
 
@@ -75,10 +81,13 @@ bcomp run --session retry -- vitest run
 bcomp run --kind tsc -- vue-tsc --noEmit
 bcomp run --kind ci -- gh run view --log-failed
 bcomp run --kind docker -- docker compose logs
-bcomp run --kind blood -- blood test
+bcomp run --kind blood -- blood lint
+bcomp run --kind affected -- btest affected --changed-from main --explain
+bcomp run --project id,status,error.message -- curl -s https://api.example/v1/items
+bcomp summarize --gate check:0:check.log --gate test:1:test.log
 ```
 
-`filter` and `run` use content hints for unknown, test and build commands. Git, search, JSON, snapshot and MCP commands keep their own format. `--max-lines` limits ordinary domain output while preserving diagnostics. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists every location. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
+`filter` and `run` use content hints for unknown, test and build commands. Git, search, JSON, snapshot and MCP commands keep their own format. `--max-lines` limits ordinary domain output while preserving diagnostics, the first failing assertion and the final verdict. Use `--kind vitest` for Vitest or Jest (preserves slowest-test timings and folds huge rendered HTML/DOM dumps with `expand: D1` handles). `--kind lint` summarizes new vs unchanged findings; `--kind affected` groups `btest affected --explain` tests by shared root cause; `--project FIELDS` projects compact JSON/JSONL fields (supporting nested dot paths). TypeScript groups repeated codes, keeps each distinct diagnostic and lists every location. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints, `blood lint` advice lines and failures.
 
 The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. Changes to durations such as `12ms`, `(5.1 s)` and `0.41s` leave the comparison unchanged. Printed timings stay intact. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Unmatched diagnostics on either stream count as new failures. The delta footer points to the redacted raw log for both streams when the write succeeds. Machine-output bypasses, interruptions and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
 
@@ -118,7 +127,7 @@ Run `./bcomp audit` to profile local Claude (`~/.claude/projects`) and Codex (`~
 
 ## Local telemetry
 
-`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

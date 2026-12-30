@@ -43,10 +43,10 @@ fn check_capture_paths(work: str, mut bad: Vec<str>) needs { std.sys.Fs, std.sys
 }
 
 fn check_aws_logs(work: str, mut bad: Vec<str>)
-    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
     let row = "AssertionError: AWS_SECRET_ACCESS_KEY=fixture-aws+/= SECRET_ACCESS_KEY=fixture-short AWS_SESSION_TOKEN=fixture-session\n"
     let kinds: Vec<bcomp.filter.FilterKind> = [.Auto, .Test, .Git, .Build, .Json, .Snapshot, .Search, .Mcp,
-        .Vitest, .Tsc, .Ci, .Docker, .Blood, .Generic]
+        .Vitest, .Tsc, .Ci, .Docker, .Blood, .Lint, .Affected, .Generic]
     for kind in kinds {
         let res = bcomp.filter.filter_bytes(row, bcomp.filter.FilterOptions { kind })
         let out = out_text_of(res)
@@ -78,7 +78,7 @@ fn check_aws_logs(work: str, mut bad: Vec<str>)
     }
 }
 
-pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals } {
+pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
     let work = make_work_dir("t21")
     defer cleanup_dir(work)
     let bad: Vec<str> = []
@@ -131,7 +131,7 @@ pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.
 }
 
 test "runner priority and indexed CI" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys } {
         let a = run_torture_20_failure_priority()
         let b = run_torture_21_indexed_ci()
         if !a.passed { dbg(a.detail) }

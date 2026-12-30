@@ -2,6 +2,7 @@ namespace bcomp.filter
 
 priv fn domain_kind(cmd: str, text: str) -> Option<FilterKind> {
     let c = to_ascii_lower_str(cmd)
+    if looks_like_affected_output(cmd, text) { return .Some(.Affected) }
     if c.contains("gh run view") || (text.contains("\t") && text.contains("Z ") && (text.contains("##[") || text.contains("checkout") || text.contains("Set up job"))) { return .Some(.Ci) }
     if c.contains("docker compose") || c.contains("docker-compose") || c.contains("psql")
         || text.contains("SQLSTATE") || text.contains("database system is ready to accept connections")
@@ -9,13 +10,15 @@ priv fn domain_kind(cmd: str, text: str) -> Option<FilterKind> {
     if c.contains("vitest") || c.contains("jest") || text.contains("PASS ") && (text.contains(".test.") || text.contains(".spec."))
         || text.contains("✓ ") && (text.contains(".spec.") || text.contains(".test.") || text.contains("❯ ")) { return .Some(.Vitest) }
     if c.contains("tsc") || text.contains("error TS") { return .Some(.Tsc) }
-    if c.contains("blood check") || c.contains("blood test") || text.contains("error[") && text.contains(".blood:")
+    if c.contains("blood check") || c.contains("blood lint") || c.contains("blood test")
+        || text.contains("error[") && text.contains(".blood:")
+        || (text.contains("advice:") || text.contains(" advice lint[")) && text.contains(".blood:")
         || text.contains("ok listed=") || text.contains("[check] rejected") { return .Some(.Blood) }
     .None
 }
 
 priv fn domain_active(k: FilterKind, cmd: str) -> bool {
-    k is .Vitest || k is .Tsc || k is .Ci || k is .Docker || k is .Blood
+    k is .Vitest || k is .Tsc || k is .Ci || k is .Docker || k is .Blood || k is .Lint || k is .Affected
         || (k is .Test && str_contains_ci(cmd, "blood test"))
 }
 
@@ -136,6 +139,9 @@ priv fn flush_domain_gap(mut omitted: Fold, mut rows: Vec<(str, bool)>) {
 
 priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
     if k is .Tsc { return compress_typescript(lines, max_lines) }
+    if k is .Lint { return compress_lint(lines, max_lines) }
+    if k is .Affected { return compress_affected(lines, max_lines) }
+    let work_lines = if k is .Vitest { fold_dom_blocks(lines) } else { lines }
     // Budget ordinary rows only. Preserve job boundaries and diagnostic context.
     let rows: Vec<(str, bool)> = []
     let ordinary = 0u64
@@ -145,7 +151,7 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
     let last_job = ""
     let last_step = ""
     let failing = false
-    for raw in lines {
+    for raw in work_lines {
         let (job_name, step, line) = if k is .Ci { ci_payload(raw) } else { ("", "", raw.clone()) }
         if job_name != last_job || step != last_step { flush_domain_gap(mut omitted, mut rows) }
         if job_name != last_job {
@@ -161,8 +167,9 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
         }
         let t = line.trim()
         let lo = if k is .Ci || k is .Docker { to_ascii_lower_str(t) } else { "" }
-        let critical = is_critical_error_line(t) || ((k is .Ci || k is .Docker) && !passed_row(t)
-            && (lo.contains("sqlstate") || lo.contains("crash")))
+        let critical = is_critical_error_line(t)
+            || ((k is .Ci || k is .Docker) && !passed_row(t) && (lo.contains("sqlstate") || lo.contains("crash")))
+            || (k is .Blood && is_blood_advice_or_diag(line))
         if critical { failing = true }
         let noise = if k is .Ci {
             let job = to_ascii_lower_str(step)
@@ -171,15 +178,18 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
         } else if k is .Docker {
             docker_noise(lo)
         } else {
-            t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("PASS ") || t.ends_with(" ... ok")
-                || (!(k is .Vitest) && (t.starts_with("ok ") && !t.starts_with("ok listed=")
-                    || t.starts_with("[pass] ") || t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("checked ")))
+            let is_slow_vitest = k is .Vitest && (parse_test_duration_ms(line) ?? 0u64) >= SLOW_TEST_THRESHOLD_MS
+            !is_slow_vitest && (t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("PASS ") || t.ends_with(" ... ok")
+                || (!(k is .Vitest) && (t.starts_with("ok ") && !t.starts_with("ok listed=") && !t.starts_with("ok: ")
+                    || t.starts_with("[pass] ") || t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("checked "))))
         }
         if noise && !critical && !(failing && test_output && raw.starts_with("    ")) {
             count = count + 1
             if count < 3 { rows.push((line, true)) }
         } else {
             let must_keep = critical || is_summary_line(t) || is_diagnostic_continuation(line)
+                || (k is .Blood && is_blood_advice_or_diag(line))
+                || (k is .Vitest && (is_vitest_timing_header(t) || t.starts_with("[dom dump:") || (parse_test_duration_ms(line) ?? 0u64) >= SLOW_TEST_THRESHOLD_MS))
                 || (test_output && (is_failure_section_start(t) || is_silent_test_regression_line(line)
                     || (failing && (line.starts_with("    ") || test_detail(t)))))
                 || (k is .Docker && (lo.contains("healthcheck") || lo.contains("get /health") || lo.contains("unhealthy")))

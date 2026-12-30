@@ -1,0 +1,373 @@
+namespace bcomp.filter
+
+// F63 helpers:
+// 1. Helpful spawn & wrong-directory hints for `bcomp run`
+// 2. Parallel gate summary formatter (`bcomp summarize`)
+
+// ============================================================================
+// Helpful Hints on Empty Command, Non-Executable Scripts & Wrong Directory
+// ============================================================================
+
+priv fn expected_project_marker(program: str) -> str {
+    let base = to_ascii_lower_str(std.path.file_name(program) ?? program)
+    match base {
+        "npm" | "pnpm" | "yarn" | "bun" | "vitest" | "jest" | "npx" => "package.json",
+        "cargo" => "Cargo.toml",
+        "blood" => "package.blood",
+        "make" => "Makefile",
+        "go" => "go.mod",
+        _ => "",
+    }
+}
+
+priv fn script_runner_hint(path: str) -> str {
+    let lo = to_ascii_lower_str(path)
+    if lo.ends_with(".py") { return "try `python3 $path` or `chmod +x $path`" }
+    if lo.ends_with(".sh") { return "try `sh $path`, `bash $path`, or `chmod +x $path`" }
+    if lo.ends_with(".js") || lo.ends_with(".mjs") || lo.ends_with(".cjs") { return "try `node $path`" }
+    if lo.ends_with(".ts") || lo.ends_with(".mts") { return "try `npx tsx $path` or `bun $path`" }
+    if lo.ends_with(".rb") { return "try `ruby $path`" }
+    if lo.ends_with(".pl") { return "try `perl $path`" }
+    "check file permissions (`chmod +x $path`)"
+}
+
+pub fn format_spawn_error_with_hint(program: str, cwd: str, kind: std.sys.IoKind, err_path: str) -> str
+    needs { std.sys.Fs }
+{
+    let shown = if err_path.is_empty() { program.clone() } else { err_path.clone() }
+    let base_msg = "bcomp run: failed to execute '$shown': ${std.sys.IoKind.message(kind)}"
+    let eff_dir = if !cwd.is_empty() {
+        cwd.clone()
+    } else {
+        match try std.sys.Fs.resolve(".") { .Ok(d) => d, .Err(_) => "." }
+    }
+    let resolved = if program.starts_with("/") { program.clone() } else { std.path.join(eff_dir, program) }
+    match kind {
+        .Denied => {
+            if (try std.sys.Fs.stat(resolved)) is .Ok(st) && (st.kind is .Dir) {
+                return "$base_msg\nHint: '$program' is a directory, not an executable command"
+            }
+            return "$base_msg\nHint: file is not executable; ${script_runner_hint(program)}"
+        },
+        .NotFound => {
+            if !program.contains("/") && (std.sys.Fs.exists(resolved) ?? false) {
+                return "$base_msg\nHint: '$program' exists in '$eff_dir'; ${script_runner_hint(program)} (or `./$program`)"
+            }
+            if program.starts_with("./") || program.contains("/") {
+                return "$base_msg\nHint: file not found in '$eff_dir'; check the path or pass `--cwd <dir>`"
+            }
+            let marker = expected_project_marker(program)
+            if !marker.is_empty() && !(std.sys.Fs.exists(std.path.join(eff_dir, marker)) ?? false) {
+                return "$base_msg\nHint: command '$program' not on PATH (and no $marker in '$eff_dir'); try `--cwd <dir>`"
+            }
+            return "$base_msg\nHint: command '$program' not found on PATH (cwd: '$eff_dir')"
+        },
+        _ => base_msg,
+    }
+}
+
+pub fn wrong_dir_failure_hint(program: str, cwd: str, stdout: [u8], stderr: [u8]) -> str
+    needs { std.sys.Fs }
+{
+    let eff_dir = if !cwd.is_empty() {
+        cwd.clone()
+    } else {
+        match try std.sys.Fs.resolve(".") { .Ok(d) => d, .Err(_) => "." }
+    }
+    let marker = expected_project_marker(program)
+    if marker.is_empty() { return "" }
+    if std.sys.Fs.exists(std.path.join(eff_dir, marker)) ?? false { return "" }
+    let combined = "${bytes_to_lossy_str(stderr)}\n${bytes_to_lossy_str(stdout)}"
+    let lo = to_ascii_lower_str(combined)
+    let looks_wrong_dir = lo.contains("package.json")
+        || lo.contains("cargo.toml")
+        || lo.contains("package.blood")
+        || lo.contains("no makefile")
+        || lo.contains("no targets specified")
+        || lo.contains("go.mod")
+        || lo.contains("enoent")
+        || lo.contains("could not find")
+        || lo.contains("not in a")
+    if !looks_wrong_dir { return "" }
+    "[bcomp hint: no $marker in '$eff_dir' — check working directory or pass `--cwd <dir>`]\n"
+}
+
+// ============================================================================
+// Parallel Gate Summary Formatter (`bcomp summarize`)
+// ============================================================================
+
+pub struct GateSpec {
+    pub name: str,
+    pub exit_code: Option<u8> = .None,
+    pub file: str = "",
+}
+
+pub struct SummarizeOptions {
+    pub gates: Vec<GateSpec> = [],
+    pub files: Vec<str> = [],
+    pub as_json: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GateSummaryItem {
+    pub name: str,
+    pub passed: bool,
+    pub exit_code: u8,
+    pub duration_ms: u64 = 0,
+    pub assertion: str = "",
+    pub verdict: str = "",
+    pub raw_path: str = "",
+    pub snippet: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct GateSummaryReport {
+    pub ok: bool,
+    pub total: u64,
+    pub passed: u64,
+    pub failed: u64,
+    pub gates: Vec<GateSummaryItem>,
+}
+
+/// Parse `--gate NAME:EXIT[:FILE]` or `--gate NAME=FILE`.
+pub fn parse_gate_spec(spec: str) -> Result<GateSpec, str> {
+    if spec.is_empty() { return .Err("empty --gate specification") }
+    if (try spec.find(":")) is .Ok(c1) {
+        let name = spec[0..c1].trim()
+        if name.is_empty() { return .Err("missing gate name in --gate '$spec'") }
+        let rest = spec[(c1 + 1)..spec.len()]
+        let (code_s, file) = if (try rest.find(":")) is .Ok(c2) {
+            (rest[0..c2].trim(), rest[(c2 + 1)..rest.len()].trim())
+        } else {
+            (rest.trim(), "")
+        }
+        let code_u64 = try {
+            std.num.parse_u64(code_s)?
+        } catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .Err("invalid exit code '$code_s' in --gate '$spec'")
+        }
+        let code = if code_u64 > 255u64 { 255u8 } else { code_u64.to_u8() }
+        return .Ok(GateSpec { name, exit_code: .Some(code), file })
+    }
+    if (try spec.find("=")) is .Ok(eq) {
+        let name = spec[0..eq].trim()
+        let file = spec[(eq + 1)..spec.len()].trim()
+        if name.is_empty() || file.is_empty() { return .Err("invalid --gate '$spec' (expected NAME:EXIT[:FILE] or NAME=FILE)") }
+        return .Ok(GateSpec { name, exit_code: .None, file })
+    }
+    .Err("invalid --gate '$spec' (expected NAME:EXIT[:FILE] or NAME=FILE)")
+}
+
+priv fn infer_gate_exit(text: str) -> u8 {
+    let (_, verdict) = first_assertion_and_verdict(text)
+    let lo_v = to_ascii_lower_str(verdict)
+    if lo_v.contains("failed=0") || lo_v.contains("0 failed") || lo_v.contains("0 lint findings")
+        || lo_v == "ok: check" || lo_v == "ok" || lo_v == "pass" {
+        return 0u8
+    }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() || passed_row(t) || skipped_row(t) { continue }
+        if is_assertion_line(t) || is_critical_error_line(t) {
+            let lo = to_ascii_lower_str(t)
+            if lo.contains("0 failed") || lo.contains("failed=0") || lo.contains("0 errors") || lo.contains("exit code 0") {
+                continue
+            }
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn summarize_one_gate(name: str, exit_opt: Option<u8>, duration_ms: u64, raw_path: str, raw_bytes: [u8]) -> GateSummaryItem {
+    let clean = strip_ansi_and_cr(raw_bytes)
+    let clean_text = bytes_to_lossy_str(clean.view_of())
+    let safe_bytes = redact_secrets(std.bytes.of_str(clean_text).view_of())
+    let safe_text = bytes_to_lossy_str(safe_bytes.view_of())
+    let code = match exit_opt {
+        .Some(c) => c,
+        .None => infer_gate_exit(safe_text),
+    }
+    let passed = code == 0u8
+    let (assertion, verdict) = first_assertion_and_verdict(safe_text)
+    let snippet = if passed {
+        ""
+    } else {
+        let res = filter_in_memory(raw_bytes, FilterOptions { max_lines: 12, save_raw: false, threshold_bytes: 1 })
+        safe_truncate_str(bytes_to_lossy_str(res.output.view_of()).trim(), 600)
+    }
+    GateSummaryItem {
+        name: name.clone(),
+        passed,
+        exit_code: code,
+        duration_ms,
+        assertion: safe_truncate_str(assertion, 160),
+        verdict: safe_truncate_str(verdict, 160),
+        raw_path: raw_path.clone(),
+        snippet,
+    }
+}
+
+priv fn decode_gate_json_item(cur: std.json.Cursor) -> Option<GateSummaryItem> {
+    if !((cur.kind() ?? std.json.Kind.Null) is .Object) { return .None }
+    let name = (cur.opt_str("name") ?? Option.None) ?? "gate"
+    let exit_opt: Option<u8> = match cur.opt_u64("exit_code") ?? Option.None {
+        .Some(v) => .Some(if v > 255u64 { 255u8 } else { v.to_u8() }),
+        .None => match cur.opt_bool("passed") ?? Option.None {
+            .Some(true) => .Some(0u8),
+            .Some(false) => .Some(1u8),
+            .None => .None,
+        },
+    }
+    let dur = (cur.opt_u64("duration_ms") ?? Option.None) ?? 0u64
+    let raw_path = (cur.opt_str("raw_path") ?? Option.None) ?? ""
+    let output = (cur.opt_str("output") ?? Option.None) ?? ""
+    .Some(summarize_one_gate(name, exit_opt, dur, raw_path, std.bytes.of_str(output).view_of()))
+}
+
+priv fn parse_gates_from_stdin(stdin_bytes: [u8]) -> Result<Vec<GateSummaryItem>, str> {
+    let text = bytes_to_lossy_str(stdin_bytes).trim()
+    if text.is_empty() { return .Err("summarize: no gates or files provided (pass --gate, log files, or JSON on stdin)") }
+    let items: Vec<GateSummaryItem> = []
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let rk = root.kind() ?? std.json.Kind.Null
+    if rk is .Array {
+        let arr = root
+        while true {
+            let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+            let .Some(el) = ne else { break }
+            if decode_gate_json_item(el) is .Some(item) { items.push(move item) }
+        }
+        return if items.is_empty() { .Err("summarize: JSON array contained no gate objects") } else { .Ok(items) }
+    }
+    if rk is .Object {
+        // Check for single JSON object vs JSONL stream
+        let probe = std.json.Cursor.new(std.bytes.of_str(text))
+        let single_ok = try { probe.skip_value()?; probe.at_end() } catch { std.json.Bad { .. } => false }
+        if single_ok {
+            if decode_gate_json_item(root) is .Some(item) { items.push(move item) }
+            return if items.is_empty() { .Err("summarize: invalid gate JSON object") } else { .Ok(items) }
+        }
+    }
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(t))
+        if decode_gate_json_item(cur) is .Some(item) { items.push(move item) }
+    }
+    if items.is_empty() {
+        .Err("summarize: stdin must be a JSON array or JSONL of gate objects")
+    } else {
+        .Ok(items)
+    }
+}
+
+pub fn run_summarize(opts: SummarizeOptions, stdin_bytes: [u8]) -> Result<GateSummaryReport, str>
+    needs { std.sys.Fs }
+{
+    let items: Vec<GateSummaryItem> = []
+    for g in opts.gates {
+        let bytes: Vec<u8> = if g.file.is_empty() {
+            []
+        } else {
+            try {
+                std.sys.Fs.read(g.file)?
+            } catch {
+                e => return .Err("summarize: failed to read '${g.file}': $e")
+            }
+        }
+        items.push(summarize_one_gate(g.name, g.exit_code, 0, g.file, bytes.view_of()))
+    }
+    for f in opts.files {
+        if f == "-" {
+            match parse_gates_from_stdin(stdin_bytes) {
+                .Ok(parsed) => { for it in parsed { items.push(it.clone()) } },
+                .Err(msg) => return .Err(msg),
+            }
+            continue
+        }
+        let bytes = try {
+            std.sys.Fs.read(f)?
+        } catch {
+            e => return .Err("summarize: failed to read '$f': $e")
+        }
+        let leaf = std.path.file_name(f) ?? f.clone()
+        let label = if leaf.ends_with(".log") && leaf.len() > 4 { leaf[0..(leaf.len() - 4)].clone() }
+            else if leaf.ends_with(".txt") && leaf.len() > 4 { leaf[0..(leaf.len() - 4)].clone() }
+            else { leaf }
+        items.push(summarize_one_gate(label, .None, 0, f, bytes.view_of()))
+    }
+    if items.is_empty() {
+        match parse_gates_from_stdin(stdin_bytes) {
+            .Ok(parsed) => items = parsed,
+            .Err(msg) => return .Err(msg),
+        }
+    }
+    let passed: u64 = 0
+    for it in items { if it.passed { passed += 1 } }
+    let total = items.len()
+    let failed = total - passed
+    .Ok(GateSummaryReport {
+        ok: failed == 0,
+        total,
+        passed,
+        failed,
+        gates: move items,
+    })
+}
+
+pub fn format_summarize_text(r: GateSummaryReport) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("[bcomp summarize: ${r.passed}/${r.total} passed, ${r.failed} failed]\n")
+    for g in r.gates {
+        let tag = if g.passed { "PASS" } else { "FAIL" }
+        let meta: Vec<str> = []
+        if !g.passed { meta.push("exit ${g.exit_code}") }
+        if g.duration_ms > 0 { meta.push("${g.duration_ms}ms") }
+        let paren = if meta.is_empty() { "" } else { " (${std.text.join(meta, ", ")})" }
+        let detail = if !g.passed && !g.assertion.is_empty() {
+            " — ${g.assertion}"
+        } else if !g.verdict.is_empty() {
+            " — ${g.verdict}"
+        } else {
+            ""
+        }
+        out.push_str("  $tag  ${g.name}$paren$detail\n")
+        if !g.passed && !g.verdict.is_empty() && g.verdict != g.assertion {
+            out.push_str("        verdict: ${g.verdict}\n")
+        }
+        if !g.passed && !g.raw_path.is_empty() {
+            out.push_str("        raw: ${g.raw_path}\n")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+pub fn format_summarize_json(r: GateSummaryReport) -> str {
+    std.json.encode(r)
+}
+
+test "parse_gate_spec handles NAME:EXIT:FILE and NAME=FILE" {
+    let a = parse_gate_spec("test:1:/tmp/a.log")
+    assert a is .Ok(_)
+    let b = parse_gate_spec("lint:0")
+    assert b is .Ok(_)
+    let c = parse_gate_spec("check=/tmp/c.log")
+    assert c is .Ok(_)
+    assert parse_gate_spec("bad").is_err()
+    assert parse_gate_spec("check:abc").is_err()
+}
+
+test "summarize parses JSON array and formats parallel gate verdicts" {
+    let input = r#"[{"name":"check","exit_code":0,"duration_ms":110,"output":"ok: check\n"},{"name":"test","exit_code":1,"duration_ms":420,"output":"FAIL: auth\nAssertionError: 401 != 200\n1 failed, 10 passed\n"}]"#
+    provide { std.sys.Host } {
+        let rep = run_summarize(SummarizeOptions {}, std.bytes.of_str(input).view_of())
+        let .Ok(r) = rep else { assert false; return () }
+        assert !r.ok && r.total == 2 && r.passed == 1 && r.failed == 1
+        let txt = format_summarize_text(r)
+        assert txt.contains("[bcomp summarize: 1/2 passed, 1 failed]")
+        assert txt.contains("PASS  check")
+        assert txt.contains("FAIL  test")
+        assert txt.contains("AssertionError: 401 != 200")
+    }
+}

@@ -1892,7 +1892,7 @@ pub fn run_round3_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
 // Torture 13: `bcomp run` machine-output bypass and multi-token basename ranking
 // ============================================================================
 
-pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let work_dir = make_work_dir("t13-json-bypass")
     defer cleanup_dir(work_dir)
 
@@ -2011,7 +2011,7 @@ pub fn run_torture_13_json_and_porcelain_auto_bypass() -> TortureCaseResult need
 // Torture 14: Read-only TMPDIR / save-raw-dir silent degradation
 // ============================================================================
 
-pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } {
+pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
     let work_dir = make_work_dir("t14-ro-tmpdir")
     let ro_dir = std.path.join(work_dir, "ro-tmp")
     let _ = try { std.sys.Fs.make_dir_all(ro_dir)?; true } catch { std.sys.IoError { .. } => false }
@@ -2069,7 +2069,7 @@ pub fn run_torture_14_readonly_tmpdir_degradation() -> TortureCaseResult needs {
 // Torture 15: Bounded in-RAM capture cap + clean child pipe drain (no hang / no SIGPIPE)
 // ============================================================================
 
-pub fn run_torture_15_bounded_capture_cap_and_drain() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } {
+pub fn run_torture_15_bounded_capture_cap_and_drain() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
     let work_dir = make_work_dir("t15-capture-cap")
     defer cleanup_dir(work_dir)
 
@@ -2127,7 +2127,7 @@ priv fn verify_domain(mut detail: str, cmd: str, kind: str, fixture: (str, str),
     saved >= 60 && bcomp.filter.filter_kind_name(result.kind) == kind
 }
 
-pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let work = make_work_dir("t16")
     defer cleanup_dir(work)
     let detail = ""
@@ -2193,7 +2193,7 @@ pub fn run_torture_16_domains_sessions_slices() -> TortureCaseResult needs { std
         passed: vitest && ts && ci && docker && blood && tests && session && loose && wrote && slices && locked_ok && disabled }
 }
 
-pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let cases: Vec<TortureCaseResult> = Vec.new()
     cases.push(run_torture_13_json_and_porcelain_auto_bypass())
     cases.push(run_torture_14_readonly_tmpdir_degradation())
@@ -2204,10 +2204,14 @@ pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
     cases.push(run_torture_19_capture_and_frames())
     cases.push(run_torture_20_failure_priority())
     cases.push(run_torture_21_indexed_ci())
+    cases.push(run_torture_22_f61_exit_raw_expand_tiny())
+    cases.push(run_torture_23_f62_domains_v17())
+    cases.push(run_torture_24_f63_cwd_pulses_hints_sigint_summarize())
+    cases.push(run_torture_25_d11_cli_help_contract())
     build_torture_report(move cases)
 }
 
-pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     let cases: Vec<TortureCaseResult> = Vec.new()
     cases.push(run_torture_1_pipeline_boundary())
     cases.push(run_torture_2_silent_traps_and_0600())
@@ -2230,10 +2234,14 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_19_capture_and_frames())
     cases.push(run_torture_20_failure_priority())
     cases.push(run_torture_21_indexed_ci())
+    cases.push(run_torture_22_f61_exit_raw_expand_tiny())
+    cases.push(run_torture_23_f62_domains_v17())
+    cases.push(run_torture_24_f63_cwd_pulses_hints_sigint_summarize())
+    cases.push(run_torture_25_d11_cli_help_contract())
     build_torture_report(move cases)
 }
 
-pub fn run_torture_suite(mode: TortureSuiteMode) -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+pub fn run_torture_suite(mode: TortureSuiteMode) -> TortureReport needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     match mode {
         .Round1 => run_round1_torture_checks(),
         .Round2 => run_round2_torture_checks(),

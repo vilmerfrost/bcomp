@@ -1,0 +1,570 @@
+namespace bcomp.filter
+
+// v1.7.0 Domain upgrades (F62):
+// - Vitest/Jest slowest-test timing preservation & huge rendered DOM/HTML dump folding
+// - Lint delta summaries (new vs unchanged)
+// - `btest affected --explain` reason grouping
+// - Compact JSON/JSONL projection (`--project field1,nested.field2`)
+// - `blood check` / `blood lint` / `blood test` advice & diagnostic retention
+// - First failing assertion + final verdict guarantee
+
+// ============================================================================
+// HTML / Rendered DOM Dump Detection & Folding (Testing Library / Vitest / Jest)
+// ============================================================================
+
+priv fn is_html_dom_bytes(t: [u8]) -> bool {
+    if t.is_empty() { return false }
+    if begins(t, "Ignored nodes: comments") { return true }
+    if t[0] != 60u8 || t.len() < 3 { return false }
+    // Closing tag `</...>` or opening tag `<tag...>` with ASCII tag name
+    let idx = if t[1] == 47u8 { 2u64 } else { 1u64 }
+    if idx >= t.len() { return false }
+    let c = to_ascii_lower_byte(t[idx])
+    if !(c >= 97u8 && c <= 122u8) { return false }
+    // Reject angle-bracket placeholders like `<anonymous>` unless followed by space/attr/`>`
+    if begins(t, "<anonymous>") || begins(t, "<unknown>") || begins(t, "<frozen") { return false }
+    std.bytes.find_byte(t, idx, t.len(), 62u8) < t.len()
+        || begins(t, "<div") || begins(t, "<span") || begins(t, "<body") || begins(t, "<html")
+        || begins(t, "<button") || begins(t, "<input") || begins(t, "<form") || begins(t, "<section")
+        || begins(t, "<main") || begins(t, "<ul") || begins(t, "<li") || begins(t, "<table")
+        || begins(t, "<svg") || begins(t, "<header") || begins(t, "<footer") || begins(t, "<nav")
+}
+
+priv fn is_html_dom_line(line: str) -> bool {
+    let t = trimmed_bytes(line)
+    is_html_dom_bytes(t)
+}
+
+/// Fold runs of `>= 8` HTML/DOM lines into compact summaries carrying an `expand: D<k>` handle.
+priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lines.len()
+    let dom_idx: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !is_html_dom_line(lines[i]) {
+            out.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        let start = i
+        let bytes: u64 = 0
+        let buttons: u64 = 0
+        let inputs: u64 = 0
+        let forms: u64 = 0
+        let links: u64 = 0
+        let testids: u64 = 0
+        let errors: Vec<str> = []
+        while i < n && is_html_dom_line(lines[i]) {
+            let l = lines[i]
+            let lo = to_ascii_lower_str(l)
+            bytes += l.len() + 1
+            if lo.contains("<button") { buttons += 1 }
+            if lo.contains("<input") || lo.contains("<textarea") || lo.contains("<select") { inputs += 1 }
+            if lo.contains("<form") { forms += 1 }
+            if lo.contains("<a ") { links += 1 }
+            if lo.contains("data-testid=") { testids += 1 }
+            if is_critical_error_line(l) { errors.push(l.clone()) }
+            i += 1
+        }
+        let count = i - start
+        if count < 8 {
+            for k in start..i { out.push(lines[k].clone()) }
+            continue
+        }
+        dom_idx += 1
+        let anchor = safe_truncate_str(lines[start].trim(), 96)
+        let tags: Vec<str> = []
+        if buttons > 0 { tags.push("$buttons button${if buttons == 1 { "" } else { "s" }}") }
+        if inputs > 0 { tags.push("$inputs input${if inputs == 1 { "" } else { "s" }}") }
+        if forms > 0 { tags.push("$forms form${if forms == 1 { "" } else { "s" }}") }
+        if links > 0 { tags.push("$links link${if links == 1 { "" } else { "s" }}") }
+        if testids > 0 { tags.push("$testids testid${if testids == 1 { "" } else { "s" }}") }
+        let tag_info = if tags.is_empty() { "" } else { " | ${std.text.join(tags, ", ")}" }
+        out.push("  $anchor")
+        out.push("  [dom dump: folded $count HTML lines (${fmt_u64_commas(bytes)}B)$tag_info | expand: D$dom_idx]")
+        for e in errors { out.push(e.clone()) }
+    }
+    out
+}
+
+// ============================================================================
+// Vitest / Jest Timing Parser & Slowest-Test Preservation
+// ============================================================================
+
+/// Parse trailing Vitest/Jest duration (`1420ms`, `(850 ms)`, `1.25s`, `(2.3 s)`) into milliseconds.
+pub fn parse_test_duration_ms(line: str) -> Option<u64> {
+    let t = line.trim()
+    if t.is_empty() { return .None }
+    let end = t.len()
+    if t.byte(end - 1) == 41u8 { end -= 1 } // trailing ')'
+    while end > 0 && is_ascii_space(t.byte(end - 1)) { end -= 1 }
+    if end < 2 { return .None }
+    let is_ms = end >= 2 && t.byte(end - 2) == 109u8 && t.byte(end - 1) == 115u8
+    let is_s = !is_ms && t.byte(end - 1) == 115u8
+    if !is_ms && !is_s { return .None }
+    let num_end = if is_ms { end - 2 } else { end - 1 }
+    while num_end > 0 && is_ascii_space(t.byte(num_end - 1)) { num_end -= 1 }
+    if num_end == 0 || !is_ascii_digit(t.byte(num_end - 1)) { return .None }
+    let num_start = num_end
+    let dot_pos = num_end
+    while num_start > 0 {
+        let b = t.byte(num_start - 1)
+        if is_ascii_digit(b) {
+            num_start -= 1
+        } else if b == 46u8 && dot_pos == num_end {
+            dot_pos = num_start - 1
+            num_start -= 1
+        } else {
+            break
+        }
+    }
+    if num_start == num_end { return .None }
+    // Ensure a separator before the number (` `, `(`, `[`, `\t`)
+    if num_start > 0 {
+        let prev = t.byte(num_start - 1)
+        if prev != 32u8 && prev != 40u8 && prev != 91u8 && prev != 9u8 { return .None }
+    }
+    let whole_end = if dot_pos < num_end { dot_pos } else { num_end }
+    let whole = std.num.parse_u64(t[num_start..whole_end]) ?? 0u64
+    let frac_ms: u64 = 0
+    if dot_pos < num_end && dot_pos + 1 < num_end {
+        let frac_s = t[(dot_pos + 1)..num_end]
+        let fval = std.num.parse_u64(frac_s) ?? 0u64
+        if is_s {
+            if frac_s.len() == 1 { frac_ms = fval * 100 }
+            else if frac_s.len() == 2 { frac_ms = fval * 10 }
+            else {
+                let d3 = std.num.parse_u64(frac_s[0..3]) ?? 0u64
+                frac_ms = d3
+            }
+        }
+    }
+    if is_ms { .Some(whole) } else { .Some(whole * 1000 + frac_ms) }
+}
+
+priv fn is_vitest_timing_header(t: str) -> bool {
+    str_starts_with_ci(t, "slowest")
+        || t.starts_with("Duration ") || t.starts_with("Duration\t")
+        || t.starts_with("Time:") || t.starts_with("Test Files ")
+        || t.starts_with("Tests ") || t.starts_with("Test Suites:")
+        || t.starts_with("Snapshots:") || t.starts_with("Start at ")
+}
+
+priv const SLOW_TEST_THRESHOLD_MS: u64 = 500
+
+priv fn extract_slow_vitest_lines(raw: [u8]) -> Vec<(u64, str)> {
+    let slow: Vec<(u64, str)> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let start = pos
+        let end = std.bytes.next_line(raw, mut pos)
+        let row = trimmed_bytes(raw[start..end])
+        if !passed_row(row) { continue }
+        let line = bytes_to_lossy_str(raw[start..end])
+        if parse_test_duration_ms(line) is .Some(ms) && ms >= SLOW_TEST_THRESHOLD_MS {
+            slow.push((ms, line.trim()))
+        }
+    }
+    slow.sort_by(|a, b| if a.0 > b.0 { std.Ordering.Less } else if a.0 < b.0 { std.Ordering.Greater } else { a.1.cmp(b.1) })
+    let out: Vec<(u64, str)> = []
+    let cap = std.num.min(slow.len(), 5u64)
+    for i in 0u64..cap { out.push(slow[i].clone()) }
+    out
+}
+
+// ============================================================================
+// Blood Check / Lint / Test Advice Retention
+// ============================================================================
+
+pub fn is_blood_advice_or_diag(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() { return false }
+    t.starts_with("advice:") || t.starts_with("= advice:") || t.starts_with("advice[")
+        || t.contains(" advice lint[") || t.contains(" lint[")
+        || t.starts_with("warning[") || t.starts_with("warning:")
+        || t.starts_with("error[") || t.starts_with("error:")
+        || t.starts_with("note:") || t.starts_with("= note:")
+        || t.starts_with("help:") || t.starts_with("= help:")
+        || t.starts_with("hint:") || t.starts_with("= hint:")
+        || t.starts_with("--> ") || t.starts_with("|")
+        || t.starts_with("[lint]") || t.starts_with("[check]")
+        || t.starts_with("LIVE-FAIL") || t.starts_with("blood trap:") || t.starts_with("blood failure:")
+        || t.starts_with("ok: ") || t.starts_with("ok listed=")
+        || str_contains_ci(t, "lint findings")
+        || str_contains_ci(t, ": advice:") || str_contains_ci(t, ": advice ") || str_contains_ci(t, ": warning:")
+}
+
+// ============================================================================
+// Lint Delta Summaries (New vs Unchanged)
+// ============================================================================
+
+priv fn has_lint_delta_markers(lines: Vec<str>) -> bool {
+    let saw_new = false
+    let saw_old = false
+    for l in lines {
+        let lo = to_ascii_lower_str(l.trim())
+        if lo.starts_with("[new]") || lo.starts_with("new:") || lo.starts_with("+ ") || lo.contains(" [new]") || lo.contains("new finding") {
+            saw_new = true
+        }
+        if lo.starts_with("[unchanged]") || lo.starts_with("unchanged:") || lo.starts_with("[pre-existing]")
+            || lo.contains("pre-existing") || lo.contains(" [unchanged]") || lo.starts_with("= ") {
+            saw_old = true
+        }
+    }
+    saw_new || saw_old
+}
+
+priv fn is_lint_unchanged_line(line: str) -> bool {
+    let lo = to_ascii_lower_str(line.trim())
+    lo.starts_with("[unchanged]") || lo.starts_with("unchanged:")
+        || lo.starts_with("[pre-existing]") || lo.starts_with("pre-existing:")
+        || lo.contains(" [unchanged]") || lo.contains(" [pre-existing]")
+        || lo.starts_with("= ")
+}
+
+priv fn is_lint_new_line(line: str) -> bool {
+    let lo = to_ascii_lower_str(line.trim())
+    lo.starts_with("[new]") || lo.starts_with("new:")
+        || lo.contains(" [new]") || lo.starts_with("+ ")
+}
+
+pub fn compress_lint(lines: Vec<str>, max_lines: u64) -> str {
+    if has_lint_delta_markers(lines) {
+        let new_lines: Vec<str> = []
+        let unchanged = new_fold()
+        let summaries: Vec<str> = []
+        let new_count: u64 = 0
+        let in_unchanged = false
+        for l in lines {
+            let t = l.trim()
+            if t.is_empty() { in_unchanged = false; continue }
+            if is_summary_line(l) || str_contains_ci(t, "lint findings") {
+                in_unchanged = false
+                summaries.push(l.clone())
+                continue
+            }
+            if is_lint_unchanged_line(l) {
+                in_unchanged = true
+                fold_line(mut unchanged, l)
+                continue
+            }
+            if in_unchanged && is_diagnostic_continuation(l) && !is_lint_new_line(l) {
+                fold_line(mut unchanged, l)
+                continue
+            }
+            in_unchanged = false
+            if is_lint_new_line(l) || is_diagnostic_header(l) || is_critical_error_line(l) || is_blood_advice_or_diag(l) {
+                if is_lint_new_line(l) || is_diagnostic_header(l) { new_count += 1 }
+                new_lines.push(l.clone())
+            } else if new_lines.len() < max_lines {
+                new_lines.push(l.clone())
+            }
+        }
+        let out = std.bytes.Bytes.new()
+        out.push_str("[lint delta: $new_count new, ${unchanged.count} unchanged]\n")
+        for nl in new_lines { out.push_str("$nl\n") }
+        fold_end(mut unchanged, mut out, "", "unchanged lint lines omitted")
+        for s in summaries { out.push_str("$s\n") }
+        return out.to_str() ?? ""
+    }
+    compress_build(lines, max_lines)
+}
+
+// ============================================================================
+// `btest affected --explain` Reason Grouping
+// ============================================================================
+
+priv fn is_affected_reason_line(line: str) -> bool {
+    line.starts_with("  direct    ")
+        || line.starts_with("  indirect  ")
+        || line.starts_with("  fixture   ")
+        || line.starts_with("  input     ")
+        || line.starts_with("  dynamic   ")
+        || line.starts_with("  full run  ")
+        || line.starts_with("  outside   ")
+}
+
+pub fn looks_like_affected_output(cmd: str, text: str) -> bool {
+    let lo = to_ascii_lower_str(cmd)
+    if lo.contains("btest affected") || lo.contains(" affected ") || lo.ends_with(" affected") {
+        return true
+    }
+    text.contains("btest affected:")
+        || (text.contains("  indirect  ") && text.contains(" -> "))
+        || (text.contains("  fixture   ") && text.contains(".py"))
+        || text.contains("  full run  no way to a changed file")
+}
+
+/// Normalize a reason line so tests sharing the same root cause group together.
+priv fn normalize_affected_reason(line: str) -> str {
+    let t = line.trim()
+    // Strip per-test hop chain `: tests/foo.py -> ...` while keeping fixture note if present
+    if (try t.find(": ")) is .Ok(col) && t.contains(" -> ") {
+        let head = t[0..col].trim()
+        if (try t.find("; the test uses ")) is .Ok(semi) {
+            return "$head${t[semi..t.len()]}"
+        }
+        return head
+    }
+    t
+}
+
+pub fn compress_affected(lines: Vec<str>, max_lines: u64) -> str {
+    let headers: Vec<str> = []
+    let errors: Vec<str> = []
+    let reason_order: Vec<str> = []
+    let reason_pos: Map<str, u64> = Map.new()
+    let reason_tests: Vec<Vec<str>> = []
+    let ungrouped_tests: Vec<str> = []
+    let cur_test = ""
+    let cur_has_reason = false
+    let total_tests: u64 = 0
+
+    for line in lines {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if is_critical_error_line(line) {
+            errors.push(line.clone())
+            continue
+        }
+        if t.starts_with("btest affected:") {
+            headers.push(t.clone())
+            continue
+        }
+        if is_affected_reason_line(line) && !cur_test.is_empty() {
+            let key = normalize_affected_reason(line)
+            if !reason_pos.contains(key) {
+                reason_pos.insert(key.clone(), reason_tests.len())
+                reason_order.push(key.clone())
+                reason_tests.push([])
+            }
+            let idx = reason_pos.get(key) ?? 0u64
+            if !reason_tests[idx].contains(cur_test) {
+                reason_tests[idx].push(cur_test.clone())
+            }
+            cur_has_reason = true
+            continue
+        }
+        if !line.starts_with(" ") && !line.starts_with("\t") {
+            if !cur_test.is_empty() && !cur_has_reason {
+                ungrouped_tests.push(cur_test.clone())
+            }
+            cur_test = t.clone()
+            cur_has_reason = false
+            total_tests += 1
+        }
+    }
+    if !cur_test.is_empty() && !cur_has_reason {
+        ungrouped_tests.push(cur_test.clone())
+    }
+
+    if reason_order.is_empty() && ungrouped_tests.is_empty() {
+        return compress_generic(lines, max_lines)
+    }
+
+    let out = std.bytes.Bytes.new()
+    for h in headers { out.push_str("$h\n") }
+    if !reason_order.is_empty() {
+        out.push_str("[affected: $total_tests test${if total_tests == 1 { "" } else { "s" }} across ${reason_order.len()} reason${if reason_order.len() == 1 { "" } else { "s" }}]\n")
+        for i in 0u64..reason_order.len() {
+            let tests = reason_tests[i]
+            let cnt = tests.len()
+            out.push_str("  ${reason_order[i]} ($cnt test${if cnt == 1 { "" } else { "s" }}): ")
+            let show_n = if cnt <= 5 { cnt } else { 3u64 }
+            for j in 0u64..show_n {
+                if j > 0 { out.push_str(", ") }
+                out.push_str(tests[j])
+            }
+            if cnt > show_n {
+                out.push_str(" (+${cnt - show_n} more)")
+            }
+            out.push_byte(10u8)
+        }
+    }
+    if !ungrouped_tests.is_empty() {
+        if ungrouped_tests.len() <= 10 {
+            for p in ungrouped_tests { out.push_str("$p\n") }
+        } else {
+            emit_grouped_paths(mut out, "affected", ungrouped_tests)
+        }
+    }
+    for e in errors { out.push_str("$e\n") }
+    out.to_str() ?? ""
+}
+
+// ============================================================================
+// Compact JSON / JSONL Projection Mode (`--project field1,nested.field2`)
+// ============================================================================
+
+priv fn json_lookup_path(cur: std.json.Cursor, path: Vec<str>) -> Option<str> {
+    let cur_node = cur
+    for i in 0u64..path.len() {
+        let k = cur_node.kind() ?? std.json.Kind.Null
+        if !(k is .Object) { return .None }
+        let .Some(next) = (cur_node.opt_field(path[i]) ?? Option.None) else { return .None }
+        cur_node = next
+    }
+    let raw = try { cur_node.raw()? } catch { std.json.Bad { .. } => return .None }
+    .Some(bytes_to_lossy_str(raw))
+}
+
+priv fn project_json_object(cur: std.json.Cursor, paths: Vec<(str, Vec<str>)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8) // '{'
+    let first = true
+    for i in 0u64..paths.len() {
+        let (label, segs) = paths[i]
+        if json_lookup_path(cur, segs) is .Some(val) {
+            if !first { out.push_byte(44u8) }
+            first = false
+            out.push_str(std.json.encode(label))
+            out.push_byte(58u8)
+            out.push_str(val)
+        }
+    }
+    out.push_byte(125u8) // '}'
+    out.to_str() ?? "{}"
+}
+
+pub fn project_json_text(raw: [u8], fields_csv: str) -> Option<str> {
+    let specs: Vec<(str, Vec<str>)> = []
+    for part in fields_csv.split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let segs: Vec<str> = []
+        for s in p.split(".") {
+            let st = s.trim()
+            if !st.is_empty() { segs.push(st) }
+        }
+        if !segs.is_empty() { specs.push((p.clone(), move segs)) }
+    }
+    if specs.is_empty() { return .None }
+
+    let clean = strip_ansi_only(raw)
+    let text = bytes_to_lossy_str(clean.view_of()).trim()
+    if text.is_empty() { return .None }
+
+    // Try single JSON object or array first
+    let root = std.json.Cursor.new(std.bytes.of_str(text))
+    let rk_opt: Option<std.json.Kind> = try {
+        let k = root.kind()?
+        let probe = std.json.Cursor.new(std.bytes.of_str(text))
+        probe.skip_value()?
+        if probe.at_end() { .Some(k) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+
+    if rk_opt is .Some(rk) {
+        match rk {
+            .Object => return .Some("${project_json_object(root, specs)}\n"),
+            .Array => {
+                let out = std.bytes.Bytes.new()
+                out.push_byte(91u8) // '['
+                let arr = root
+                let first = true
+                while true {
+                    let ne: Option<std.json.Cursor> = arr.next_elem() ?? Option.None
+                    let .Some(el) = ne else { break }
+                    if !first { out.push_byte(44u8) }
+                    first = false
+                    if (el.kind() ?? std.json.Kind.Null) is .Object {
+                        out.push_str(project_json_object(el, specs))
+                    } else if (try el.raw()) is .Ok(rv) {
+                        out.push_bytes(rv)
+                    }
+                }
+                out.push_str("]\n")
+                return .Some(out.to_str() ?? "[]\n")
+            },
+            _ => {},
+        }
+    }
+
+    // Try JSONL / NDJSON stream
+    let out = std.bytes.Bytes.new()
+    let matched: u64 = 0
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let cur = std.json.Cursor.new(std.bytes.of_str(t))
+        if (cur.kind() ?? std.json.Kind.Null) is .Object {
+            out.push_str(project_json_object(cur, specs))
+            out.push_byte(10u8)
+            matched += 1
+        }
+    }
+    if matched > 0 { .Some(out.to_str() ?? "") } else { .None }
+}
+
+// ============================================================================
+// First Failing Assertion + Final Verdict Guarantee (F61)
+// ============================================================================
+
+pub fn is_assertion_line(line: str) -> bool {
+    let t = line.trim()
+    if t.is_empty() || passed_row(t) || skipped_row(t) { return false }
+    t.starts_with("E   assert") || t.starts_with("E   AssertionError")
+        || t.contains("AssertionError")
+        || str_contains_ci(t, "assertion failed")
+        || str_contains_ci(t, "assertion `")
+        || t.starts_with("expect(")
+        || t.starts_with("Expected:") || t.starts_with("expected:")
+        || t.starts_with("blood failure:") || t.starts_with("blood trap:")
+        || t.starts_with("panic:") || t.contains("panicked at")
+}
+
+pub fn first_assertion_and_verdict(text: str) -> (str, str) {
+    let assertion = ""
+    let verdict = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if assertion.is_empty() && is_assertion_line(t) {
+            assertion = t.clone()
+        }
+        if is_summary_line(t) || str_starts_with_ci(t, "FAILED ") || str_starts_with_ci(t, "exit code")
+            || str_starts_with_ci(t, "exit status") || t.starts_with("Tests  ") || t.starts_with("Test Files ") {
+            verdict = t.clone()
+        }
+    }
+    (assertion, verdict)
+}
+
+/// Guarantee that compressed output never dropped the first failing assertion or final verdict.
+pub fn ensure_assertion_and_verdict(raw_clean: str, move comp: str) -> str {
+    let (assertion, verdict) = first_assertion_and_verdict(raw_clean)
+    let need_a = !assertion.is_empty() && !comp.contains(assertion)
+    let need_v = !verdict.is_empty() && !comp.contains(verdict)
+    if !need_a && !need_v { return comp }
+    let out = std.bytes.Bytes.with_capacity(comp.len() + assertion.len() + verdict.len() + 32)
+    out.push_str(comp)
+    if out.len() > 0 && out.view_of()[out.len() - 1] != 10u8 { out.push_byte(10u8) }
+    if need_a { out.push_str("$assertion\n") }
+    if need_v { out.push_str("$verdict\n") }
+    out.to_str() ?? comp
+}
+
+test "parse_test_duration_ms parses ms and s timings" {
+    assert parse_test_duration_ms(" ✓ src/a.test.ts > slow (1420 ms)") == .Some(1420)
+    assert parse_test_duration_ms(" ✓ src/a.test.ts > slow 850ms") == .Some(850)
+    assert parse_test_duration_ms(" ✓ src/a.test.ts > slow (1.5 s)") == .Some(1500)
+    assert parse_test_duration_ms(" ✓ src/a.test.ts > fast (3 ms)") == .Some(3)
+    assert parse_test_duration_ms(" ✓ src/a.test.ts > no timing").is_none()
+}
+
+test "project_json_text projects object, array, and JSONL with nested paths" {
+    let obj = r#"{"id":7,"status":"err","extra":"drop","error":{"message":"boom","code":500}}"#
+    assert project_json_text(obj, "id,error.message") == .Some("{\"id\":7,\"error.message\":\"boom\"}\n")
+    let arr = r#"[{"id":1,"name":"a","blob":"xxx"},{"id":2,"name":"b","blob":"yyy"}]"#
+    assert project_json_text(arr, "id,name") == .Some("[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]\n")
+    let nd = "{\"id\":1,\"ok\":true,\"x\":9}\n{\"id\":2,\"ok\":false,\"x\":8}\n"
+    assert project_json_text(nd, "id,ok") == .Some("{\"id\":1,\"ok\":true}\n{\"id\":2,\"ok\":false}\n")
+}
+
+test "compress_affected groups tests by shared reason" {
+    let log = "btest affected: 6 of 10 test files, changes since main (1 changed file)\ntests/a/test_1.py\n  fixture   src/db.py (connect): tests/a/test_1.py -> tests/a/conftest.py -> src/db.py; the test uses conn\ntests/a/test_2.py\n  fixture   src/db.py (connect): tests/a/test_2.py -> tests/a/conftest.py -> src/db.py; the test uses conn\ntests/a/test_3.py\n  fixture   src/db.py (connect): tests/a/test_3.py -> tests/a/conftest.py -> src/db.py; the test uses conn\ntests/a/test_4.py\n  fixture   src/db.py (connect): tests/a/test_4.py -> tests/a/conftest.py -> src/db.py; the test uses conn\ntests/a/test_5.py\n  fixture   src/db.py (connect): tests/a/test_5.py -> tests/a/conftest.py -> src/db.py; the test uses conn\ntests/a/test_6.py\n  fixture   src/db.py (connect): tests/a/test_6.py -> tests/a/conftest.py -> src/db.py; the test uses conn\n"
+    let out = compress_affected(log.lines(), 80)
+    assert out.contains("[affected: 6 tests across 1 reason]")
+    assert out.contains("fixture   src/db.py (connect); the test uses conn (6 tests):")
+    assert out.contains("(+3 more)")
+}

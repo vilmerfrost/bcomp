@@ -67,7 +67,7 @@ pub fn run_torture_18_diagnostics() -> TortureCaseResult {
 
 // The wrapped fixture signals only its parent. A bounded loop also ends if
 // forwarding breaks, and the trap proves the final stderr flush was read.
-priv fn capture_probes(mut bad: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+priv fn capture_probes(mut bad: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     for (sig, code) in [("INT", 130u8), ("TERM", 143u8)] {
         let script = "trap 'echo forwarded >&2; exit 0' $sig; echo 'FAIL before'; kill -$sig \"$$PPID\"; for i in 1 2 3 4; do sleep 0.1; done"
         let res = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
@@ -87,7 +87,7 @@ priv fn capture_probes(mut bad: Vec<str>) needs { std.sys.Fs, std.sys.Env, std.s
     }
 }
 
-pub fn run_torture_19_capture_and_frames() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Signals } {
+pub fn run_torture_19_capture_and_frames() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
     let bad: Vec<str> = []
     capture_probes(mut bad)
     let work = make_work_dir("frames")
@@ -118,7 +118,7 @@ pub fn run_torture_19_capture_and_frames() -> TortureCaseResult needs { std.sys.
 }
 
 test "interrupts flush the captured streams and background pipes stop draining" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.sys.ProcSys } {
         let bad: Vec<str> = []
         capture_probes(mut bad)
         assert bad.is_empty()

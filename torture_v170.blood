@@ -1,0 +1,387 @@
+namespace bcomp.torture
+
+// Torture #22–#25: v1.7.0 features (F61, F62, F63, P11, U03, D11).
+
+pub fn run_torture_22_f61_exit_raw_expand_tiny() -> TortureCaseResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let work = make_work_dir("t22")
+    defer cleanup_dir(work)
+    let bad: Vec<str> = []
+
+    // 1. Exact producer exit codes (0, 1, 7, 42) preserved across compressed & tiny runs.
+    for code in [0u8, 1u8, 7u8, 42u8] {
+        let r = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+            program: "/bin/sh",
+            args: ["-c", "echo line_ok; exit $code"],
+            save_raw_dir: work.clone(),
+            pulse_secs: 0,
+        }, false)
+        if r.exit_code != code { bad.push("exit $code got ${r.exit_code}") }
+    }
+
+    // 2. P11 tiny pass-through: <= 8 lines and <= 512 bytes, clean exit 0 -> zero [bcomp:] framing,
+    //    no raw file created, AND secrets are STILL redacted!
+    let tiny = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "echo 'PASS: test_1'; echo 'PASS: test_2'; echo 'PASS: test_3'; echo 'API_KEY=tiny_secret_999'"],
+        save_raw_dir: work.clone(),
+        pulse_secs: 0,
+    }, false)
+    let tiny_out = std.text.from_utf8_lossy(tiny.stdout.view_of())
+    if tiny.exit_code != 0 || !tiny.raw_path.is_empty() || tiny_out.contains("[bcomp:")
+        || tiny_out.contains("[test:") || tiny_out.contains("tiny_secret_999")
+        || !tiny_out.contains("API_KEY=[REDACTED]") {
+        bad.push("tiny passthrough")
+    }
+
+    // 3. Raw retrieval (`read_raw_capture`) + session-qualified `expand F1@<run>` + ANSI stripping
+    //    preserving CRLF!
+    let ansi_script = "i=0; while [ $$i -lt 40 ]; do printf 'PASS: ok_%d\\n' $$i; i=$$((i+1)); done; printf '\\033[31mFAIL: auth_flow\\033[0m\\r\\n\\033[1mAssertionError: expected 200 != 401\\033[0m\\r\\n1 failed, 40 passed\\n'; exit 1"
+    let run1 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", ansi_script.clone()],
+        save_raw_dir: work.clone(),
+        pulse_secs: 0,
+    }, false)
+    let out1 = std.text.from_utf8_lossy(run1.stdout.view_of())
+    let rid1 = bcomp.filter.extract_run_id(run1.raw_path)
+    if run1.exit_code != 1 || rid1.is_empty() || !out1.contains("| run: $rid1 |")
+        || !out1.contains("AssertionError: expected 200 != 401") || !out1.contains("1 failed, 40 passed")
+        || out1.contains("\x1b[") {
+        bad.push("run1 footer/assertion/ansi")
+    }
+    let raw_bytes = bcomp.filter.read_raw_capture(rid1, work, true) ?? []
+    let raw_text = std.text.from_utf8_lossy(raw_bytes.view_of())
+    if !raw_text.contains("PASS: ok_0") || !raw_text.contains("FAIL: auth_flow") || raw_text.contains("\x1b[") {
+        bad.push("raw <run-id>")
+    }
+    let exp_bytes = bcomp.filter.expand_failure_opts("F1@$rid1", "", work, true) ?? []
+    let exp_text = std.text.from_utf8_lossy(exp_bytes.view_of())
+    if !exp_text.contains("FAIL: auth_flow\r\n") || !exp_text.contains("AssertionError: expected 200 != 401\r\n")
+        || exp_text.contains("\x1b[") {
+        bad.push("expand F1@run ANSI+CRLF")
+    }
+
+    // 4. Session-qualified expand (`F1@<session>`) works across --session runs.
+    let sid = "sess_${std.sys.Process.pid()}_${std.sys.Clock.now()}"
+    let snap = std.path.join(std.path.join(std.sys.temp_dir(), "bcomp-sessions"), "$sid.json")
+    defer { let _ = try { std.sys.Fs.remove(snap)?; true } catch { std.sys.IoError { .. } => false } }
+    let srun = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", ansi_script],
+        save_raw_dir: work.clone(),
+        session: sid.clone(),
+        pulse_secs: 0,
+    }, false)
+    let sexp = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1@$sid", "", work, true) ?? []).view_of())
+    if srun.exit_code != 1 || !sexp.contains("FAIL: auth_flow") {
+        bad.push("expand F1@session")
+    }
+
+    // 5. First failing assertion + final verdict survive even under `--max-lines 2`.
+    let noisy = "filler step line\n".repeat(100)
+    let log = "${noisy}expect(status).toBe(200)\n${noisy}Tests: 1 failed, 100 passed\n"
+    let tight = out_text_of(bcomp.filter.filter_in_memory(std.bytes.of_str(log).view_of(),
+        bcomp.filter.FilterOptions { kind: .Test, max_lines: 2, save_raw: false }))
+    if !tight.contains("expect(status).toBe(200)") || !tight.contains("Tests: 1 failed, 100 passed") {
+        bad.push("assertion+verdict survival")
+    }
+
+    TortureCaseResult {
+        id: 22,
+        name: "f61_exit_raw_expand_tiny",
+        passed: bad.is_empty(),
+        detail: if bad.is_empty() {
+            "exact exits, tiny pass-through with redaction, raw <run-id>, F1@run/session, CRLF-safe ANSI strip, first assertion + verdict"
+        } else { std.text.join(bad, ", ") },
+    }
+}
+
+pub fn run_torture_23_f62_domains_v17() -> TortureCaseResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let work = make_work_dir("t23")
+    defer cleanup_dir(work)
+    let bad: Vec<str> = []
+
+    // 1. Vitest/Jest: preserve slowest-test timing lines AND fold huge rendered DOM dump with `D1` expand handle!
+    let vitest = ""
+    for i in 0u64..40u64 { vitest.push(" ✓ src/fast.test.ts > fast_$i (3 ms)\n") }
+    vitest.push(" ✓ src/db.test.ts > slow_migration (1840 ms)\n")
+    vitest.push(" ✓ src/api.test.ts > slow_upload 920ms\n")
+    vitest.push(" FAIL  src/form.test.tsx > submits payment\n")
+    vitest.push("TestingLibraryElementError: Unable to find an accessible element with the role \"button\"\n")
+    vitest.push("Ignored nodes: comments, script, style\n")
+    vitest.push("<body>\n  <div>\n    <form data-testid=\"pay\">\n")
+    for i in 0u64..40u64 { vitest.push("      <div class=\"row_$i\"><span>Item $i</span></div>\n") }
+    vitest.push("      <button type=\"submit\">Pay</button>\n      <input name=\"card\" />\n    </form>\n  </div>\n</body>\n")
+    vitest.push("AssertionError: expected button to exist\n")
+    vitest.push("Tests  1 failed | 42 passed (43)\n")
+    let vres = bcomp.filter.filter_bytes(std.bytes.of_str(vitest).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw_dir: work.clone(),
+        boundary: .ToolResult,
+    })
+    let vout = out_text_of(vres)
+    if !vout.contains("slow_migration (1840 ms)") || !vout.contains("slow_upload 920ms") {
+        bad.push("vitest slowest tests")
+    }
+    if !vout.contains("[dom dump: folded ") || !vout.contains("expand: D1]") || vout.contains("Item 25") {
+        bad.push("vitest DOM folding")
+    }
+    let d1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", vres.raw_path, "", true) ?? []).view_of())
+    if !d1.contains("<body>") || !d1.contains("Item 25") || !d1.contains("<button type=\"submit\">Pay</button>") {
+        bad.push("expand D1 DOM dump")
+    }
+
+    // 2. Lint delta summaries (new vs unchanged)
+    let lint_log = "[new] src/auth.ts:14:5 error: no-unsafe-any\n[new] src/auth.ts:28:1 warning: prefer-const\n"
+    for i in 0u64..20u64 { lint_log.push("[unchanged] src/legacy_$i.ts:10:1 warning: no-console\n") }
+    lint_log.push("22 lint findings (2 new, 20 unchanged)\n")
+    let lres = bcomp.filter.filter_in_memory(std.bytes.of_str(lint_log).view_of(), bcomp.filter.FilterOptions {
+        kind: .Lint,
+        save_raw: false,
+    })
+    let lout = out_text_of(lres)
+    if !lout.contains("[lint delta: 2 new, 20 unchanged]") || !lout.contains("no-unsafe-any")
+        || !lout.contains("prefer-const") || lout.contains("legacy_10") {
+        bad.push("lint delta")
+    }
+
+    // 3. `btest affected --explain` reason grouping
+    let aff = "btest affected: 12 of 40 test files, changes since main (1 changed file)\n"
+    for i in 0u64..12u64 {
+        aff.push("tests/pkg/test_m$i.py\n  fixture   src/db.py (connect): tests/pkg/test_m$i.py -> tests/pkg/conftest.py -> src/db.py; the test uses conn\n")
+    }
+    let ares = bcomp.filter.filter_in_memory(std.bytes.of_str(aff).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "btest affected --changed-from main --explain",
+        save_raw: false,
+    })
+    let aout = out_text_of(ares)
+    if !(ares.kind is .Affected) || !aout.contains("[affected: 12 tests across 1 reason]")
+        || !aout.contains("(12 tests):") || !aout.contains("(+9 more)") {
+        bad.push("affected grouping")
+    }
+
+    // 4. Compact JSON projection (`--project`)
+    let json_in = r#"[{"id":1,"status":"ok","error":{"msg":"none"},"blob":"xxxxxxxxxxxx"},{"id":2,"status":"fail","error":{"msg":"timeout"},"blob":"yyyyyyyyyyyy"}]"#
+    let pres = bcomp.filter.filter_in_memory(std.bytes.of_str(json_in).view_of(), bcomp.filter.FilterOptions {
+        project: "id,status,error.msg",
+        save_raw: false,
+    })
+    let pout = out_text_of(pres)
+    if pout != "[{\"id\":1,\"status\":\"ok\",\"error.msg\":\"none\"},{\"id\":2,\"status\":\"fail\",\"error.msg\":\"timeout\"}]\n" {
+        bad.push("json project")
+    }
+
+    // 5. `blood lint` advice lines (both `advice:` and real `advice lint[...]` format) NEVER dropped
+    let blint = ""
+    for i in 0u64..30u64 { blint.push("Checking module app.mod_$i\n") }
+    blint.push("src/app.blood:120:1: advice lint[manual_for_else] (app.big): use for ... else | fix: write for ... else\n")
+    blint.push("warning[W001]: oversized function\n  --> src/app.blood:120:1\n  120 | pub fn big() {\n  advice: split helpers so cold --release builds stay fast\n  note: currently 490 lines\n2 lint findings\n")
+    let bres = bcomp.filter.filter_in_memory(std.bytes.of_str(blint).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "blood lint",
+        max_lines: 1,
+        save_raw: false,
+    })
+    let bout = out_text_of(bres)
+    if !(bres.kind is .Blood) || !bout.contains("advice lint[manual_for_else]")
+        || !bout.contains("warning[W001]: oversized function")
+        || !bout.contains("advice: split helpers so cold --release builds stay fast")
+        || !bout.contains("2 lint findings") {
+        bad.push("blood lint advice")
+    }
+
+    TortureCaseResult {
+        id: 23,
+        name: "f62_domains_v17",
+        passed: bad.is_empty(),
+        detail: if bad.is_empty() {
+            "Vitest slowest + DOM D1 fold, lint delta, btest affected grouping, JSON --project, blood lint advice retention"
+        } else { std.text.join(bad, ", ") },
+    }
+}
+
+pub fn run_torture_24_f63_cwd_pulses_hints_sigint_summarize() -> TortureCaseResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let work = make_work_dir("t24")
+    defer cleanup_dir(work)
+    let bad: Vec<str> = []
+
+    // 1. `--cwd <dir>` runs child in `<dir>`
+    let sub = std.path.join(work, "subproj")
+    let _ = try { std.sys.Fs.make_dir_all(sub)?; true } catch { std.sys.IoError { .. } => false }
+    let cwd_res = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/pwd",
+        cwd: sub.clone(),
+        save_raw_dir: work.clone(),
+        pulse_secs: 0,
+    }, false)
+    let cwd_out = std.text.from_utf8_lossy(cwd_res.stdout.view_of()).trim()
+    if cwd_res.exit_code != 0 || !cwd_out.ends_with("/subproj") {
+        bad.push("--cwd ($cwd_out)")
+    }
+
+    // 2. Non-executable `.py` script gives exit 126 + `python3` hint
+    let py = std.path.join(work, "hello.py")
+    let _ = try { std.sys.write_text(py, "print('hi')\n")?; true } catch { std.sys.IoError { .. } => false }
+    let deny_res = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: py.clone(),
+        save_raw_dir: work.clone(),
+        pulse_secs: 0,
+    }, false)
+    if deny_res.exit_code != 126 || !deny_res.spawn_error.contains("python3") {
+        bad.push("non-exec .py hint (${deny_res.exit_code})")
+    }
+
+    // 3. Stderr liveness pulses (`--pulse-secs 1`): in-process count + real subprocess stderr-only proof
+    let pulse_inproc = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "sleep 1.2; echo PULSE_OK"],
+        save_raw_dir: work.clone(),
+        pulse_secs: 1,
+    }, false)
+    let pin_out = std.text.from_utf8_lossy(pulse_inproc.stdout.view_of()).trim()
+    if pulse_inproc.exit_code != 0 || pulse_inproc.pulses_emitted == 0 || pin_out != "PULSE_OK" {
+        bad.push("inproc pulse (code=${pulse_inproc.exit_code} pulses=${pulse_inproc.pulses_emitted} out='$pin_out')")
+    }
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let pcmd = std.sys.command(self_bin)
+        pcmd.args = ["run", "--pulse-secs", "1", "--", "/bin/sh", "-c", "sleep 1.2; echo PULSE_OK"]
+        pcmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(pcmd)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout.trim() != "PULSE_OK" || !po.stderr.contains("[bcomp: running") {
+                bad.push("stderr pulse (code=$code out='${po.stdout.trim()}' err='${po.stderr.trim()}')")
+            }
+        } else {
+            bad.push("pulse subprocess failed")
+        }
+    }
+
+    // 4. Clean SIGINT propagation to child process group (reaps foreground grandchild & flushes partial output, exit 130)
+    let pid_file = std.path.join(work, "grandchild.pid")
+    let sig_script = "trap 'echo partial_err >&2; exit 0' INT; echo 'partial_out'; (sleep 0.15; kill -INT \"$$PPID\") & /bin/sh -c 'echo $$$$ > \"$$1\"; exec sleep 30' _ \"$pid_file\""
+    let sig_res = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", sig_script],
+        save_raw_dir: work.clone(),
+        pulse_secs: 0,
+    }, false)
+    let sig_out = std.text.from_utf8_lossy(sig_res.stdout.view_of())
+    let sig_err = std.text.from_utf8_lossy(sig_res.stderr.view_of())
+    if sig_res.exit_code != 130 || !sig_out.contains("partial_out") || !sig_err.contains("partial_err") {
+        bad.push("sigint pgroup (code=${sig_res.exit_code})")
+    }
+    // Verify grandchild was signalled and is gone (poll up to 300ms for kernel reap)
+    let gpid_opt: Option<str> = try std.sys.Fs.read_text(pid_file)
+    let gpid_s = (gpid_opt ?? "").trim()
+    let gpid_parsed: Option<u64> = try std.num.parse_u64(gpid_s)
+    if gpid_parsed is .Some(gpid) && gpid > 0 {
+        let alive = for _ in 0u64..15u64 {
+            if (try { std.sys.Process.kill(gpid, 0)?; true }) is .Err(_) {
+                break false
+            }
+            std.sys.Clock.sleep(std.time.millis(20))
+        } else { true }
+        if alive {
+            let _ = try { std.sys.Process.kill(gpid, 9)?; true } catch { std.os.Errno { .. } => false }
+            bad.push("grandchild leaked")
+        }
+    }
+
+    // 5. `bcomp summarize` formats parallel gates (text + JSON)
+    let f_ok = std.path.join(work, "check.log")
+    let f_fail = std.path.join(work, "test.log")
+    let _ = try { std.sys.write_text(f_ok, "ok: check\n")?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(f_fail, "FAIL: login\nAssertionError: 401 != 200\n1 failed, 9 passed\n")?; true } catch { std.sys.IoError { .. } => false }
+    let g1 = bcomp.filter.parse_gate_spec("check:0:$f_ok")
+    let g2 = bcomp.filter.parse_gate_spec("test:1:$f_fail")
+    match (g1, g2) {
+        (.Ok(s1), .Ok(s2)) => {
+            match bcomp.filter.run_summarize(bcomp.filter.SummarizeOptions { gates: [s1, s2] }, []) {
+                .Ok(rep) => {
+                    let txt = bcomp.filter.format_summarize_text(rep)
+                    let js = bcomp.filter.format_summarize_json(rep)
+                    if rep.ok || rep.passed != 1 || rep.failed != 1
+                        || !txt.contains("PASS  check") || !txt.contains("FAIL  test")
+                        || !txt.contains("AssertionError: 401 != 200")
+                        || !bcomp.filter.is_valid_json_stdout(std.bytes.of_str(js).view_of()) {
+                        bad.push("summarize output")
+                    }
+                },
+                .Err(e) => bad.push("summarize err: $e"),
+            }
+        },
+        _ => bad.push("gate spec parse"),
+    }
+
+    TortureCaseResult {
+        id: 24,
+        name: "f63_cwd_pulses_hints_sigint_summarize",
+        passed: bad.is_empty(),
+        detail: if bad.is_empty() {
+            "--cwd, non-exec .py hint, stderr-only pulses, SIGINT child pgroup reap + exit 130, summarize"
+        } else { std.text.join(bad, ", ") },
+    }
+}
+
+pub fn run_torture_25_d11_cli_help_contract() -> TortureCaseResult {
+    let bad: Vec<str> = []
+    let top = bcomp.usage_text()
+    for word in ["run", "filter", "pack", "expand", "raw", "summarize", "torture-check", "F1@run"] {
+        if !top.contains(word) { bad.push("top help missing $word") }
+    }
+    let run_h = bcomp.command_help("run")
+    for flag in ["--raw", "--verbatim", "--max-lines", "--cwd", "--pulse-secs", "--project", "--strip-ansi", "<=8 lines"] {
+        if !run_h.contains(flag) { bad.push("run help missing $flag") }
+    }
+    let exp_h = bcomp.command_help("expand")
+    for word in ["F1@run", "--raw-log", "--raw-dir", "--strip-ansi"] {
+        if !exp_h.contains(word) { bad.push("expand help missing $word") }
+    }
+    let raw_h = bcomp.command_help("raw")
+    for word in ["RUN_ID", "--raw-dir", "--strip-ansi"] {
+        if !raw_h.contains(word) { bad.push("raw help missing $word") }
+    }
+    let sum_h = bcomp.command_help("summarize")
+    for word in ["--gate", "--json"] {
+        if !sum_h.contains(word) { bad.push("summarize help missing $word") }
+    }
+    let tc_h = bcomp.command_help("torture-check")
+    if !tc_h.contains("25") { bad.push("torture-check help missing 25") }
+
+    // Empty run command exits 2 via parse_cli_args
+    if !(bcomp.parse_cli_args(["run", "--"]) is .Error { .. }) { bad.push("empty run --") }
+    if !(bcomp.parse_cli_args(["run", "--", ""]) is .Error { .. }) { bad.push("empty run string") }
+    if !(bcomp.parse_cli_args(["expand", "F1@r1", "--raw-log", "/tmp/bcomp-a.log"]) is .Error { .. }) {
+        bad.push("conflicting expand @run + --raw-log")
+    }
+
+    TortureCaseResult {
+        id: 25,
+        name: "d11_cli_help_contract",
+        passed: bad.is_empty(),
+        detail: if bad.is_empty() {
+            "top + subcommand --help accurate for run/expand/raw/summarize/torture-check and usage errors"
+        } else { std.text.join(bad, ", ") },
+    }
+}
+
+test "v1.7.0 torture checks 22-25 pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let r22 = run_torture_22_f61_exit_raw_expand_tiny()
+        let r23 = run_torture_23_f62_domains_v17()
+        let r24 = run_torture_24_f63_cwd_pulses_hints_sigint_summarize()
+        let r25 = run_torture_25_d11_cli_help_contract()
+        if !r22.passed { dbg(r22.detail) }
+        if !r23.passed { dbg(r23.detail) }
+        if !r24.passed { dbg(r24.detail) }
+        if !r25.passed { dbg(r25.detail) }
+        assert r22.passed && r23.passed && r24.passed && r25.passed
+    }
+}

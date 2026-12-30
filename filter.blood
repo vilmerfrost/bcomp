@@ -6,6 +6,9 @@ namespace bcomp.filter
 pub const DEFAULT_THRESHOLD_BYTES: u64 = 600
 pub const DEFAULT_MAX_LINES: u64 = 80
 pub const DEFAULT_MAX_CAPTURE_BYTES: u64 = 33554432 // 32 MiB per stream
+pub const TINY_PASSTHROUGH_MAX_LINES: u64 = 8
+pub const TINY_PASSTHROUGH_MAX_BYTES: u64 = 512
+pub const DEFAULT_PULSE_SECS: u64 = 15
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum FilterKind {
@@ -22,6 +25,8 @@ pub enum FilterKind {
     Ci,
     Docker,
     Blood,
+    Lint,
+    Affected,
     Generic,
 }
 
@@ -40,6 +45,8 @@ pub fn filter_kind_name(k: FilterKind) -> str {
         .Ci => "ci",
         .Docker => "docker",
         .Blood => "blood",
+        .Lint => "lint",
+        .Affected => "affected",
         .Generic => "generic",
     }
 }
@@ -50,6 +57,8 @@ pub fn parse_filter_kind(s: str) -> Option<FilterKind> {
     if s == "ci" { return .Some(.Ci) }
     if s == "docker" || s == "psql" { return .Some(.Docker) }
     if s == "blood" { return .Some(.Blood) }
+    if s == "lint" || s == "blint" { return .Some(.Lint) }
+    if s == "affected" { return .Some(.Affected) }
     if s == "auto" {
         .Some(.Auto)
     } else if s == "test" {
@@ -134,6 +143,10 @@ pub struct FilterOptions {
     pub as_json: bool = false,
     pub capture_drained_bytes: u64 = 0,
     pub capture_omitted_bytes: u64 = 0,
+    pub project: str = "",
+    pub strip_ansi: bool = true,
+    pub force_compress: bool = false,
+    pub run_tag: str = "",
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -210,6 +223,10 @@ pub struct RunOptions {
     pub force_compress: bool = false,
     pub session: str = "",
     pub max_capture_bytes: u64 = 0,
+    pub cwd: str = "",
+    pub pulse_secs: u64 = DEFAULT_PULSE_SECS,
+    pub project: str = "",
+    pub strip_ansi: bool = true,
 }
 
 @derive(std.Json, std.Eq, std.Show)
@@ -615,9 +632,12 @@ priv fn is_diagnostic_continuation(line: str) -> bool {
         || t.starts_with("|")
         || t.starts_with("= note:")
         || t.starts_with("= help:")
+        || t.starts_with("= advice:")
         || t.starts_with("note:")
         || t.starts_with("help:")
         || t.starts_with("hint:")
+        || t.starts_with("advice:")
+        || t.starts_with("advice[")
         || (has_file_line_col_pattern(t) && str_contains_ci(t, ": note:"))
         || t.starts_with("File \"")
         || t.starts_with("at ")
@@ -2097,6 +2117,7 @@ priv fn build_header(lines: Vec<str>, i: u64) -> bool {
 }
 
 priv fn compress_build(lines: Vec<str>, max_lines: u64) -> str {
+    if has_lint_delta_markers(lines) { return compress_lint(lines, max_lines) }
     let n = lines.len()
     let chatter = new_fold()
     let omitted = new_fold()
@@ -3617,6 +3638,11 @@ priv fn format_footer(
     out.push_str(fmt_pct_tenths(saved_x10))
     out.push_str("%)")
     if !raw_path.is_empty() {
+        let rid = extract_run_id(raw_path)
+        if !rid.is_empty() {
+            out.push_str(" | run: ")
+            out.push_str(rid)
+        }
         out.push_str(" | compressed (0600) | raw: ")
         out.push_str(raw_path)
     }
@@ -4599,6 +4625,20 @@ priv fn finalize_non_verbatim(
     }
 }
 
+priv fn has_any_critical_line(raw: [u8]) -> bool {
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let start = pos
+        let end = std.bytes.next_line(raw, mut pos)
+        if critical_bytes(trimmed_bytes(raw[start..end])) { return true }
+    }
+    false
+}
+
+pub fn is_tiny_clean_output(raw: [u8]) -> bool {
+    raw.len() <= TINY_PASSTHROUGH_MAX_BYTES && count_bytes_lines(raw) <= TINY_PASSTHROUGH_MAX_LINES
+}
+
 pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     let raw_len = raw.len()
     let raw_tok = est_tokens(raw_len)
@@ -4617,6 +4657,26 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
             out_tokens: raw_tok,
             raw_path: "",
         }
+    }
+
+    // Explicit JSON/JSONL field projection (`--project field1,nested.field2`)
+    if !opts.project.is_empty() {
+        if project_json_text(raw, opts.project) is .Some(proj) {
+            let pbytes = std.bytes.of_str(proj)
+            return finalize_non_verbatim(pbytes.view_of(), .Json, true, raw_len, raw_tok)
+        }
+    }
+
+    // P11: Tiny clean output pass-through (<= 8 lines and <= 512 bytes, no critical errors)
+    // skips compression framing noise while still redacting secrets.
+    if !opts.force_compress && opts.threshold_bytes == DEFAULT_THRESHOLD_BYTES
+        && is_tiny_clean_output(raw) && !has_any_critical_line(raw)
+        && !(opts.kind is .Affected || opts.kind is .Lint)
+    {
+        let detected = if opts.kind is .Auto {
+            if classify_from_cmd(opts.cmd_hint) is .Some(ck) { ck } else { FilterKind.Generic }
+        } else { opts.kind }
+        return finalize_non_verbatim(raw, detected, false, raw_len, raw_tok)
     }
 
     // Keep the short-output fast path for general-purpose filters.
@@ -4708,7 +4768,7 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     }
 
     let inner_compressed = match kind {
-        .Tsc | .Ci | .Docker | .Blood => compress_domain(kind, lines, max_lines),
+        .Tsc | .Ci | .Docker | .Blood | .Lint | .Affected => compress_domain(kind, lines, max_lines),
         .Test | .Vitest => compact_runner(clean_bytes.view_of(), kind, max_lines, eff_cmd_hint),
         .Git => compress_git(lines, max_lines, eff_cmd_hint),
         .Build => compress_build(lines, max_lines),
@@ -4718,6 +4778,12 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         .Mcp => compress_mcp(clean_str, lines, max_lines),
         .Generic => compress_generic(lines, max_lines),
         .Auto => compress_generic(lines, max_lines),
+    }
+
+    if has_any_critical_line(clean_bytes.view_of())
+        && !(kind is .Json || kind is .Snapshot || kind is .Search || kind is .Mcp || kind is .Affected)
+    {
+        inner_compressed = ensure_assertion_and_verdict(clean_str, move inner_compressed)
     }
 
     let compressed_str = if env.unwrapped {
@@ -4754,6 +4820,16 @@ priv fn save_raw_output(
     kind: FilterKind,
     mut failures: FailureScan,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    save_raw_output_tagged(raw, save_dir, kind, "", mut failures)
+}
+
+priv fn save_raw_output_tagged(
+    raw: [u8],
+    save_dir: str,
+    kind: FilterKind,
+    run_tag: str,
+    mut failures: FailureScan,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let dir = if !save_dir.is_empty() {
         save_dir.clone()
     } else {
@@ -4774,7 +4850,8 @@ priv fn save_raw_output(
     let wall_ns = std.sys.Clock.wall().ns
     let mono_ns = std.sys.Clock.now()
     let pid = std.sys.Process.pid()
-    let fname = "bcomp-${filter_kind_name(kind)}-${wall_ns}-${pid}-${mono_ns}.log"
+    let tag = generate_run_tag(run_tag, wall_ns, pid, mono_ns)
+    let fname = "bcomp-${filter_kind_name(kind)}-${wall_ns}-${pid}-${mono_ns}-${tag}.log"
     let full = std.path.join(dir, fname)
     // Create atomically with strict 0600 permissions (384u32) and enforce via fchmod (immune to umask)
     let wrote = try {
@@ -4824,7 +4901,7 @@ priv fn save_raw_output(
             std.sys.IoError { .. } => false
         }
         finish_suite(mut failures)
-        if !failures.rows.is_empty() && !write_index(full, failures) { return "" }
+        if (!failures.rows.is_empty() || !failures.dom_ranges.is_empty()) && !write_index(full, failures) { return "" }
         full
     } else {
         ""
@@ -4883,7 +4960,7 @@ pub fn filter_bytes(
 
     let failures = FailureScan {}
     let raw_path = if opts.save_raw {
-        save_raw_output(raw, opts.save_raw_dir, res.kind, mut failures)
+        save_raw_output_tagged(raw, opts.save_raw_dir, res.kind, opts.run_tag, mut failures)
     } else {
         ""
     }
@@ -5152,12 +5229,27 @@ pub struct WrappedRunResult {
     pub stderr_omitted_bytes: u64,
     pub raw_path: str,
     pub spawn_error: str,
+    pub pulses_emitted: u64 = 0,
 }
 
 priv struct CapturedChildOutput {
     pub status: std.sys.Exit,
     pub stdout: BoundedStreamCapture,
     pub stderr: BoundedStreamCapture,
+    pub pulses_emitted: u64 = 0,
+}
+
+priv fn signal_child_group(pid: u32, number: i32) needs { std.sys.Process, std.sys.ProcSys } {
+    if !(std.os.target() is .Windows || std.os.target() is .Wasm) {
+        let pgid = -(pid.to_i32())
+        if pgid < 0 && std.sys.ProcSys.kill(pgid, number) == 0 {
+            return
+        }
+    }
+    let _ = try {
+        std.sys.Process.kill(pid.to_u64(), number)?
+        true
+    } catch { std.os.Errno { .. } => false }
 }
 // Poll both pipes without blocking signal delivery, even if one is already at EOF.
 priv fn drain_stream(mut child: std.sys.IoChild, stdout: bool, mut open: bool,
@@ -5182,23 +5274,33 @@ priv fn drain_stream(mut child: std.sys.IoChild, stdout: bool, mut open: bool,
 priv fn spawn_and_drain_bounded(
     cmd: std.sys.Command,
     max_cap: u64,
-) -> CapturedChildOutput needs { std.sys.Process, std.sys.Signals, std.sys.Clock } fails { std.sys.IoError } {
+    program_label: str,
+    pulse_secs: u64,
+    emit_pulses: bool,
+) -> CapturedChildOutput needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Inherit,
         stdout: std.sys.Stream.Capture,
         stderr: std.sys.Stream.Capture,
-        own_group: false,
+        own_group: true,
         reset_sigpipe: true,
         detached: false,
     }
     let watcher = std.sys.Signals.open([.Int, .Term])?
     defer std.sys.Signals.close(move watcher)?
     let child = std.sys.spawn_io(cmd, spawn_opts)?
+    let child_pid = std.sys.IoChild.pid(child)
     let out_cap = bounded_capture_new(max_cap)
     let err_cap = bounded_capture_new(max_cap)
     let chunk = std.bytes.Bytes.with_capacity(65536)
     let stdout_open = true
     let stderr_open = true
+
+    let start_ns = std.sys.Clock.now()
+    let last_activity_ns = start_ns
+    let last_pulse_ns = start_ns
+    let pulse_ns = pulse_secs * 1000000000u64
+    let pulses_emitted: u64 = 0
 
     let signal = 0u8
     let exited = false
@@ -5212,11 +5314,18 @@ priv fn spawn_and_drain_bounded(
             let number = std.sys.Signal.number(sig)
             signal = number.to_u8()
             if !exited {
-                // The child may have exited between try_wait and kill.
-                let _ = try {
-                    std.sys.Process.kill(std.sys.IoChild.pid(child).to_u64(), number)?
-                    true
-                } catch { std.os.Errno { .. } => false }
+                signal_child_group(child_pid, number)
+            }
+        }
+        if !exited && pulse_secs > 0 {
+            let now = std.sys.Clock.now()
+            if now - last_activity_ns >= pulse_ns && now - last_pulse_ns >= pulse_ns {
+                let elapsed_s = (now - start_ns) / 1000000000u64
+                if emit_pulses {
+                    std.sys.Stdio.eprintln("[bcomp: running '$program_label' (${elapsed_s}s elapsed, ${out_cap.total_bytes}B out, ${err_cap.total_bytes}B err)]")
+                }
+                pulses_emitted += 1
+                last_pulse_ns = now
             }
         }
         if !stdout_open && !stderr_open {
@@ -5227,7 +5336,9 @@ priv fn spawn_and_drain_bounded(
         let got_out = drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 0)
         let got_err = drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 0)
         if got_out || got_err {
-            if exited { quiet_since = std.sys.Clock.now() }
+            let now = std.sys.Clock.now()
+            last_activity_ns = now
+            if exited { quiet_since = now }
             continue
         }
         // Descendants can keep inherited descriptors open after the command exits.
@@ -5237,7 +5348,11 @@ priv fn spawn_and_drain_bounded(
         } else {
             drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 10000000)
         }
-        if exited && got { quiet_since = std.sys.Clock.now() }
+        if got {
+            let now = std.sys.Clock.now()
+            last_activity_ns = now
+            if exited { quiet_since = now }
+        }
     }
 
     let status = std.sys.IoChild.wait(move child)?
@@ -5246,16 +5361,17 @@ priv fn spawn_and_drain_bounded(
         status: status,
         stdout: move out_cap,
         stderr: move err_cap,
+        pulses_emitted,
     }
 }
 
 pub fn run_wrapped_command_captured(
     opts: RunOptions,
     stdout_is_tty: bool,
-) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals } {
-    if opts.program.is_empty() {
+) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
+    if opts.program.trim().is_empty() {
         return WrappedRunResult {
-            exit_code: 1u8,
+            exit_code: 2u8,
             stdout: Vec.new(),
             stderr: Vec.new(),
             bypassed: true,
@@ -5264,18 +5380,42 @@ pub fn run_wrapped_command_captured(
             stderr_drained_bytes: 0,
             stderr_omitted_bytes: 0,
             raw_path: "",
-            spawn_error: "bcomp run: missing command (usage: bcomp run -- <cmd> [args...])",
+            spawn_error: "bcomp run: missing command (usage: bcomp run -- <cmd> [args...], or use --cwd DIR)",
+        }
+    }
+
+    if !opts.cwd.is_empty() {
+        let dir_ok = match try std.sys.Fs.stat(opts.cwd) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+        if !dir_ok {
+            return WrappedRunResult {
+                exit_code: 2u8,
+                stdout: Vec.new(),
+                stderr: Vec.new(),
+                bypassed: true,
+                stdout_drained_bytes: 0,
+                stdout_omitted_bytes: 0,
+                stderr_drained_bytes: 0,
+                stderr_omitted_bytes: 0,
+                raw_path: "",
+                spawn_error: "bcomp run: --cwd is not an existing directory: '${opts.cwd}'",
+            }
         }
     }
 
     let cmd = std.sys.command(opts.program)
+    if !opts.cwd.is_empty() {
+        cmd.cwd = opts.cwd.clone()
+    }
     for i in 0..opts.args.len() {
         std.sys.arg(mut cmd, opts.args[i])
     }
 
     let max_cap = resolve_max_capture_bytes(opts.max_capture_bytes)
     let captured = try {
-        spawn_and_drain_bounded(cmd, max_cap)?
+        spawn_and_drain_bounded(cmd, max_cap, opts.program, opts.pulse_secs, true)?
     } catch {
         std.sys.IoError { kind, path, .. } => {
             let code = match kind {
@@ -5293,13 +5433,14 @@ pub fn run_wrapped_command_captured(
                 stderr_drained_bytes: 0,
                 stderr_omitted_bytes: 0,
                 raw_path: "",
-                spawn_error: "bcomp run: failed to execute '${path}': ${std.sys.IoKind.message(kind)}",
+                spawn_error: format_spawn_error_with_hint(opts.program, opts.cwd, kind, path),
             }
         }
     }
 
     let exit_code = exit_status_to_code(captured.status)
     let interrupted = captured.status is .Signal { .. }
+    let pulses_emitted = captured.pulses_emitted
     let out_drained = captured.stdout.total_bytes
     let out_omitted = bounded_capture_omitted_bytes(captured.stdout)
     let err_drained = captured.stderr.total_bytes
@@ -5315,6 +5456,7 @@ pub fn run_wrapped_command_captured(
         && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
 
     let auto_bypass = !opts.force_compress
+        && opts.project.is_empty()
         && (argv_requests_machine_output(opts.args)
             || raw_stdout.contains(0u8)
             || (!out_truncated && (is_valid_json_stdout(raw_stdout.view_of())
@@ -5332,6 +5474,30 @@ pub fn run_wrapped_command_captured(
             stderr_omitted_bytes: err_omitted,
             raw_path: "",
             spawn_error: "",
+            pulses_emitted,
+        }
+    }
+
+    // P11: Tiny clean output pass-through (<= 8 lines & <= 512 bytes, clean exit 0)
+    // passes straight through without compression framing while still redacting secrets.
+    if exit_code == 0u8 && !interrupted && !opts.force_compress && opts.project.is_empty()
+        && opts.session.is_empty() && out_omitted == 0 && err_omitted == 0
+        && is_tiny_clean_output(raw_stdout.view_of()) && is_tiny_clean_output(raw_stderr.view_of())
+    {
+        let out_clean = if raw_stdout.is_empty() { Vec.new() } else { redact_secrets(raw_stdout.view_of()) }
+        let err_clean = if raw_stderr.is_empty() { Vec.new() } else { redact_secrets(raw_stderr.view_of()) }
+        return WrappedRunResult {
+            exit_code: 0u8,
+            stdout: move out_clean,
+            stderr: move err_clean,
+            bypassed: false,
+            stdout_drained_bytes: out_drained,
+            stdout_omitted_bytes: 0,
+            stderr_drained_bytes: err_drained,
+            stderr_omitted_bytes: 0,
+            raw_path: "",
+            spawn_error: "",
+            pulses_emitted,
         }
     }
 
@@ -5344,7 +5510,7 @@ pub fn run_wrapped_command_captured(
             if !raw_stdout.is_empty() && !raw_stderr.is_empty() && raw_stdout[raw_stdout.len() - 1] != 10u8 { raw.push_byte(10u8) }
             raw.push_bytes(raw_stderr.view_of())
             let failures = FailureScan {}
-            let path = save_raw_output(raw.view_of(), opts.save_raw_dir, opts.kind, mut failures)
+            let path = save_raw_output_tagged(raw.view_of(), opts.save_raw_dir, opts.kind, opts.session, mut failures)
             let delta = std.bytes.Bytes.new()
             delta.push_bytes(out.view_of())
             if !path.is_empty() { append_ids(mut delta, failures); delta.push_str("[bcomp raw: $path]\n") }
@@ -5352,6 +5518,7 @@ pub fn run_wrapped_command_captured(
                 exit_code, stdout: std.bytes.Bytes.into_vec(move delta), stderr: err, bypassed: false,
                 stdout_drained_bytes: out_drained, stdout_omitted_bytes: 0,
                 stderr_drained_bytes: err_drained, stderr_omitted_bytes: 0, raw_path: path, spawn_error: "",
+                pulses_emitted,
             }
         }
     }
@@ -5370,6 +5537,10 @@ pub fn run_wrapped_command_captured(
             verbatim: opts.verbatim,
             capture_drained_bytes: out_drained,
             capture_omitted_bytes: out_omitted,
+            project: opts.project.clone(),
+            strip_ansi: opts.strip_ansi,
+            force_compress: opts.force_compress,
+            run_tag: opts.session.clone(),
         }
         let filtered_out = filter_bytes(raw_stdout.view_of(), fopts_out)
         saved_raw_path = filtered_out.raw_path.clone()
@@ -5389,12 +5560,34 @@ pub fn run_wrapped_command_captured(
             verbatim: opts.verbatim,
             capture_drained_bytes: err_drained,
             capture_omitted_bytes: err_omitted,
+            strip_ansi: opts.strip_ansi,
+            force_compress: opts.force_compress,
+            run_tag: opts.session.clone(),
         }
         let filtered_err = filter_bytes(raw_stderr.view_of(), fopts_err)
         if saved_raw_path.is_empty() && !filtered_err.raw_path.is_empty() {
             saved_raw_path = filtered_err.raw_path.clone()
         }
         err_final = filtered_err.output
+    }
+
+    if interrupted {
+        let eb = std.bytes.Bytes.with_capacity(err_final.len() + 64)
+        eb.push_bytes(err_final.view_of())
+        if eb.len() > 0 && eb.view_of()[eb.len() - 1] != 10u8 { eb.push_byte(10u8) }
+        eb.push_str("[bcomp: interrupted (exit ${exit_code}), partial output flushed]\n")
+        err_final = std.bytes.Bytes.into_vec(move eb)
+    }
+
+    if exit_code != 0u8 && !interrupted {
+        let dir_hint = wrong_dir_failure_hint(opts.program, opts.cwd, raw_stdout.view_of(), raw_stderr.view_of())
+        if !dir_hint.is_empty() {
+            let eb = std.bytes.Bytes.with_capacity(err_final.len() + dir_hint.len() + 2)
+            eb.push_bytes(err_final.view_of())
+            if eb.len() > 0 && eb.view_of()[eb.len() - 1] != 10u8 { eb.push_byte(10u8) }
+            eb.push_str(dir_hint)
+            err_final = std.bytes.Bytes.into_vec(move eb)
+        }
     }
 
     WrappedRunResult {
@@ -5408,15 +5601,27 @@ pub fn run_wrapped_command_captured(
         stderr_omitted_bytes: err_omitted,
         raw_path: move saved_raw_path,
         spawn_error: "",
+        pulses_emitted,
     }
 }
 
 pub fn run_wrapped_command(
     opts: RunOptions,
-) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
-    if opts.program.is_empty() {
-        std.sys.Stdio.eprintln("bcomp run: missing command (usage: bcomp run -- <cmd> [args...])")
-        return 1u8
+) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
+    if opts.program.trim().is_empty() {
+        std.sys.Stdio.eprintln("bcomp run: missing command (usage: bcomp run -- <cmd> [args...], or use --cwd DIR)")
+        return 2u8
+    }
+
+    if !opts.cwd.is_empty() {
+        let dir_ok = match try std.sys.Fs.stat(opts.cwd) {
+            .Ok(st) => st.kind is .Dir,
+            .Err(_) => false,
+        }
+        if !dir_ok {
+            std.sys.Stdio.eprintln("bcomp run: --cwd is not an existing directory: '${opts.cwd}'")
+            return 2u8
+        }
     }
 
     let stdout_is_tty = std.sys.Stdio.is_tty(1i32)
@@ -5424,12 +5629,15 @@ pub fn run_wrapped_command(
     let compress_here = !is_bcomp_off()
         && !opts.verbatim
         && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
-    let argv_bypass = !opts.force_compress && argv_requests_machine_output(opts.args)
+    let argv_bypass = !opts.force_compress && opts.project.is_empty() && argv_requests_machine_output(opts.args)
 
     // BCOMP_OFF=1, --verbatim, piped downstream, or explicit --json/--porcelain/--format=json/--output=json:
     // inherit stdio directly so machine-readable streams are 100% verbatim with zero overhead.
     if !compress_here || argv_bypass {
         let cmd = std.sys.command(opts.program)
+        if !opts.cwd.is_empty() {
+            cmd.cwd = opts.cwd.clone()
+        }
         for i in 0..opts.args.len() {
             std.sys.arg(mut cmd, opts.args[i])
         }
@@ -5439,7 +5647,7 @@ pub fn run_wrapped_command(
             std.sys.Process.run_status(cmd)?
         } catch {
             std.sys.IoError { kind, path, .. } => {
-                std.sys.Stdio.eprintln("bcomp run: failed to execute '${path}': ${std.sys.IoKind.message(kind)}")
+                std.sys.Stdio.eprintln(format_spawn_error_with_hint(opts.program, opts.cwd, kind, path))
                 return match kind {
                     .NotFound => 127u8,
                     .Denied => 126u8,

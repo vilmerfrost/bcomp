@@ -31,6 +31,8 @@ priv fn failure_start(s: str) -> bool {
         || t.starts_with("● ") || t.starts_with("× ") || t.starts_with("✗ ")
         || t.starts_with("❯ ") && !t.contains(":") || t.starts_with("error[")
         || t.starts_with("error:") || t.starts_with("Error:") || t.starts_with("FAIL:") || t.starts_with("[check] rejected") || t.contains("error TS")
+        || t.starts_with("warning[") || t.starts_with("warning:") || t.starts_with("advice[") || t.starts_with("advice:")
+        || t.starts_with("[lint]") || eslint_row(t)
         || t.contains("ERROR:") || t.contains("FATAL:") || t.contains("PANIC:")
         || t.contains("##[error]") || t.ends_with(" ... FAILED") || t.starts_with("panic:")
 }
@@ -93,7 +95,8 @@ priv fn failures(raw: [u8], stderr: bool, mut blocks: Vec<Failure>) {
         // heading or on a different stream from the structured failure.
         let continuation = !summary.is_empty() && !failure_start(t) && !passing && !t.is_empty()
             && (payload.starts_with(" ") || payload.starts_with("\t") || t.starts_with("Expected:")
-                || t.starts_with("Received:") || t.starts_with("- ") || t.starts_with("+ "))
+                || t.starts_with("Received:") || t.starts_with("- ") || t.starts_with("+ ")
+                || is_diagnostic_continuation(line) || t.starts_with("advice:") || t.starts_with("= advice:"))
         if continuation {
             body.push("$line\n")
             continue

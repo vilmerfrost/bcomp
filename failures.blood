@@ -15,6 +15,10 @@ struct IndexedFailure {
 struct FailureScan {
     rows: Vec<IndexedFailure> = [],
     ranges: Vec<(u64, u64)> = [],
+    dom_ranges: Vec<(u64, u64)> = [],
+    dom_start: Option<u64> = .None,
+    dom_end: u64 = 0,
+    dom_lines: u64 = 0,
     names: Map<str, u64> = Map.new(),
     offset: u64 = 0,
     current: Option<u64> = .None,
@@ -135,9 +139,19 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64) {
     start_failure(mut scan, name, start, end)
 }
 
+fn finish_dom_range(mut scan: FailureScan) {
+    if scan.dom_start is .Some(a) && scan.dom_lines >= 8 && scan.dom_end > a {
+        scan.dom_ranges.push((a, scan.dom_end))
+    }
+    scan.dom_start = .None
+    scan.dom_end = 0
+    scan.dom_lines = 0
+}
+
 // Jest uses a file heading before a list of named tests. Emit the file
 // itself only if the suite failed before it could report a named test.
 fn finish_suite(mut scan: FailureScan) {
+    finish_dom_range(mut scan)
     if scan.pending_suite is .Some((a, b)) {
         let suite = scan.suite.clone()
         scan.pending_suite = .None
@@ -236,7 +250,22 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
         let end = std.bytes.next_line(data, mut at)
         let raw = data[start..end]
         let t = trimmed_bytes(raw)
-        if t.is_empty() { continue }
+        if t.is_empty() {
+            if scan.dom_start.is_some() { finish_dom_range(mut scan) }
+            continue
+        }
+        // Track rendered HTML/DOM dump runs for `expand D1` handles.
+        if (t[0] == 60u8 || begins(t, "Ignored nodes: comments")) && is_html_dom_bytes(t) {
+            if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
+            scan.dom_end = scan.offset + at
+            scan.dom_lines += 1
+            if scan.current is .Some(ci) && scan.capture {
+                scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
+            }
+            continue
+        } else if scan.dom_start.is_some() {
+            finish_dom_range(mut scan)
+        }
         if passed_row(t) || skipped_row(t) {
             scan.current = .None
             continue
@@ -265,22 +294,13 @@ fn write_index(path: str, scan: FailureScan) -> bool needs { std.sys.Fs } {
             let (a, b) = scan.ranges[i]
             index.push("F${i + 1} $a $b\n")
         }
+        for i in 0u64..scan.dom_ranges.len() {
+            let (a, b) = scan.dom_ranges[i]
+            index.push("D${i + 1} $a $b\n")
+        }
         std.sys.Fs.write("$path.idx", std.bytes.of_str(index))?
         true
     } catch { std.sys.IoError { .. } => false }
-}
-
-fn latest_capture() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
-    let dir = default_raw_dir()
-    let latest = ""
-    let stamp = 0i64
-    for entry in std.sys.Fs.list(dir)? {
-        if !(entry.kind is .File) || !entry.name.starts_with("bcomp-") || !entry.name.ends_with(".log.idx") { continue }
-        let index = std.path.join(dir, entry.name)
-        let time = (std.sys.Fs.stat(index)?).modified.ns
-        if time > stamp { stamp = time; latest = index[0..index.len() - 4].clone() }
-    }
-    latest
 }
 
 // Compare the non-following path lookup with the open descriptor before
@@ -294,38 +314,7 @@ fn pinned_stat(st: std.sys.Stat, fd: std.os.Fd) -> Option<std.sys.Stat> needs { 
 }
 
 pub fn expand_failure(id: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
-    try {
-        let path = if file.is_empty() { latest_capture()? } else { file.clone() }
-        let leaf = std.path.file_name(path) ?? ""
-        if !leaf.starts_with("bcomp-") || !leaf.ends_with(".log") || leaf.len() <= 10
-            || path.split("/").contains("..") { return .None }
-        let log_stat = std.sys.Fs.stat(path)?
-        if !(log_stat.kind is .File) { return .None }
-        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let .Some(st) = pinned_stat(log_stat, fd)? else { return .None }
-        let sidecar = "$path.idx"
-        let idx_stat = std.sys.Fs.stat(sidecar)?
-        if !(idx_stat.kind is .File) { return .None }
-        let idx = std.sys.Fs.open(sidecar, .ReadNonBlockNoFollow)?
-        defer std.sys.Fs.close_quiet(move idx)
-        let .Some(meta) = pinned_stat(idx_stat, idx)? else { return .None }
-        let data = std.bytes.Bytes.new()
-        if std.sys.Fs.read_at(idx, 0, meta.len, mut data)? != meta.len { return .None }
-        let index = data.to_str()?.lines()
-        if index.is_empty() || index[0] != "bcomp1 ${st.len} ${st.modified.ns}" { return .None }
-        for line in index {
-            let fields = line.split(" ")
-            if fields.len() != 3 || fields[0] != id { continue }
-            let a = std.num.parse_u64(fields[1]) ?? st.len
-            let b = std.num.parse_u64(fields[2]) ?? 0u64
-            if a >= b || b > st.len { return .None }
-            let out = std.bytes.Bytes.new()
-            if std.sys.Fs.read_at(fd, a, b - a, mut out)? != b - a { return .None }
-            return .Some(std.bytes.Bytes.into_vec(move out))
-        }
-        .None
-    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+    expand_failure_opts(id, file, "", true)
 }
 
 @derive(std.Json)

@@ -3,17 +3,20 @@ namespace bcomp
 // Command line contract: one flag table per subcommand. `--help` prints the table and `check_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BCOMP_VERSION: str = "1.6.0"
+pub const BCOMP_VERSION: str = "1.7.0"
 
-const COMMANDS: str = "run filter ci expand pack read-check rules audit bench filter-bench turn0-plan turn0-export hook mcp gc torture-check"
+const COMMANDS: str = "run filter ci expand raw summarize pack read-check rules audit bench filter-bench turn0-plan turn0-export hook mcp gc torture-check"
 
-pub const KINDS: str = "auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood"
+pub const KINDS: str = "auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood|lint|affected"
 
 const FLAGS_SHAPE: str = """
 --kind KIND | $KINDS (default auto)
 --max-lines N | cap for lines that are not errors (default 80)
 --boundary MODE | auto|tool-result|pipeline
 --verbatim, --raw, --exact-context | print the output unchanged
+--strip-ansi | strip ANSI escape sequences (default on for compressed output)
+--no-strip-ansi | keep ANSI escape sequences on passthrough output
+--project FIELDS | project comma-separated JSON/JSONL fields (e.g. id,error.message)
 --save-raw-dir PATH | directory for the full log (default: temp directory)
 """
 
@@ -32,13 +35,28 @@ const FLAGS_TRANSCRIPTS: str = """
 fn flag_table(sub: str) -> str {
     match sub {
         "run" => """
+--cwd DIR | run the command in this working directory
+--pulse-secs N | stderr liveness pulse interval in seconds when quiet (default 15, 0 disables)
 --session ID | show what changed since the last run with this ID ignoring timing changes (kept 24 hours)
 ${FLAGS_SHAPE.trim()}
---force-compress | also compress JSON, NDJSON, binary and --porcelain output
+--force-compress | also compress tiny (<=8 lines, <=512B), JSON, NDJSON, binary and --porcelain output
 --max-capture-bytes N | memory cap per stream (default 33554432)
 """
         "ci" => "--json | return a JSON object with a failures array\n",
-        "expand" => "--raw-log FILE | read an indexed bcomp-*.log file (no .. components or symlinked log or index)\n",
+        "expand" => """
+--raw-log FILE | read an indexed bcomp-*.log file (no .. components or symlinked log or index)
+--raw-dir PATH | directory to search for F1@run or latest captures (default: temp directory)
+--strip-ansi | strip ANSI escape sequences from expanded output (default on)
+--no-strip-ansi | preserve raw ANSI escape sequences in expanded output
+"""
+        "raw" => """
+--raw-dir PATH | directory to search for raw logs by run ID (default: temp directory)
+--strip-ansi | strip ANSI escape sequences from the raw log
+"""
+        "summarize" => """
+--gate SPEC* | parallel gate entry as NAME:EXIT[:FILE] or NAME=FILE
+--json | JSON summary report
+"""
         "filter" => """
 --file FILE | read this file instead of stdin
 --cmd TEXT | command that made the output, helps to detect the kind
@@ -101,7 +119,7 @@ ${FLAGS_TRANSCRIPTS.trim()}
 """
         "mcp" => "--cache-dir PATH | state directory (default ~/.cache/bcomp)\n",
         "gc" => "--raw-dir PATH | directory with full logs (default: temp directory)\n--max-age-hours N | delete logs older than N hours (default 24)\n--json | JSON report\n",
-        "torture-check" => "--all | all 21 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line\n--json | JSON report\n",
+        "torture-check" => "--all | all 25 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line, v1.7.0\n--json | JSON report\n",
         _ => "",
     }
 }
@@ -109,9 +127,11 @@ ${FLAGS_TRANSCRIPTS.trim()}
 /// (use instead of, example, positional arguments)
 fn command_intro(sub: str) -> (str, str, str) {
     match sub {
-        "run" => ("Use this instead of running a noisy command directly. Prints errors in full, folds the rest, keeps the exit code and names the file with the full output. Forwards INT and TERM during capture.", "bcomp run -- npm test", "[flags] -- COMMAND [ARG...]"),
+        "run" => ("Use this instead of running a noisy command directly. Prints errors in full, folds the rest, passes tiny clean outputs (<=8 lines, <=512B, exit 0) straight through with secret redaction, keeps the exact exit code, emits quiet stderr pulses and forwards INT/TERM to the child process group.", "bcomp run --cwd . -- npm test", "[flags] -- COMMAND [ARG...]"),
         "ci" => ("Extract unique failures, assertions, the first project frame, diffs and local reruns. Saves a scrubbed capture for expand.", "bcomp ci build.log --json", "[FILE or -] [--json]"),
-        "expand" => ("Print one scrubbed failure range by ID (F1, F2, ...) without running the command again.", "bcomp expand F1 --raw-log bcomp-ci-123-456-789.log", "ID [--raw-log FILE]"),
+        "expand" => ("Print one scrubbed failure or DOM dump by ID (F1, F1@run, D1@run) with ANSI stripping on by default, without rerunning anything.", "bcomp expand F1@r1a2b3c4", "ID[@RUN] [--raw-log FILE] [--raw-dir PATH]"),
+        "raw" => ("Print the full scrubbed raw log for a run ID, session ID, `latest`, or pinned bcomp-*.log path.", "bcomp raw latest", "[RUN_ID|FILE] [--raw-dir PATH] [--strip-ansi]"),
+        "summarize" => ("Format parallel gate logs or JSON/JSONL gate results with PASS/FAIL verdicts and first failing assertions.", "bcomp summarize --gate check:0:check.log --gate test:1:test.log", "[--gate SPEC...] [--json] [FILE...]"),
         "filter" => ("Use this instead of `tail` and `grep error` on a log. A plain pipe passes through unchanged unless you add --boundary tool-result.", "bcomp filter --file build.log --boundary tool-result", "[flags]"),
         "pack" => ("Use this instead of opening files one by one. Prints the files, callers, tests and commits for a task inside a token budget.", "bcomp pack --task \"retry failed uploads\" --budget 4000", "[flags]"),
         "read-check" => ("Use this instead of reading a file again. Says HIT when it did not change since your last read.", "bcomp read-check --session s1 --file src/app.py", "[flags]"),
@@ -145,7 +165,8 @@ bcomp — use this instead of reading raw command output, long logs and whole fi
 
 Other commands (`bcomp COMMAND --help` lists flags, an example and exit codes):
   ci             summarize failures and local reruns from a CI log or stdin
-  expand         print a captured failure by ID (F1, F2, ...)
+  expand, raw    print a failure (F1 or F1@run) or full scrubbed raw log
+  summarize      format parallel gate verdicts and first failing assertions
   read-check     has this file changed since I read it?
   rules match    only the rules for this file or command
   audit          where the tokens went; bench and filter-bench replay transcripts
@@ -298,7 +319,7 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         let a = args[i].clone()
         i += 1
         if !a.starts_with("-") || a == "-" {
-            if sub == "ci" || sub == "expand" { out.push(a); continue }
+            if sub == "ci" || sub == "expand" || sub == "raw" || sub == "summarize" { out.push(a); continue }
             if sub == "rules" && out.len() == 1 { out.push(a); continue }
             let fix = if known.contains("--file") { " Use --file $a?" } else if known.contains("--task") { " Use --task \"...\"?" } else { "" }
             return .Err("$sub: unexpected argument '$a'.$fix $hint")

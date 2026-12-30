@@ -418,8 +418,8 @@ priv fn replay_one_output(
     }
 
     match res.kind {
-        .Test | .Vitest | .Blood => add_cat(mut acc.cat_test, res),
-        .Ci | .Tsc | .Docker => add_cat(mut acc.cat_build, res),
+        .Test | .Vitest | .Blood | .Affected => add_cat(mut acc.cat_test, res),
+        .Ci | .Tsc | .Docker | .Lint => add_cat(mut acc.cat_build, res),
         .Git => add_cat(mut acc.cat_git, res),
         .Build => add_cat(mut acc.cat_build, res),
         .Json => add_cat(mut acc.cat_json, res),

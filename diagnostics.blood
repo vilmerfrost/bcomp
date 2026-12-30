@@ -121,7 +121,8 @@ fn critical_bytes(t: [u8]) -> bool {
                 || fold_at(t, i, "exit status")
                 || fold_at(t, i, "exited with")
                 || fold_at(t, i, "exit="),
-            0x657870 => fold_at(t, i, "expected:"),
+            0x657870 => fold_at(t, i, "expected:")
+                || fold_at(t, i, "expect("),
             0x666169 => fold_at(t, i, "failed")
                 || fold_at(t, i, "failure")
                 || fold_at(t, i, "fail:"),
@@ -261,9 +262,17 @@ fn compact_runner(raw: [u8], kind: FilterKind, limit: u64, cmd: str) -> str {
         hidden -= skips.len()
     }
     let output = if domain_active(kind, cmd) { compress_domain(kind, lines, limit) } else { compress_test(lines, limit) }
+    let slow_block = ""
+    if kind is .Vitest && (!failed || limit >= 8) {
+        let slow = extract_slow_vitest_lines(raw)
+        if !slow.is_empty() {
+            slow_block.push("[vitest: slowest tests]\n")
+            for (_, sline) in slow { slow_block.push("  $sline\n") }
+        }
+    }
     let prefix = if hidden >= 3 { "[${filter_kind_name(kind)}: collapsed $hidden passing/skipped]\n" } else { "" }
     if omitted >= 3 { prefix.push("... ($omitted lines omitted)\n") }
-    "$prefix$output"
+    "$prefix$slow_block$output"
 }
 
 test "pass markers beat diagnostics in test names" {
