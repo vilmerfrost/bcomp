@@ -5509,13 +5509,20 @@ pub fn run_wrapped_command_captured(
     // Machine output and incomplete captures must never enter session storage.
     if !interrupted && !opts.session.is_empty() && out_omitted == 0 && err_omitted == 0 && !raw_stderr.contains(0u8) {
         if session_delta(std.sys.temp_dir(), opts.session, raw_stdout.view_of(), raw_stderr.view_of(), exit_code) is .Some((out, err)) {
-            // Keep both streams in one redacted raw log for this delta.
+            // Keep both streams in one redacted raw log for `demo`, and refresh (or clear) `demo_err`
+            // so retry runs never leave stale stderr captures from an earlier run.
+            let err_tag = stderr_session_tag(opts.session)
+            clear_tag_captures(opts.save_raw_dir, err_tag)
             let raw = std.bytes.Bytes.new()
             raw.push_bytes(raw_stdout.view_of())
             if !raw_stdout.is_empty() && !raw_stderr.is_empty() && raw_stdout[raw_stdout.len() - 1] != 10u8 { raw.push_byte(10u8) }
             raw.push_bytes(raw_stderr.view_of())
             let failures = FailureScan {}
             let path = save_raw_output_tagged(raw.view_of(), opts.save_raw_dir, opts.kind, opts.session, mut failures)
+            if !raw_stderr.is_empty() {
+                let err_failures = FailureScan {}
+                let _ = save_raw_output_tagged(raw_stderr.view_of(), opts.save_raw_dir, opts.kind, err_tag, mut err_failures)
+            }
             let delta = std.bytes.Bytes.new()
             delta.push_bytes(out.view_of())
             if !path.is_empty() { append_ids(mut delta, failures); delta.push_str("[bcomp raw: $path]\n") }
@@ -5559,6 +5566,9 @@ pub fn run_wrapped_command_captured(
         } else {
             opts.session.clone()
         }
+        if !opts.session.is_empty() && !saved_raw_path.is_empty() {
+            clear_tag_captures(opts.save_raw_dir, err_run_tag)
+        }
         let fopts_err = FilterOptions {
             kind: opts.kind,
             max_lines: opts.max_lines,
@@ -5579,6 +5589,8 @@ pub fn run_wrapped_command_captured(
             saved_raw_path = filtered_err.raw_path.clone()
         }
         err_final = filtered_err.output
+    } else if !opts.session.is_empty() {
+        clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
     }
 
     if interrupted {

@@ -87,6 +87,21 @@ pub fn run_torture_22_f61_exit_raw_expand_tiny() -> TortureCaseResult
         || !sexp_err.contains("FAIL: beta") || !sraw_out.contains("FAIL: alpha") || !sraw_err.contains("FAIL: beta") {
         bad.push("expand F1@session stdout+stderr")
     }
+    // Retry run #2 with changed stderr failure (`FAIL: beta_v2`): `demo_err` MUST reflect run #2, NEVER stale run #1!
+    let retry_script = "i=0; while [ $$i -lt 40 ]; do printf 'PASS: ok_%d\\n' $$i; i=$$((i+1)); done; printf 'FAIL: alpha\\nAssertionError: alpha_bad\\n'; printf 'FAIL: beta_v2\\nAssertionError: beta_v2_bad\\n' >&2; exit 1"
+    let srun2 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", retry_script],
+        save_raw_dir: work.clone(),
+        session: sid.clone(),
+        pulse_secs: 0,
+    }, false)
+    let sexp_err2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1@${sid}_err", "", work, true) ?? []).view_of())
+    let sraw_demo2 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(sid, work, true) ?? []).view_of())
+    if srun2.exit_code != 1 || !sexp_err2.contains("FAIL: beta_v2") || sexp_err2.contains("beta_bad")
+        || !sraw_demo2.contains("FAIL: beta_v2") {
+        bad.push("session retry stale demo_err")
+    }
 
     // 5. First failing assertion + final verdict survive even under `--max-lines 2`.
     let noisy = "filler step line\n".repeat(100)
@@ -368,6 +383,11 @@ pub fn run_torture_24_f63_cwd_pulses_hints_sigint_summarize() -> TortureCaseResu
     }
     if bcomp.filter.run_summarize(bcomp.filter.SummarizeOptions {}, std.bytes.of_str("{\"name\":\"test\",\"exit_code\":").view_of()).is_ok() {
         bad.push("summarize accepted truncated JSON")
+    }
+    let broken_json = std.path.join(work, "broken.json")
+    let _ = try { std.sys.write_text(broken_json, "{\"name\":\"test\",\"exit_code\":")?; true } catch { std.sys.IoError { .. } => false }
+    if bcomp.filter.run_summarize(bcomp.filter.SummarizeOptions { files: [broken_json] }, []).is_ok() {
+        bad.push("summarize accepted truncated positional .json")
     }
 
     TortureCaseResult {

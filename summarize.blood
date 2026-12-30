@@ -293,29 +293,50 @@ priv fn decode_gate_json_item(cur: std.json.Cursor) -> Result<GateSummaryItem, s
     .Ok(summarize_one_gate(name, exit_opt, dur, raw_path, std.bytes.of_str(output).view_of()))
 }
 
-priv fn parse_gates_from_stdin(stdin_bytes: [u8]) -> Result<Vec<GateSummaryItem>, str> {
-    let text = bytes_to_lossy_str(stdin_bytes).trim()
-    if text.is_empty() { return .Err("summarize: no gates or files provided (pass --gate, log files, or JSON on stdin)") }
+priv fn is_json_gate_file(path: str, bytes: [u8]) -> bool {
+    let lo = to_ascii_lower_str(path)
+    if lo.ends_with(".json") || lo.ends_with(".jsonl") || lo.ends_with(".ndjson") {
+        return true
+    }
+    let i: u64 = 0
+    while i < bytes.len() && is_ascii_space(bytes[i]) { i += 1 }
+    if i >= bytes.len() { return false }
+    if bytes[i] == 123u8 { return true } // '{'
+    if bytes[i] == 91u8 { // '[' followed by '{', ']', or '"' (JSON array, not `[PASS]`/`[bcomp:`)
+        let j = i + 1
+        while j < bytes.len() && is_ascii_space(bytes[j]) { j += 1 }
+        if j < bytes.len() && (bytes[j] == 123u8 || bytes[j] == 93u8 || bytes[j] == 34u8) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_gates_json_bytes(raw_bytes: [u8], source: str) -> Result<Vec<GateSummaryItem>, str> {
+    let text = bytes_to_lossy_str(raw_bytes).trim()
+    if text.is_empty() {
+        return .Err("summarize: empty JSON input from $source")
+    }
     let bytes = std.bytes.of_str(text)
     let first = bytes[0]
     let items: Vec<GateSummaryItem> = []
     if first == 91u8 { // '['
         if !is_complete_valid_json(bytes.view_of()) {
-            return .Err("summarize: malformed or truncated JSON array on stdin")
+            return .Err("summarize: malformed or truncated JSON array in $source")
         }
         let arr = std.json.Cursor.new(bytes.view_of())
         while true {
-            let ne = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .Err("summarize: malformed JSON array element") }
+            let ne = try { arr.next_elem()? } catch { std.json.Bad { .. } => return .Err("summarize: malformed JSON array element in $source") }
             let .Some(el) = ne else { break }
             match decode_gate_json_item(el) {
                 .Ok(item) => items.push(move item),
                 .Err(msg) => return .Err(msg),
             }
         }
-        return if items.is_empty() { .Err("summarize: JSON array contained no gate objects") } else { .Ok(items) }
+        return if items.is_empty() { .Err("summarize: JSON array in $source contained no gate objects") } else { .Ok(items) }
     }
     if first != 123u8 { // must be '{'
-        return .Err("summarize: stdin must be a valid JSON array or JSONL of gate objects")
+        return .Err("summarize: $source must contain a valid JSON array or JSONL of gate objects")
     }
     if is_complete_valid_json(bytes.view_of()) {
         let root = std.json.Cursor.new(bytes.view_of())
@@ -335,7 +356,7 @@ priv fn parse_gates_from_stdin(stdin_bytes: [u8]) -> Result<Vec<GateSummaryItem>
         if t.is_empty() { continue }
         let lb = std.bytes.of_str(t)
         if !is_complete_valid_json(lb.view_of()) {
-            return .Err("summarize: malformed or truncated JSON on line $line_no")
+            return .Err("summarize: malformed or truncated JSON in $source on line $line_no")
         }
         let cur = std.json.Cursor.new(lb.view_of())
         match decode_gate_json_item(cur) {
@@ -344,10 +365,16 @@ priv fn parse_gates_from_stdin(stdin_bytes: [u8]) -> Result<Vec<GateSummaryItem>
         }
     }
     if items.is_empty() {
-        .Err("summarize: stdin must be a valid JSON array or JSONL of gate objects")
+        .Err("summarize: $source must contain a valid JSON array or JSONL of gate objects")
     } else {
         .Ok(items)
     }
+}
+
+priv fn parse_gates_from_stdin(stdin_bytes: [u8]) -> Result<Vec<GateSummaryItem>, str> {
+    let text = bytes_to_lossy_str(stdin_bytes).trim()
+    if text.is_empty() { return .Err("summarize: no gates or files provided (pass --gate, log files, or JSON on stdin)") }
+    parse_gates_json_bytes(stdin_bytes, "stdin")
 }
 
 pub fn run_summarize(opts: SummarizeOptions, stdin_bytes: [u8]) -> Result<GateSummaryReport, str>
@@ -378,6 +405,13 @@ pub fn run_summarize(opts: SummarizeOptions, stdin_bytes: [u8]) -> Result<GateSu
             std.sys.Fs.read(f)?
         } catch {
             e => return .Err("summarize: failed to read '$f': $e")
+        }
+        if is_json_gate_file(f, bytes.view_of()) {
+            match parse_gates_json_bytes(bytes.view_of(), f) {
+                .Ok(parsed) => { for it in parsed { items.push(it.clone()) } },
+                .Err(msg) => return .Err(msg),
+            }
+            continue
         }
         let leaf = std.path.file_name(f) ?? f.clone()
         let label = if leaf.ends_with(".log") && leaf.len() > 4 { leaf[0..(leaf.len() - 4)].clone() }
@@ -472,5 +506,19 @@ test "summarize verdict inference uses exact numeric counts and fails closed on 
         assert run_summarize(SummarizeOptions {}, std.bytes.of_str("{\"name\":\"test\",\"exit_code\":").view_of()).is_err()
         assert run_summarize(SummarizeOptions {}, std.bytes.of_str("[{\"name\":\"a\",\"exit_code\":0").view_of()).is_err()
         assert run_summarize(SummarizeOptions {}, std.bytes.of_str("{\"name\":\"a\",\"exit_code\":0}\n{\"name\":\"b\",\"exit_code\":").view_of()).is_err()
+
+        let tmp = std.r#test.TempDir.with_prefix("bcomp_sum_json_")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let broken = tmp.join("broken.json")?
+        std.sys.write_text(broken, "{\"name\":\"test\",\"exit_code\":")?
+        assert run_summarize(SummarizeOptions { files: [broken] }, []).is_err()
+        let broken_l = tmp.join("broken.jsonl")?
+        std.sys.write_text(broken_l, "{\"name\":\"a\",\"exit_code\":0}\n{\"name\":\"b\",")?
+        assert run_summarize(SummarizeOptions { files: [broken_l] }, []).is_err()
+        let good = tmp.join("good.json")?
+        std.sys.write_text(good, "[{\"name\":\"check\",\"exit_code\":0}]")?
+        let ok_res = run_summarize(SummarizeOptions { files: [good] }, [])
+        let .Ok(ok_rep) = ok_res else { assert false; return () }
+        assert ok_rep.ok && ok_rep.passed == 1 && ok_rep.failed == 0
     }
 }
