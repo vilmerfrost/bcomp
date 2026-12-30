@@ -3920,6 +3920,20 @@ priv fn emit_gap(mut out: std.bytes.Bytes, gap: [u8], count: u64) {
     fold_end(mut fold, mut out, "", "lines omitted")
 }
 
+// Reuse a negative diagnostic scan for repeated rows with changing counters.
+// critical_bytes tests digit positions and the literal zero ("0 errors").
+// Never equate zero with another digit, or skip a change in punctuation,
+// ANSI, whitespace, field width or any other byte.
+priv fn same_counter_row(prev: [u8], row: [u8]) -> bool {
+    if prev.len() != row.len() { return false }
+    for i in 0u64..row.len() {
+        let a = prev[i]
+        let b = row[i]
+        if a != b && (a < 49 || a > 57 || b < 49 || b > 57) { return false }
+    }
+    true
+}
+
 priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -> str {
     let n = body.len()
     let head_n = if max_lines >= 30 { 10u64 } else { max_lines / 3 }
@@ -3945,12 +3959,20 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     let in_diag = false
     let mocha_detail = false
     let diag_streak: u64 = 0
+    let prev_start = 0u64
+    let prev_end = 0u64
     while pos < n {
         line_start = pos
         let line_end = std.bytes.next_line(body, mut pos)
         let row = trimmed_bytes(body[line_start..line_end])
-        let line_hit = critical_bytes(row) || std.bytes.find_byte(row, 0, row.len(), 27) < row.len()
-            || ((is_test || is_build) && summary_candidate(row))
+        let reuse = !is_test && !is_build && prev_end > prev_start &&
+            same_counter_row(body[prev_start..prev_end], row)
+        let line_hit = !reuse && (critical_bytes(row) || std.bytes.find_byte(row, 0, row.len(), 27) < row.len()
+            || ((is_test || is_build) && summary_candidate(row)))
+        if !line_hit && !reuse && row.len() == line_end - line_start {
+            prev_start = line_start
+            prev_end = line_end
+        }
         let slot = line_no & 15u64
         tail_starts[slot] = line_start
         tail_ends[slot] = line_end

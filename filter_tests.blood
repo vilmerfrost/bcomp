@@ -4,6 +4,22 @@ priv fn out_str(res: FilterResult) -> str {
     std.text.from_utf8_slice(res.output.view_of()) ?? ""
 }
 
+test "large streaming repeated counters never mask a new diagnostic" {
+    let a = std.bytes.of_str("progress 111 0 error")
+    let b = std.bytes.of_str("progress 129 1 error")
+    let c = std.bytes.of_str("progress 131 0 error")
+    assert !bcomp.filter.is_critical_error_line("progress 111 0 error")
+    assert bcomp.filter.is_critical_error_line("progress 129 1 error")
+    assert same_counter_row(a.view_of(),c.view_of())
+    assert !same_counter_row(a.view_of(),b.view_of())
+    let log = std.bytes.Bytes.new()
+    for _i in 0u64..50 { log.push_str("progress 111 0 error\n") }
+    log.push_str("progress 129 1 error\n")
+    for _i in 0u64..50 { log.push_str("progress 131 0 error\n") }
+    let text = compress_large_streaming(log.view_of(),.Generic,30)
+    assert text.contains("progress 129 1 error")
+}
+
 test "auto_classifier_cmd_and_sniffing" {
     let empty_lines: Vec<str> = Vec.new()
     assert(classify_output("pytest -q tests/", empty_lines, "") is .Test)
