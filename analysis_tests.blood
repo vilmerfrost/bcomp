@@ -1,0 +1,67 @@
+namespace bcomp
+
+test "analysis compares transitions without treating removals or skips as fixes" {
+    let a = TestRun {}
+    let b = TestRun {}
+    assert parse_report("✓ ./dir\\t > ok 12ms\n× broken 15ms\n× gone\n× skip\n× again", "auto", false, mut a)
+    assert parse_report("✓ dir/t > ok 3ms\n✓ broken 17ms\n↓ skip\n× again\n× new", "vitest", false, mut b)
+    let r = changes(a,b)
+    assert r.new_failures == ["new"] && r.fixed == ["broken"]
+    assert r.persisting_failures == ["again"] && r.new_skips == ["skip"]
+    assert r.added_tests == ["new"] && r.removed_tests == ["gone"]
+    assert r.regressions[0].delta_ms == 2.0 && r.improvements[0].delta_ms == -9.0
+}
+
+test "analysis requires complete reports and unambiguous outcomes" {
+    for s in [
+        "<testsuite><testcase name='ok'/></testsuites>",
+        "<testsuites><testsuite tests='1' failures='1'/></testsuites>",
+        "<testsuites><testsuite errors='1'><testcase name='ok'/></testsuite></testsuites>",
+        "<testsuite/><testsuite/>", "<testsuite><testcase name='a & b'/></testsuite>",
+        "<testsuite><testcase name='ok'/></testsuite>extra", "<testsuite failures='1'/>",
+        r#"{"testResults":[]}{ }"#,
+        r#"{"testResults":[{"assertionResults":[{"status":"passed","status":"failed","title":"a"}]}]}"#,
+        r#"{"testResults":[],"numFailedTests":2}"#,
+        "✓ ok\nTests 1 failed | 1 passed (2)",
+    ] {
+        let run = TestRun {}
+        assert !parse_report(s, "auto", false, mut run)
+    }
+}
+
+test "analysis preserves properties and handles escaped XML attributes" {
+    let run = TestRun {}
+    let s = "<testsuite><testcase classname='cls' name='a &amp; b'><properties/><error><![CDATA[</testcase>]]></error></testcase></testsuite>"
+    assert parse_report(s,"auto",false,mut run)
+    assert run.cases.get("cls::a & b")?.failed
+}
+
+test "analysis profile counts recursive samples once and applies top last" {
+    let .Some(r) = profile_report("a;b;a 4\na;c 2","auto",1) else { assert false; return }
+    assert r.hotspot_count == 3 && r.hotspots.len() == 1
+    assert r.hotspots[0].name == "a" && r.hotspots[0].self_cost == 4.0 && r.hotspots[0].cumulative == 6.0
+}
+
+test "analysis profile respects reported totals and time units" {
+    let data = "Duration: 1s, Total samples = 1s (100%)\nflat flat% sum% cum cum%\n500us 0.05% 0.05% 1ms 0.1% work\n"
+    let .Some(r) = profile_report(data,"auto",15) else { assert false; return }
+    assert r.total == 1000.0 && r.hotspots[0].self_cost == 0.5 && r.hotspots[0].cumulative == 1.0
+    let stages = "profile: wall 5.000 ms, stages 4.000 ms\nstage ms % calls avg ms max ms\ncheck 4.000 80.0 1 4.000 4.000\npeak rss: 1 MiB"
+    let .Some(s) = profile_report(stages,"auto",15) else { assert false; return }
+    assert s.total == 5.0 && s.hotspots[0].self_pct == 80.0
+}
+
+test "analysis profile rejects empty or damaged data" {
+    for text in ["","broken","a;b 2\nc;d -4","a;;c 4","a 0","flat flat% sum% cum cum%\n1ms 10% 10% x 90% f",
+        "ncalls tottime percall cumtime percall name\n1 2 2 1 1 fn"] {
+        assert profile_report(text,"auto",15).is_none()
+    }
+}
+
+test "analysis flags stop at the child delimiter" {
+    assert check_args(["flake","--runs","1","--","tool","--unknown","--help"]).is_ok()
+    assert cli_help(["flake","--runs","1","--","tool","--help"]).is_none()
+    assert parse_cli_args(["flake","--runs","2","--parallel","0","--","tool"]) is .Error { .. }
+    assert parse_cli_args(["compare","a","b","--format","bad"]) is .Error { .. }
+    assert parse_cli_args(["profile","--top","0","-"]) is .Error { .. }
+}

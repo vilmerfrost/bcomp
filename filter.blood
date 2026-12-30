@@ -4814,6 +4814,24 @@ pub fn is_bcomp_off() -> bool needs { std.sys.Env } {
 
 priv const RAW_LOG_CHUNK_BYTES: u64 = 262144
 
+// A failed attempt is one expandable record even when it printed no test title.
+// Index the full scrubbed capture, including both streams.
+pub fn save_attempt(code: u8, stdout: [u8], stderr: [u8]) -> str
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    let log = std.bytes.Bytes.new()
+    log.push_str("exit $code\nstdout:\n")
+    log.push_bytes(stdout)
+    log.push_str("\nstderr:\n")
+    log.push_bytes(stderr)
+    let scan = FailureScan {}
+    let path = save_raw_output(log.view_of(), "", .Ci, mut scan)
+    if path.is_empty() { return "" }
+    let full = FailureScan { rows: [IndexedFailure { id: "F1", name: "exit $code" }], ranges: [(0u64, scan.offset)] }
+    if !write_index(path, full) { return "" }
+    "F1@${extract_run_id(path)}"
+}
+
 priv fn save_raw_output(
     raw: [u8],
     save_dir: str,

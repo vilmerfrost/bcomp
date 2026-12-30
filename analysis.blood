@@ -1,0 +1,109 @@
+namespace bcomp
+
+pub struct AnalysisOptions {
+    command: str,
+    operands: Vec<str> = [],
+    format: str = "auto",
+    json: bool = false,
+    handle: bool = false,
+    strict: bool = false,
+    top: u64 = 15,
+    runs: u64 = 0,
+    parallel: u64 = 1,
+    until_fail: bool = false,
+    cwd: str = "",
+}
+
+// check_args has already checked flag ownership and split --key=value.
+fn parse_analysis(args: Vec<str>) -> CliAction {
+    let o = AnalysisOptions { command: args[0].clone() }
+    let i = 1u64
+    let seen = Set.new<str>()
+    while i < args.len() {
+        let a = args[i]
+        i += 1
+        if a == "--" && o.command == "flake" {
+            o.operands = args.slice(i, args.len())
+            break
+        }
+        if !a.starts_with("--") {
+            if o.command == "flake" { return .Error { message: "flake: put -- before COMMAND" } }
+            o.operands.push(a.clone())
+            continue
+        }
+        if !seen.insert(a.clone()) { return .Error { message: "$a given more than once" } }
+        if a == "--json" { o.json = true; continue }
+        if a == "--handle" { o.handle = true; continue }
+        if a == "--strict-slowdown" { o.strict = true; continue }
+        if a == "--until-fail" { o.until_fail = true; continue }
+        if i >= args.len() { return .Error { message: "$a needs a value" } }
+        let v = args[i]
+        i += 1
+        if a == "--format" { o.format = v.clone(); continue }
+        if a == "--cwd" { o.cwd = v.clone(); continue }
+        let n = std.num.parse_u64(v) ?? 0
+        if n == 0 || (a == "--parallel" && n > 64) || (a == "--runs" && n > 100000) {
+            return .Error { message: "$a out of range. See bcomp ${o.command} --help" }
+        }
+        if a == "--parallel" { o.parallel = n }
+        else if a == "--runs" { o.runs = n }
+        else { o.top = n }
+    }
+    if o.command == "flake" {
+        if o.runs == 0 || o.operands.is_empty() || o.operands[0].is_empty() {
+            return .Error { message: "flake requires --runs N -- COMMAND [ARGS...]" }
+        }
+    } else if o.command == "compare" {
+        if o.operands.len() != 2 { return .Error { message: "compare needs BASELINE CANDIDATE" } }
+        if !one_of(o.format, ["auto","junit","vitest"]) { return .Error { message: "compare: invalid --format" } }
+    } else {
+        if o.operands.len() != 1 { return .Error { message: "profile needs FILE or -" } }
+        if !one_of(o.format, ["auto","pprof-text","collapsed","cprofile","blood-profile"]) {
+            return .Error { message: "profile: invalid --format" }
+        }
+    }
+    .Analysis { opts: move o }
+}
+
+fn analysis_error(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bcomp: $msg")
+    2
+}
+
+fn emit_analysis(body: str, red: bool) -> u8 needs { std.sys.Stdio } {
+    if (try std.sys.Stdio.write_out(std.bytes.of_str("$body\n"))) is .Err(_) { return 1 }
+    if red { 1 } else { 0 }
+}
+
+fn run_analysis(o: AnalysisOptions) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    if o.command == "flake" { return run_flake(o) }
+    if o.command == "compare" { return run_compare(o) }
+    let input = try {
+        if o.operands[0] == "-" { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? }
+        else { std.sys.Fs.read_text(o.operands[0])? }
+    } catch {
+        std.sys.IoError { .. } => return analysis_error("profile: cannot read input"),
+        std.Malformed { .. } => return analysis_error("profile: invalid UTF-8"),
+    }
+    run_profile(input, o)
+}
+
+fn one_of(value: str, choices: [str]) -> bool {
+    for s in choices { if s == value { return true } }
+    false
+}
+
+fn words(line: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    for w in line.replace("\t"," ").split(" ") {
+        if !w.is_empty() { fields.push(w.clone()) }
+    }
+    fields
+}
+
+fn nonnegative(token: str) -> f64 {
+    let n = std.num.parse_f64(token) ?? -1.0
+    if n.is_finite() && n >= 0.0 { n } else { -1.0 }
+}

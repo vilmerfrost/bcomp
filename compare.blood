@@ -1,0 +1,318 @@
+namespace bcomp
+
+@derive(Copy)
+struct Outcome {
+    failed: bool = false, skipped: bool = false, ms: f64 = -1.0,
+}
+
+struct TestRun {
+    cases: Map<str, Outcome> = Map.new(),
+    failures: u64 = 0,
+}
+
+fn record_case(mut run: TestRun, label: str, result: Outcome) -> bool {
+    let path = label.replace("\\", "/").replace(" > ", "::").replace(" › ", "::")
+    let id = std.text.join(words(path), " ")
+    if id.starts_with("./") { id = id[2..id.len()].clone() }
+    if id.is_empty() || run.cases.contains(id) || !result.ms.is_finite() { return false }
+    if result.failed { run.failures += 1 }
+    run.cases.insert(move id, result)
+    true
+}
+
+fn attribute(t: xml.Token, buf: [u8], key: str) -> str {
+    if t.attr(buf, key) is .Some(a) { return a.value(buf) }
+    ""
+}
+
+// xml.decode preserves invalid references verbatim. JUnit has no DTD,
+// so only the predefined entities and valid character references are legal.
+fn valid_entities(raw: [u8]) -> bool {
+    let pos = 0u64
+    while pos < raw.len() {
+        let start = std.bytes.find_byte(raw, pos, raw.len(), 38)
+        if start == raw.len() { break }
+        let end = std.bytes.find_byte(raw, start, raw.len(), 59)
+        if end == raw.len() { return false }
+        let ref_bytes = raw[start..end+1]
+        if xml.decode(ref_bytes).len() >= ref_bytes.len() { return false }
+        pos = end + 1
+    }
+    true
+}
+
+struct SuiteCounts {
+    start: u64, red: u64, tests: str, failures: str, errors: str,
+}
+
+fn suite_complete(s: SuiteCounts, run: TestRun) -> bool {
+    let count = run.cases.len() - s.start
+    let failed = run.failures - s.red
+    if !s.tests.is_empty() && (std.num.parse_u64(s.tests) ?? std.u64.MAX) != count { return false }
+    let faults = if s.errors.is_empty() { 0u64 } else { std.num.parse_u64(s.errors) ?? std.u64.MAX }
+    let failures = if s.failures.is_empty() { 0u64 } else { std.num.parse_u64(s.failures) ?? std.u64.MAX }
+    faults <= failed && failures <= failed - faults
+}
+
+// The scanner checks tokens, not the document. Check nesting, the single
+// root and the active testcase separately. Only its closing tag commits it.
+fn junit(raw: [u8], mut run: TestRun) -> bool fails { xml.Error } {
+    let scanner = xml.Scanner.new()
+    scanner.push(raw)
+    scanner.finish()
+    let stack: Vec<str> = []
+    let root = false
+    let label = ""
+    let state = Outcome {}
+    let suites: Vec<SuiteCounts> = []
+    loop {
+        let step = scanner.next()?
+        if step is .Eof { break }
+        let .Token { token: t } = step else { return false }
+        let buf = scanner.buffer()
+        if t.kind is .Text {
+            if !valid_entities(t.content(buf)) { return false }
+            if stack.is_empty() && !std.text.from_utf8_lossy(t.content(buf)).trim().is_empty() { return false }
+            continue
+        }
+        if t.kind is .Comment || t.kind is .Pi { continue }
+        if t.kind is .Cdata {
+            if stack.is_empty() { return false }
+            continue
+        }
+        if t.kind is .Declaration { return false }
+        let name = std.text.from_utf8_lossy(t.qualified(buf))
+        if t.kind is .EndTag {
+            if stack.is_empty() || (stack.pop() ?? "") != name { return false }
+            if name == "testsuite" || name == "testsuites" {
+                let .Ok(suite) = try suites.pop() else { return false }
+                if !suite_complete(suite,run) { return false }
+            }
+            if name == "testcase" {
+                if !record_case(mut run, label, state) { return false }
+                label = ""
+            }
+            continue
+        }
+        let attrs = t.attrs(buf)
+        while attrs.next(buf) is .Some(attr) {
+            if !valid_entities(attr.raw_value(buf)) { return false }
+        }
+        if stack.is_empty() {
+            if root || (name != "testsuite" && name != "testsuites") { return false }
+            root = true
+        }
+        if name == "testsuite" || name == "testsuites" {
+            if !stack.is_empty() && !one_of(stack[stack.len()-1], ["testsuite","testsuites"]) { return false }
+            let suite = SuiteCounts { start: run.cases.len(), red: run.failures,
+                tests: attribute(t,buf,"tests"), errors: attribute(t,buf,"errors"), failures: attribute(t,buf,"failures") }
+            if t.kind is .StartTag { suites.push(suite) }
+            else if !suite_complete(suite,run) { return false }
+        }
+        if name == "testcase" {
+            if !label.is_empty() || stack.is_empty() || stack[stack.len()-1] != "testsuite" { return false }
+            let class_name = attribute(t, buf, "classname")
+            let title = attribute(t, buf, "name").trim()
+            if title.is_empty() { return false }
+            label = if class_name.is_empty() { title.clone() } else { "$class_name::$title" }
+            state = Outcome {}
+            if t.attr(buf, "time") is .Some(a) {
+                state.ms = nonnegative(a.value(buf)) * 1000.0
+                if state.ms < 0.0 { return false }
+            }
+            if t.kind is .EmptyTag {
+                if !record_case(mut run, label, state) { return false }
+                label = ""
+            }
+        } else if name == "failure" || name == "error" || name == "skipped" {
+            if label.is_empty() { return false }
+            if name == "skipped" { state.skipped = true } else { state.failed = true }
+        }
+        if t.kind is .StartTag { stack.push(name) }
+    }
+    root && suites.is_empty() && stack.is_empty() && label.is_empty()
+}
+
+// A duplicate status or testResults field can hide an entire failed run.
+fn unique_fields(obj: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let c = obj
+    let seen = Set.new<str>()
+    while c.next_field()? is .Some(field) {
+        if !seen.insert(field.key_str()?) { return false }
+    }
+    true
+}
+
+fn vitest_json(raw: [u8], mut run: TestRun) -> bool fails { std.json.Bad } {
+    if !bcomp.filter.is_valid_json_stdout(raw) { return false }
+    let doc = std.json.Cursor.new(raw)
+    if !unique_fields(doc)? { return false }
+    let suites = doc.field("testResults")?
+    while suites.next_elem()? is .Some(suite) {
+        if !unique_fields(suite)? { return false }
+        let tests = suite.field("assertionResults")?
+        let before = run.failures
+        while tests.next_elem()? is .Some(row) {
+            if !unique_fields(row)? { return false }
+            let status = row.field("status")?.as_str()?
+            let state = Outcome {}
+            if status == "failed" { state.failed = true }
+            else if one_of(status, ["skipped","pending","todo","disabled"]) { state.skipped = true }
+            else if status != "passed" { return false }
+            if row.opt_f64("duration")? is .Some(n) {
+                if n < 0.0 { return false }
+                state.ms = n
+            }
+            let id = row.str_or("fullName", "")?
+            if id.trim().is_empty() {
+                let parents: Vec<str> = []
+                if row.opt_field("ancestorTitles")? is .Some(list) {
+                    let names = list
+                    while names.next_elem()? is .Some(p) { parents.push(p.as_str()?) }
+                }
+                let title = row.field("title")?.as_str()?
+                if title.trim().is_empty() { return false }
+                parents.push(title)
+                id = std.text.join(parents, " ")
+            }
+            if !record_case(mut run, id, state) { return false }
+        }
+        let suite_status = suite.str_or("status","")?
+        if !one_of(suite_status, ["","failed","passed","pending","skipped","disabled","todo"]) { return false }
+        if suite_status == "failed" && run.failures == before { return false }
+    }
+    if doc.u64_or("numTotalTests",run.cases.len())? != run.cases.len() { return false }
+    if doc.u64_or("numFailedTests",run.failures)? != run.failures { return false }
+    doc.bool_or("success",true)? || run.failures > 0
+}
+
+fn vitest_text(raw: [u8], mut run: TestRun) -> bool {
+    let text = bcomp.filter.strip_ansi_and_cr(raw).to_str() ?? ""
+    let failed = false
+    let declared: Option<u64> = .None
+    for line in text.lines() {
+        let fields = words(line)
+        if fields.len() < 2 { continue }
+        let marker = fields[0]
+        if marker == "Tests" || marker == "Files" || marker == "Test" {
+            if line.contains("failed") { failed = true }
+            if marker == "Tests" {
+                let last = fields[fields.len()-1]
+                if last.starts_with("(") && last.ends_with(")") && last.len() > 2 {
+                    declared = try std.num.parse_u64(last[1..last.len()-1])
+                }
+            }
+            continue
+        }
+        let state = Outcome {}
+        if one_of(marker, ["×","✗","✕","❯","FAIL"]) { state.failed = true }
+        else if one_of(marker, ["↓","-","SKIP"]) { state.skipped = true }
+        else if !one_of(marker, ["✓","✔","PASS"]) { continue }
+        if line.contains(" tests)") || line.contains(" test)") || line.contains(" tests |") || marker == "❯" {
+            if state.failed { failed = true }
+            continue
+        }
+        let end = fields.len()
+        let last = fields[end-1]
+        if last.ends_with("ms") && (last == "ms" || (last.byte(0) >= 48 && last.byte(0) <= 57)) {
+            end -= 1
+            if last == "ms" && end > 1 {
+                end -= 1
+                state.ms = nonnegative(fields[end])
+            } else { state.ms = nonnegative(last[0..last.len()-2]) }
+            if state.ms < 0.0 { return false }
+        }
+        let id = std.text.join(fields.slice(1,end)," ")
+        if marker == "FAIL" && run.cases.contains(id.replace(" > ", "::")) {
+            if !(run.cases.get(id.replace(" > ", "::")) ?? Outcome {}).failed { return false }
+            continue
+        }
+        if !record_case(mut run, id, state) { return false }
+    }
+    if declared is .Some(n) && n != run.cases.len() { return false }
+    run.cases.len() > 0 && (!failed || run.failures > 0)
+}
+
+fn parse_report(text: str, format: str, json_file: bool, mut run: TestRun) -> bool {
+    let s = text.trim()
+    let raw = std.bytes.of_str(s)
+    if format == "junit" || (format == "auto" && s.starts_with("<")) {
+        return junit(raw.view_of(), mut run) ?? false
+    }
+    if json_file || s.starts_with("{") || s.starts_with("[") {
+        return vitest_json(raw.view_of(), mut run) ?? false
+    }
+    vitest_text(raw.view_of(), mut run)
+}
+
+@derive(std.Json)
+struct Delta { id: str, before_ms: f64, after_ms: f64, delta_ms: f64 }
+
+@derive(std.Json)
+struct Changes {
+    new_failures: Vec<str> = [], fixed: Vec<str> = [], persisting_failures: Vec<str> = [],
+    new_skips: Vec<str> = [], added_tests: Vec<str> = [], removed_tests: Vec<str> = [],
+    regressions: Vec<Delta> = [], improvements: Vec<Delta> = [],
+}
+
+fn changes(old: TestRun, new: TestRun) -> Changes {
+    let result = Changes {}
+    for id in new.cases.keys_view() {
+        let after = new.cases.get(id) ?? Outcome {}
+        let exists = old.cases.contains(id)
+        let before = old.cases.get(id) ?? Outcome {}
+        if !exists { result.added_tests.push(id.clone()) }
+        if after.failed {
+            if before.failed { result.persisting_failures.push(id.clone()) }
+            else { result.new_failures.push(id.clone()) }
+        } else if after.skipped {
+            if !before.skipped { result.new_skips.push(id.clone()) }
+        } else if before.failed { result.fixed.push(id.clone()) }
+        if before.ms < 0.0 || after.ms < 0.0 || after.ms == before.ms { continue }
+        let row = Delta { id: id.clone(), before_ms: before.ms, after_ms: after.ms, delta_ms: after.ms - before.ms }
+        if after.ms > before.ms { result.regressions.push(row) } else { result.improvements.push(row) }
+    }
+    for id in old.cases.keys_view() {
+        if !new.cases.contains(id) { result.removed_tests.push(id.clone()) }
+    }
+    result.regressions.sort_by(|a,b| if a.delta_ms > b.delta_ms { std.Ordering.Less } else if a.delta_ms < b.delta_ms { std.Ordering.Greater } else { a.id.cmp(b.id) })
+    result.improvements.sort_by(|a,b| if a.delta_ms < b.delta_ms { std.Ordering.Less } else if a.delta_ms > b.delta_ms { std.Ordering.Greater } else { a.id.cmp(b.id) })
+    result
+}
+
+fn describe_changes(r: Changes) -> str {
+    let s = "new_failures=${r.new_failures.len()} fixed=${r.fixed.len()} persisting_failures=${r.persisting_failures.len()} new_skips=${r.new_skips.len()} added_tests=${r.added_tests.len()} removed_tests=${r.removed_tests.len()}"
+    for id in r.new_failures { s.push("\nFAIL $id") }
+    for id in r.fixed { s.push("\nFIXED $id") }
+    for id in r.persisting_failures { s.push("\nSTILL FAILING $id") }
+    for id in r.new_skips { s.push("\nSKIP $id") }
+    for id in r.added_tests { s.push("\nADDED $id") }
+    for id in r.removed_tests { s.push("\nREMOVED $id") }
+    for row in r.regressions { s.push("\nregression +${row.delta_ms}ms ${row.id}") }
+    for row in r.improvements { s.push("\nimprovement ${row.delta_ms}ms ${row.id}") }
+    s
+}
+
+fn run_compare(o: AnalysisOptions) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let old = TestRun {}
+    let new = TestRun {}
+    let a = std.sys.Fs.read_text(o.operands[0]) ?? ""
+    let b = std.sys.Fs.read_text(o.operands[1]) ?? ""
+    if !parse_report(a, o.format, o.operands[0].ends_with(".json"), mut old) { return analysis_error("compare: invalid or unreadable baseline") }
+    if !parse_report(b, o.format, o.operands[1].ends_with(".json"), mut new) { return analysis_error("compare: invalid or unreadable candidate") }
+    let r = changes(old,new)
+    let red = !r.new_failures.is_empty() || (o.strict && !r.regressions.is_empty())
+    if o.handle {
+        let tree = bsafe.handle.tree_fingerprint([a,b])
+        let env = bsafe.handle.HandleEnvelope {
+            kind: .Diff, handle_id: "bcomp-$tree",
+            repo_hash: bsafe.handle.scope_hash([std.sys.Fs.resolve(".") ?? "."]),
+            tree_hash: tree, created_epoch_ms: std.sys.Clock.wall().ns.to_u64() / 1000000,
+            ok: !red, summary: "bcomp compare: ${r.new_failures.len()} new failures", payload_json: std.json.encode(r),
+        }
+        let encoded = bsafe.handle.encode_envelope(env) ?? ""
+        if encoded.is_empty() { return analysis_error("compare: cannot encode handle") }
+        return emit_analysis(encoded, red)
+    }
+    emit_analysis(if o.json { std.json.encode(r) } else { describe_changes(r) }, red)
+}

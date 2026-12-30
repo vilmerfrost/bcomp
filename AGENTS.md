@@ -25,7 +25,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bcomp`)
-- Run `./bcomp torture-check --all --json` (`25/25` torture checks) after filter, auditor, pack, hook, or MCP edits.
+- Run `./bcomp torture-check --all --json` (`28/28` torture checks) after filter, auditor, pack, hook, or MCP edits.
 - Resolve relative paths with `read_cache.absolute_path` (real OS cwd via `std.sys.Fs.resolve(".")`), never `$PWD`: it goes stale when a parent spawns `bcomp` with another cwd.
 - Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `2` (runtime failure stays `1`, `bcomp hook` always exits `0`), `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets. Use documentation ranges for network fixtures.
@@ -34,14 +34,16 @@ Torture #16 checks domain compression, `run --session` and `pack --slices --json
 
 Torture #17 checks readable failures: library frames fold into one counted line, no marker hides fewer than three lines, and the raw log path is the last line.
 
-Version `1.7.0`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` and `std.sys.ProcSys` in `main.blood` and tests.
+Version `1.8.0`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` and `std.sys.ProcSys` in `main.blood` and tests.
 
 Torture #18 checks large-log redaction, lint paths, failure titles, domain limits, commit attribution, grouped search matches and JSON errors. #19 checks signal forwarding, inherited pipes and multi-read MCP frames. Keep CLI and MCP kinds in `KINDS`. Bash replacements use `updatedToolOutput`. Partial reads have separate cache keys. Ignore durations only in session hashes. Slice JSON omits the text capsule.
 
 Torture #20 checks that pass and skip names yield to failures in shell, pytest, Jest and Vitest logs. Keep the borrowed byte classifier in `diagnostics.blood` ahead of name matching. Never discard an assertion, diff, frame or exit status to meet the ordinary line budget.
 
-Torture #21 checks `ci` and `expand` in `failures.blood`. Assign IDs in first-seen order within a capture. Index only scrubbed byte offsets, preserve line endings and remove the private `.log.idx` with its raw log. Keep CI reruns quoted and display-only. The dependency is `btelemetry` 0.3.0.
+Torture #21 checks `ci` and `expand` in `failures.blood`. Assign IDs in first-seen order within a capture. Index only scrubbed byte offsets, preserve line endings and remove the private `.log.idx` with its raw log. Keep CI reruns quoted and display-only. Use `bsafe` and `btelemetry` 0.4.0 and the Blood XML scanner.
 
 Keep the Vitest detail range when a full or short progress title repeats. Stop before `Tests` totals. Require canonical IDs (`F1`, `F2`, …, `D1`, `D2`, …) and `bcomp-*.log` paths without `..` components. Pin both regular files with no-follow opens and compare file identities before reading. Torture #21 also checks AWS assignments in every filter kind and in large captures, plus separate URL and email fields.
 
 Torture #22–#25 (`torture_v170.blood`, `raw_expand.blood`, `domains_v17.blood`, `summarize.blood`) cover `v1.7.0`: exact producer exit codes, `bcomp raw <run-id>`, `bcomp expand F1@<run>` and `D1@<run>` with CRLF-preserving ANSI stripping (`--strip-ansi` default on), first failing assertion + final verdict survival, tiny clean pass-through (`<= 8` lines, `<= 512` bytes, exit `0`, secrets still redacted), Vitest/Jest slowest-test preservation and HTML/DOM dump folding (`expand: D1`), lint delta new vs unchanged summaries, `btest affected --explain` reason grouping, `--project` compact JSON/JSONL projection, `blood lint` advice retention, `--cwd`, `--pulse-secs` stderr-only liveness pulses, non-executable script / wrong-dir hints, SIGINT child process-group forwarding (`own_group: true`, exit `130`), `bcomp summarize`, and accurate CLI `--help`.
+
+Torture #26–#28 (`torture_v180.blood`) cover `compare`, `flake` and `profile`. Keep JUnit failures and errors after properties. Reject incomplete documents and duplicate outcomes. Only a passing test can fix a failure. Use the redacted `bsafe.handle` envelope for `--handle`. Keep flake runs explicit, bound each concurrent batch and index the entire scrubbed failure as `F1@run`. Check both self and cumulative cost, including recursive stacks. The cold profile check must stay below 50 ms.

@@ -1,0 +1,97 @@
+namespace bcomp.torture
+
+// Run the current binary so exit codes and CLI flag handling are part of each check.
+fn invoke(args: Vec<str>, code: u8) -> str needs { std.sys.Process } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let cmd = std.sys.command(exe)
+    cmd.args = args.clone()
+    let .Ok(out) = try std.sys.Process.run_status(cmd) else { return "" }
+    let expected = std.sys.Exit.Code { code }
+    if out.status != expected { return "" }
+    if code == 2 { return out.stderr.clone() }
+    out.stdout.clone()
+}
+
+fn fixture(path: str, s: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text(path,s)) is .Ok(_)
+}
+
+fn check_reports(work: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let a = "$work/base.xml"
+    let b = "$work/new.xml"
+    let base = r#"<testsuites><testsuite><testcase name="a" time="0.01"/><testcase name="b"><failure/></testcase></testsuite></testsuites>"#
+    let next = r#"<testsuite><testcase name="a" time="0.02"><properties><property name="key"/></properties><failure>bad</failure></testcase><testcase name="b"/><testcase name="c"><error/></testcase></testsuite>"#
+    if !fixture(a,base) || !fixture(b,next) { return false }
+    let xml_out = invoke(["compare",a.clone(),b.clone(),"--json"],1)
+    if !xml_out.contains(r#""new_failures":["a","c"]"#) || !xml_out.contains(r#""fixed":["b"]"#) || !xml_out.contains("\"delta_ms\":10") { return false }
+    if !fixture(b,"<testsuite><testcase name='a'/>") || invoke(["compare",a.clone(),b.clone()],2).is_empty() { return false }
+    let v = "$work/new.json"
+    let j = r#"{"testResults":[{"assertionResults":[{"fullName":"a","status":"failed","duration":12},{"title":"b","status":"pending"}]}]}"#
+    if !fixture(v,j) { return false }
+    let out = invoke(["compare",a.clone(),v.clone(),"--json"],1)
+    if !out.contains(r#""new_failures":["a"]"#) || !out.contains(r#""new_skips":["b"]"#) { return false }
+    if !fixture(b,"<testsuite><testcase name='a' time='0.02'/></testsuite>") { return false }
+    if invoke(["compare",a.clone(),b.clone()],0).is_empty() || invoke(["compare",a.clone(),b,"--strict-slowdown"],1).is_empty() { return false }
+    let envelope = invoke(["compare",a.clone(),v.clone(),"--handle"],1)
+    if (try bsafe.handle.decode_envelope(envelope.trim())) is .Err(_) { return false }
+    fixture(v,j[0..j.len()-1]) && !invoke(["compare",a,v],2).is_empty()
+}
+
+fn check_flake(work: str) -> bool needs { std.sys.Process } {
+    let script = "if mkdir first 2>/dev/null || mkdir second 2>/dev/null; then exit 0; fi; rmdir first second; echo attempt; echo detail >&2; exit 7"
+    let out = invoke(["flake","--runs","6","--cwd",work.clone(),"--json","--","/bin/sh","-c",script.clone()],1)
+    if !out.contains("\"verdict\":\"flaky\"") || !out.contains("\"pass_count\":4") || !out.contains("\"fail_count\":2")
+        || !out.contains("\"first_fail_run\":3") || !out.contains("F1@") { return false }
+    let handle = out.split("F1@")[1].split("\"")[0].clone()
+    let expanded = invoke(["expand","F1@$handle"],0)
+    if !expanded.contains("attempt") || !expanded.contains("detail") { return false }
+    let stop = invoke(["flake","--runs","6","--cwd",work.clone(),"--until-fail","--json","--","/bin/sh","-c",script],1)
+    if !stop.contains("\"pass_count\":2") || !stop.contains("\"fail_count\":1") { return false }
+    // A serial implementation cannot pass this two-party rendezvous.
+    let meet = "if mkdir leader 2>/dev/null; then for n in 1 2 3 4 5 6 7 8 9 10; do if test -d peer; then exit 0; fi; sleep 0.05; done; exit 1; else mkdir peer; fi"
+    let loaded = invoke(["flake","--runs","2","--parallel","2","--cwd",work.clone(),"--json","--","/bin/sh","-c",meet],0)
+    loaded.contains("stable_pass") && loaded.contains("\"pass_count\":2")
+        && !invoke(["flake","--runs","0","--","/bin/sh"],2).is_empty()
+}
+
+fn exact_cost(out: str) -> bool {
+    let bytes = std.bytes.of_str(out)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    try {
+        let row = doc.field("hotspots")?.index(1)?
+        doc.field("total")?.as_f64()? == 10.0 && row.field("name")?.as_str()? == "root"
+            && row.field("self_cost")?.as_f64()? == 2.0 && row.field("cumulative")?.as_f64()? == 10.0
+            && row.field("self_pct")?.as_f64()? == 20.0 && row.field("cumulative_pct")?.as_f64()? == 100.0
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn check_profiles(work: str) -> (bool,u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let file = "$work/profile.txt"
+    let slow = 0u64
+    for data in [
+        "root;leaf 8\nroot 2\n",
+        "2 function calls in 0.010 seconds\nncalls tottime percall cumtime percall filename:lineno(function)\n1 0.008 0.008 0.008 0.008 leaf\n1 0.002 0.002 0.010 0.010 root\n",
+        "Showing nodes accounting for 10ms, 100% of 10ms total\nflat flat% sum% cum cum%\n8ms 80% 80% 8ms 80% leaf\n2ms 20% 100% 10ms 100% root\n",
+        "HOT FUNCTIONS (sample @ 1000Hz, 10/10 mapped)\n80.0% (80.0%) leaf via root\n20.0% (100.0%) root\n",
+    ] {
+        if !fixture(file,data) { return (false,slow) }
+        let start = std.sys.Clock.now()
+        let out = invoke(["profile",file.clone(),"--json"],0)
+        slow = std.num.max(slow,std.sys.Clock.now()-start)
+        if !exact_cost(out) { return (false,slow) }
+    }
+    let invalid = fixture(file,"a;b 4\ninvalid") && !invoke(["profile",file],2).is_empty()
+    (invalid && slow < 50000000,slow)
+}
+
+fn analysis_checks(mut cases: Vec<TortureCaseResult>) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let work = make_work_dir("analysis")
+    defer cleanup_dir(work)
+    cases.push(TortureCaseResult { id: 26, name: "compare_reports", passed: check_reports(work),
+        detail: "JUnit properties, error, Vitest, diff handle, truncated XML and JSON" })
+    cases.push(TortureCaseResult { id: 27, name: "loaded_flake", passed: check_flake(work),
+        detail: "one in three, expand, early stop, two concurrent processes, stable pass" })
+    let (ok,ns) = check_profiles(work)
+    cases.push(TortureCaseResult { id: 28, name: "cpu_profiles", passed: ok,
+        detail: "four exact self and inclusive totals, corrupt input, max cold ${ns / 1000} us" })
+}

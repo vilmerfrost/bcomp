@@ -1,0 +1,70 @@
+namespace bcomp
+
+@derive(std.Json)
+struct Attempt {
+    run: u64, exit_code: u8, duration_ms: u64, signature: str, handle: str,
+}
+
+@derive(std.Json)
+struct FlakeReport {
+    verdict: str = "stable_pass",
+    pass_count: u64 = 0,
+    fail_count: u64 = 0,
+    first_fail_run: u64 = 0,
+    runs: Vec<Attempt> = [],
+}
+
+fn run_flake(o: AnalysisOptions) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio }
+{
+    let argv: Vec<std.bytes.Bytes> = []
+    for arg in o.operands {
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str(arg)
+        argv.push(move bytes)
+    }
+    let cmd = std.sys.RawCommand { argv: move argv, cwd: o.cwd.clone() }
+    let report = FlakeReport {}
+    let handles = ""
+    while report.runs.len() < o.runs {
+        let width = std.num.min(o.parallel, o.runs - report.runs.len())
+        let batch = Vec.filled(width, cmd.clone())
+        let results = try std.sys.run_bytes_batch(batch, width)
+        let .Ok(outputs) = results else { return analysis_error("flake: cannot run batch") }
+        if outputs.len() != width { return analysis_error("flake: incomplete batch") }
+        for output in outputs {
+            if output.spawn.is_some() || output.truncated || output.timed_out {
+                return analysis_error("flake: command did not start or capture incomplete")
+            }
+            let code = match output.status {
+                .Code { code } => code,
+                .Signal { number } => 128u8 + number,
+                .Unknown => return analysis_error("flake: missing exit code"),
+            }
+            let run = report.runs.len() + 1
+            let signature = ""
+            let handle = ""
+            if code == 0 { report.pass_count += 1 }
+            else {
+                if report.fail_count == 0 { report.first_fail_run = run }
+                report.fail_count += 1
+                // Frame the two streams so a change of stream changes the signature.
+                let a = bcomp.read_cache.sha256_hex(output.stdout.view_of())
+                let b = bcomp.read_cache.sha256_hex(output.stderr.view_of())
+                signature = bcomp.read_cache.sha256_hex(std.bytes.of_str("$code:$a:$b"))
+                handle = bcomp.filter.save_attempt(code, output.stdout.view_of(), output.stderr.view_of())
+                if handle.is_empty() { return analysis_error("flake: cannot save failure capture") }
+                handles.push("\n  run $run exit $code  $handle")
+            }
+            report.runs.push(Attempt { run, exit_code: code, duration_ms: output.elapsed_ms, signature, handle })
+        }
+        if o.until_fail && report.fail_count > 0 { break }
+    }
+    if report.fail_count > 0 {
+        report.verdict = if report.pass_count == 0 { "stable_fail" } else { "flaky" }
+    }
+    let body = if o.json { std.json.encode(report) } else {
+        "${report.verdict} pass_count=${report.pass_count} fail_count=${report.fail_count} first_fail_run=${report.first_fail_run}$handles"
+    }
+    emit_analysis(body, report.fail_count > 0)
+}

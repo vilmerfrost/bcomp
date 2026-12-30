@@ -1,0 +1,225 @@
+namespace bcomp
+
+@derive(Copy)
+struct Cost { own: f64 = 0.0, cum: f64 = 0.0 }
+
+struct ProfileData {
+    total: f64 = 0.0,
+    unit: str = "ms",
+    costs: Map<str, Cost> = Map.new(),
+}
+
+@derive(std.Json)
+struct Hotspot {
+    name: str, self_cost: f64, cumulative: f64, self_pct: f64, cumulative_pct: f64,
+}
+
+@derive(std.Json)
+struct ProfileReport {
+    format: str, unit: str, total: f64, hotspot_count: u64, hotspots: Vec<Hotspot>,
+}
+
+fn add_cost(mut p: ProfileData, name: str, own: f64, cum: f64) -> bool {
+    if name.trim().is_empty() || own < 0.0 || cum < own || !cum.is_finite() { return false }
+    let prev = p.costs.get(name) ?? Cost {}
+    let next = Cost { own: prev.own + own, cum: prev.cum + cum }
+    if !next.cum.is_finite() { return false }
+    p.costs.insert(name.clone(), next)
+    true
+}
+
+fn folded(lines: Vec<str>, mut p: ProfileData) -> bool {
+    p.unit = "samples"
+    for line in lines {
+        let s = line.trim()
+        if s.is_empty() || s.starts_with("#") { continue }
+        let fields = words(s)
+        if fields.len() < 2 || (fields.len() > 2 && !s.contains(";") && !s.contains("::")) { return false }
+        let token = fields[fields.len()-1]
+        let count = std.num.parse_u64(token) ?? 0
+        if count == 0 { return false }
+        let frames = s[0..s.len()-token.len()].trim().split(";")
+        let visited = Set.new<str>()
+        // Count a recursive frame once per stack. Only the leaf gets self samples.
+        for i in 0u64..frames.len() {
+            let at = frames.len()-1-i
+            let name = frames[at].trim()
+            if !visited.insert(name.clone()) { continue }
+            if !add_cost(mut p, name, if i == 0 { count.to_f64() } else { 0.0 }, count.to_f64()) { return false }
+        }
+        p.total += count.to_f64()
+    }
+    true
+}
+
+fn cprofile(lines: Vec<str>, mut p: ProfileData) -> bool {
+    let table = false
+    for line in lines {
+        let f = words(line.trim())
+        if f.is_empty() { continue }
+        if !table {
+            if f[0] == "ncalls" && f.len() >= 6 && f[1] == "tottime" && f[3] == "cumtime" { table = true }
+            else if line.contains("function calls") && f.len() >= 5 && f[f.len()-1] == "seconds" {
+                p.total = nonnegative(f[f.len()-2]) * 1000.0
+                if p.total < 0.0 { return false }
+            }
+            continue
+        }
+        if f.len() < 6 || nonnegative(f[2]) < 0.0 || nonnegative(f[4]) < 0.0 { return false }
+        for calls in f[0].split("/") { if (std.num.parse_u64(calls) ?? 0) == 0 { return false } }
+        if !add_cost(mut p, std.text.join(f.slice(5,f.len()), " "), nonnegative(f[1])*1000.0, nonnegative(f[3])*1000.0) { return false }
+    }
+    table
+}
+
+fn milliseconds(token: str) -> f64 {
+    let scales: Vec<(str, f64)> = [("ms",1.0),("ns",0.000001),("us",0.001),("µs",0.001),("s",1000.0),("min",60000.0)]
+    for pair in scales {
+        if token.ends_with(pair.0) { return nonnegative(token[0..token.len()-pair.0.len()]) * pair.1 }
+    }
+    if token == "0" { 0.0 } else { -1.0 }
+}
+
+fn percent(token: str) -> f64 {
+    if !token.ends_with("%") { return -1.0 }
+    let v = nonnegative(token[0..token.len()-1])
+    if v > 100.0 { -1.0 } else { v }
+}
+
+fn pprof(lines: Vec<str>, mut p: ProfileData) -> bool {
+    let table = false
+    let has_total = false
+    for line in lines {
+        let f = words(line.trim())
+        if f.is_empty() { continue }
+        if !table {
+            if f[0] == "flat" && f.len() >= 5 && f[3] == "cum" { table = true }
+            else if line.contains("Total samples = ") || line.contains(" of ") && line.contains(" total") {
+                for i in 1u64..f.len() {
+                    if f[i-1] == "=" || f[i-1] == "of" {
+                        p.total = milliseconds(f[i])
+                        if p.total < 0.0 {
+                            p.total = nonnegative(f[i])
+                            p.unit = "samples"
+                        }
+                        if p.total <= 0.0 { return false }
+                        has_total = true
+                    }
+                }
+            }
+            continue
+        }
+        if f.len() < 6 || percent(f[1]) < 0.0 || percent(f[2]) < 0.0 || percent(f[4]) < 0.0 { return false }
+        let own = milliseconds(f[0])
+        let cum = milliseconds(f[3])
+        if !has_total && p.costs.len() == 0 && cum < 0.0 { p.unit = "samples" }
+        if p.unit == "samples" { own = nonnegative(f[0]); cum = nonnegative(f[3]) }
+        if !add_cost(mut p, std.text.join(f.slice(5,f.len())," "),own,cum) { return false }
+        if !has_total && own > 0.0 && percent(f[1]) > 0.0 {
+            p.total = own * 100.0 / percent(f[1])
+            has_total = true
+        }
+    }
+    table
+}
+
+fn blood_profile(lines: Vec<str>, mut p: ProfileData) -> bool {
+    let mode = ""
+    let wall = 0.0
+    for line in lines {
+        let s = line.trim()
+        let f = words(s)
+        if f.is_empty() { continue }
+        if s.starts_with("profile: wall ") && f.len() > 3 { p.total = nonnegative(f[2]); continue }
+        if s.starts_with("run (med of ") {
+            for i in 1u64..f.len() { if f[i-1] == "wall" { wall = milliseconds(f[i]) } }
+            continue
+        }
+        if f[0] == "stage" && f.len() > 2 && f[1] == "ms" && f[2] == "%" { mode = "stage"; continue }
+        if s.starts_with("HOT FUNCTIONS") {
+            mode = "sample"
+            p.unit = "samples"
+            for word in f {
+                let parts = word.split("/")
+                if parts.len() == 2 { p.total = nonnegative(parts[1]) }
+            }
+            if p.total <= 0.0 { return false }
+            continue
+        }
+        if mode == "" { continue }
+        if s.starts_with("query ") || s.starts_with("peak rss:") || s.starts_with("next:") || s.starts_with("FINDINGS:") { break }
+        if mode == "stage" {
+            if f.len() < 3 || nonnegative(f[2]) < 0.0 { return false }
+            let ms = nonnegative(f[1])
+            if !add_cost(mut p, f[0],ms,ms) { return false }
+        } else {
+            if f.len() < 3 || !f[1].starts_with("(") || !f[1].ends_with(")") { return false }
+            let own = percent(f[0])
+            let cum = percent(f[1][1..f[1].len()-1])
+            if own < 0.0 || cum < own { return false }
+            let name = std.text.join(f.slice(2,f.len())," ").split(" via ")[0].clone()
+            if !add_cost(mut p,name,(own*p.total/100.0).round(),(cum*p.total/100.0).round()) { return false }
+        }
+    }
+    if mode == "" && wall > 0.0 {
+        p.total = wall
+        return add_cost(mut p, "wall", wall, wall)
+    }
+    mode != ""
+}
+
+fn profile_report(input: str, format: str, top: u64) -> Option<ProfileReport> {
+    let lines = input.lines()
+    let kind = format.clone()
+    if kind == "auto" {
+        if input.contains("ncalls") && input.contains("tottime") { kind = "cprofile" }
+        else if input.contains("flat%") && input.contains("cum%") { kind = "pprof-text" }
+        else if input.contains("stage") && input.contains("avg ms") { kind = "blood-profile" }
+        else if input.contains("profile: wall ") || input.contains("HOT FUNCTIONS") || input.contains("run (med of ") { kind = "blood-profile" }
+        else { kind = "collapsed" }
+    }
+    let p = ProfileData {}
+    let ok = match kind {
+        "collapsed" => folded(lines, mut p),
+        "cprofile" => cprofile(lines, mut p),
+        "pprof-text" => pprof(lines, mut p),
+        "blood-profile" => blood_profile(lines, mut p),
+        _ => false,
+    }
+    if !ok || p.costs.len() == 0 { return .None }
+    if p.total == 0.0 {
+        for name in p.costs.keys_view() { p.total += (p.costs.get(name) ?? Cost {}).own }
+    }
+    if p.total <= 0.0 || !p.total.is_finite() { return .None }
+    let rows: Vec<Hotspot> = []
+    for name in p.costs.keys_view() {
+        let cost = p.costs.get(name) ?? Cost {}
+        let own_pct = cost.own / p.total * 100.0
+        let cum_pct = cost.cum / p.total * 100.0
+        if !cum_pct.is_finite() { return .None }
+        rows.push(Hotspot { name: name.clone(), self_cost: cost.own, cumulative: cost.cum,
+            self_pct: own_pct, cumulative_pct: cum_pct })
+    }
+    rows.sort_by(|a,b| {
+        if a.self_cost > b.self_cost { return std.Ordering.Less }
+        if a.self_cost < b.self_cost { return std.Ordering.Greater }
+        if a.cumulative > b.cumulative { return std.Ordering.Less }
+        if a.cumulative < b.cumulative { return std.Ordering.Greater }
+        a.name.cmp(b.name)
+    })
+    let count = rows.len()
+    while rows.len() > top { if (try rows.pop()) is .Err(_) { return .None } }
+    .Some(ProfileReport { format: kind, unit: p.unit, total: p.total, hotspot_count: count, hotspots: move rows })
+}
+
+fn run_profile(input: str, o: AnalysisOptions) -> u8 needs { std.sys.Stdio } {
+    let .Some(r) = profile_report(input,o.format,o.top) else { return analysis_error("profile: empty, corrupt or unrecognized input") }
+    if o.json { return emit_analysis(std.json.encode(r),false) }
+    let s = "${r.format} total=${r.total} ${r.unit}  top ${r.hotspots.len()} of ${r.hotspot_count}\nself (%)  cumulative (%)  function"
+    for row in r.hotspots {
+        let a = (row.self_pct * 100.0).round() / 100.0
+        let b = (row.cumulative_pct * 100.0).round() / 100.0
+        s.push("\n${row.self_cost} ($a%)  ${row.cumulative} ($b%)  ${row.name}")
+    }
+    emit_analysis(s,false)
+}

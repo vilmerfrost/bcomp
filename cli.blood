@@ -3,9 +3,9 @@ namespace bcomp
 // Command line contract: one flag table per subcommand. `--help` prints the table and `check_args`
 // checks against the same table, so a flag cannot exist without help or be ignored in silence.
 
-pub const BCOMP_VERSION: str = "1.7.0"
+pub const BCOMP_VERSION: str = "1.8.0"
 
-const COMMANDS: str = "run filter ci expand raw summarize pack read-check rules audit bench filter-bench turn0-plan turn0-export hook mcp gc torture-check"
+const COMMANDS: str = "run filter ci expand raw summarize compare flake profile pack read-check rules audit bench filter-bench turn0-plan turn0-export hook mcp gc torture-check"
 
 pub const KINDS: str = "auto|test|git|build|json|snapshot|search|mcp|generic|vitest|tsc|ci|docker|blood|lint|affected"
 
@@ -52,6 +52,24 @@ ${FLAGS_SHAPE.trim()}
         "raw" => """
 --raw-dir PATH | directory to search for raw logs by run ID (default: temp directory)
 --strip-ansi | strip ANSI escape sequences from the raw log
+"""
+        "compare" => """
+--format FORMAT | auto (default), junit or vitest
+--strict-slowdown | exit 1 on any increase in a measured test duration
+--json | test IDs and duration changes in milliseconds
+--handle | emit a redacted bsafe diff envelope with the JSON report
+"""
+        "flake" => """
+--runs N | required number of attempts (1 to 100000)
+--parallel N | concurrent attempts per batch (1 to 64, default 1)
+--until-fail | finish the first failing batch and stop
+--cwd DIR | working directory for each command
+--json | include every exit code, duration, digest and failure handle
+"""
+        "profile" => """
+--format FORMAT | auto (default), pprof-text, collapsed, cprofile or blood-profile
+--top N | number of hotspots by self cost (default 15)
+--json | report self and cumulative cost and percentages
 """
         "summarize" => """
 --gate SPEC* | parallel gate entry as NAME:EXIT[:FILE] or NAME=FILE
@@ -119,7 +137,7 @@ ${FLAGS_TRANSCRIPTS.trim()}
 """
         "mcp" => "--cache-dir PATH | state directory (default ~/.cache/bcomp)\n",
         "gc" => "--raw-dir PATH | directory with full logs (default: temp directory)\n--max-age-hours N | delete logs older than N hours (default 24)\n--json | JSON report\n",
-        "torture-check" => "--all | all 25 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line, v1.7.0\n--json | JSON report\n",
+        "torture-check" => "--all | all 28 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line, v1.8.0\n--json | JSON report\n",
         _ => "",
     }
 }
@@ -131,6 +149,9 @@ fn command_intro(sub: str) -> (str, str, str) {
         "ci" => ("Extract unique failures, assertions, the first project frame, diffs and local reruns. Saves a scrubbed capture for expand.", "bcomp ci build.log --json", "[FILE or -] [--json]"),
         "expand" => ("Print one scrubbed failure or DOM dump by ID (F1, F1@run, D1@run) with ANSI stripping on by default, without rerunning anything.", "bcomp expand F1@r1a2b3c4", "ID[@RUN] [--raw-log FILE] [--raw-dir PATH]"),
         "raw" => ("Print the full scrubbed raw log for a run ID, session ID, `latest`, or pinned bcomp-*.log path.", "bcomp raw latest", "[RUN_ID|FILE] [--raw-dir PATH] [--strip-ansi]"),
+        "compare" => ("Compare JUnit or Vitest results. Exits 1 for new failures, 2 for invalid reports.", "bcomp compare before.xml after.xml --json", "BASELINE CANDIDATE [flags]"),
+        "flake" => ("Repeat a command under load. Exits 1 if any attempt fails.", "bcomp flake --runs 6 --parallel 2 -- npm test", "--runs N [flags] -- COMMAND [ARGS...]"),
+        "profile" => ("Rank CPU hotspots by self cost. Invalid profiles exit 2.", "bcomp profile stacks.folded --top 10", "FILE|- [flags]"),
         "summarize" => ("Format parallel gate logs or JSON/JSONL gate results with PASS/FAIL verdicts and first failing assertions. Exits 0 if all pass, 1 if any gate failed.", "bcomp summarize --gate check:0:check.log --gate test:1:test.log", "[--gate SPEC...] [--json] [FILE...]"),
         "filter" => ("Use this instead of `tail` and `grep error` on a log. A plain pipe passes through unchanged unless you add --boundary tool-result.", "bcomp filter --file build.log --boundary tool-result", "[flags]"),
         "pack" => ("Use this instead of opening files one by one. Prints the files, callers, tests and commits for a task inside a token budget.", "bcomp pack --task \"retry failed uploads\" --budget 4000", "[flags]"),
@@ -167,6 +188,9 @@ Other commands (`bcomp COMMAND --help` lists flags, an example and exit codes):
   ci             summarize failures and local reruns from a CI log or stdin
   expand, raw    print a failure (F1 or F1@run) or full scrubbed raw log
   summarize      format parallel gate verdicts and first failing assertions
+  compare        compare JUnit or Vitest test outcomes and durations
+  flake          repeat a command to reproduce intermittent failures
+  profile        rank CPU hotspots from samples or timing tables
   read-check     has this file changed since I read it?
   rules match    only the rules for this file or command
   audit          where the tokens went; bench and filter-bench replay transcripts
@@ -270,6 +294,10 @@ fn flag_specs(sub: str) -> Vec<(Vec<str>, str, bool)> {
 
 /// Index of the first argument that belongs to the wrapped command of `run`, or the end.
 fn own_args_end(args: Vec<str>) -> u64 {
+    if args[0] == "flake" {
+        for k in 1u64..args.len() { if args[k] == "--" { return k } }
+        return args.len()
+    }
     if args[0] != "run" { return args.len() }
     let specs = flag_specs("run")
     let i: u64 = 1
@@ -319,7 +347,7 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         let a = args[i].clone()
         i += 1
         if !a.starts_with("-") || a == "-" {
-            if sub == "ci" || sub == "expand" || sub == "raw" || sub == "summarize" { out.push(a); continue }
+            if sub == "ci" || sub == "expand" || sub == "raw" || sub == "summarize" || sub == "compare" || sub == "profile" { out.push(a); continue }
             if sub == "rules" && out.len() == 1 { out.push(a); continue }
             let fix = if known.contains("--file") { " Use --file $a?" } else if known.contains("--task") { " Use --task \"...\"?" } else { "" }
             return .Err("$sub: unexpected argument '$a'.$fix $hint")

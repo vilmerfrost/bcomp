@@ -15,6 +15,9 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 | `bcomp expand F1[@run] [--raw-log FILE]` | Prints the scrubbed bytes for a failure (`F1`, `F1@run`) or folded DOM dump (`D1@run`) with ANSI stripping on by default, without rerunning anything. |
 | `bcomp raw [RUN_ID\|FILE]` | Prints the full scrubbed raw log for a run ID, session ID, `latest`, or pinned `bcomp-*.log` path. |
 | `bcomp summarize` | Formats parallel gate results (`--gate NAME:EXIT[:FILE]`, log files, or stdin JSON/JSONL) with PASS/FAIL verdicts and first failing assertions. |
+| `bcomp compare BASELINE CANDIDATE` | Compare JUnit XML and Vitest JSON or verbose text reports. |
+| `bcomp flake --runs N -- COMMAND` | Reproduce an intermittent failure and save each failed attempt for expansion. |
+| `bcomp profile FILE` | Rank CPU hotspots from collapsed stacks, cProfile, pprof or Blood output. |
 | `bcomp pack --task "..."` | Packs the files, callers, tests and commits a task needs into a hard token budget (4,000 by default). |
 | `bcomp rules match` | Prints only the rules that match the file or command at hand. |
 | `bcomp read-check` | Tells an agent when a file it already read has not changed. |
@@ -34,7 +37,25 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 25 adversarial checks on these promises.
+`./bcomp torture-check --all` runs 28 adversarial checks on these promises.
+
+## Compare reports, reproduce failures and find hotspots
+
+```sh
+bcomp compare before.xml after.json --json
+bcomp compare baseline.json candidate.json --strict-slowdown --handle
+bcomp flake --runs 12 --parallel 3 --until-fail --cwd app --json -- npm test
+bcomp profile stacks.folded --top 10
+bcomp profile - --format pprof-text --json < cpu.txt
+```
+
+**Compare** detects each file separately. Use `--format junit` or `--format vitest` to force a parser. JUnit uses `classname::name` when a class is present. Vitest uses `fullName`, or ancestor titles and the test title. Verbose text needs individual test rows. Paths, whitespace and hierarchy separators are normalized. Ambiguous duplicate IDs, malformed documents and unaccounted failures exit 2. Each JUnit suite must account for its declared test and failure counts.
+
+JSON lists `new_failures`, `fixed`, `persisting_failures`, `new_skips`, `added_tests` and `removed_tests`. A skipped or removed failure does not count as fixed. `regressions` and `improvements` rank changes by size in milliseconds for tests timed in both reports. New failures exit 1. `--strict-slowdown` also exits 1 on any increase. `--handle` wraps the report in a redacted bsafe diff envelope.
+
+**Flake** runs exactly the command after `--` in batches of up to `--parallel K` processes (default 1, maximum 64). Set `--runs` from 1 to 100000. With `--until-fail`, the first failing batch finishes and no further batch starts. All attempts share the working directory. Use commands safe to repeat concurrently. JSON includes pass and fail counts, the first failure number (0 if none), and each attempt's exit code and elapsed milliseconds. Failures include a digest of the exit code and both output streams. Pass the printed handle to `bcomp expand F1@RUN` for the scrubbed output. Only `stable_pass` exits 0. `flaky` and `stable_fail` exit 1.
+
+**Profile** accepts a file or `-` for stdin. Choose `--format auto` (default), `collapsed`, `cprofile`, `pprof-text` or `blood-profile`. The top 15 rows by self cost show self and inclusive costs and percentages of the full total. Folded stacks count each function once per sample and credit self cost to the leaf. Time tables use milliseconds. Blood stage rows use the same time for both columns. Sample counts from Blood's rounded percentages are estimates. An unsampled run with only a wall time shows a single wall row. Empty or damaged input exits 2.
 
 ## What a shortened output looks like
 
@@ -68,8 +89,8 @@ The private `.log.idx` sidecar stores file metadata, IDs and byte ranges measure
 | Code | Meaning |
 |---|---|
 | `0` | Success, and every `--help`. |
-| `1` | The command could not finish, for example because a file could not be written, or `torture-check` found a failure. |
-| `2` | A wrong call: an unknown command or flag, a value flag given twice, or a file or directory that does not exist. The message names it. |
+| `1` | The command could not finish, for example because a file could not be written, or a gate, comparison, repeated command or torture check failed. |
+| `2` | A wrong call: an unknown command or flag, a value flag given twice, or a file or directory that does not exist. Invalid reports and profiles also exit 2. |
 | other | `bcomp run` returns the exit code of the command it wrapped. |
 
 `bcomp hook` always exits `0`, so a mistake there can never block an agent. For Claude Code, `PostToolUse` replaces compressed Bash results through `updatedToolOutput`. It keeps stdout and stderr separate and copies `interrupted` and `isImage`. A `Read` with only a limit starts at line 1. An offset alone reads to the end. Neither entry marks the whole file as read.
@@ -127,7 +148,7 @@ Run `./bcomp audit` to profile local Claude (`~/.claude/projects`) and Codex (`~
 
 ## Local telemetry
 
-`btelemetry` 0.3.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.4.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

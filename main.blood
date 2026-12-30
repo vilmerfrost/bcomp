@@ -9,6 +9,7 @@ pub enum CliAction {
     Ci { file: str, json: bool },
     Expand { spec: str, file: str, raw_dir: str, strip_ansi: bool },
     Raw { target: str, raw_dir: str, strip_ansi: bool },
+    Analysis { opts: AnalysisOptions },
     Summarize { opts: bcomp.filter.SummarizeOptions },
     Filter { opts: bcomp.filter.FilterOptions },
     Run { opts: bcomp.filter.RunOptions },
@@ -1169,6 +1170,7 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
     if cmd == "raw" {
         return parse_raw_args(args)
     }
+    if cmd == "compare" || cmd == "profile" || cmd == "flake" { return parse_analysis(args) }
     if cmd == "summarize" {
         return parse_summarize_args(args)
     }
@@ -1348,6 +1350,7 @@ fn measured_cli(argv: Vec<str>, total: std.sync.Atomic<u64>) -> u8
                 }
                 try { std.sys.Stdio.write_out(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
             },
+            .Analysis { opts } => run_analysis(opts),
             .Summarize { opts } => {
                 let want_json = opts.as_json
                 let need_stdin = (opts.gates.is_empty() && opts.files.is_empty()) || opts.files.contains("-")
@@ -1638,7 +1641,7 @@ fn measured_cli(argv: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 }
 
 test "version_nonempty" {
-    assert(version() == "1.7.0")
+    assert(version() == "1.8.0")
 }
 
 test "expand requires a canonical ASCII failure ID" {
