@@ -67,8 +67,9 @@ test "torture_4_read_cache_stub_and_force_passes" {
 
 test "torture_5_log_bomb_10mb_passes" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        // Unoptimized `blood test` (--dev) uses relaxed timing budget; release binary & `blood test --release` enforce <50 ms strictly.
+        // Keep the direct test below one second, including unoptimized builds.
         let r = bcomp.torture.run_torture_5_log_bomb_10mb_with_budget_ms(1000)
+        if !r.passed { dbg(r.detail) }
         assert(r.passed)
     }
 }

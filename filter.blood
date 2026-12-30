@@ -604,136 +604,7 @@ priv fn has_file_line_col_pattern(s: str) -> bool {
     false
 }
 
-pub fn is_critical_error_line(line: str) -> bool {
-    let t = trim_ascii_str(line)
-    if t.is_empty() {
-        return false
-    }
-    // Fast exact-prefix checks first (no allocation)
-    if t == "FAIL"
-        || t == "======="
-        || t == "<<<<<<<"
-        || t == ">>>>>>>"
-        || t.starts_with("<<<<<<< ")
-        || t.starts_with(">>>>>>> ")
-        || t.starts_with("E   ")
-        || t.starts_with("E\t")
-        || t.starts_with("● ")
-        || t.starts_with("✗ ")
-        || t.starts_with("× ")
-        || t.starts_with("✖ ")
-    {
-        return true
-    }
 
-    // Lowercase once and use fast native str.contains
-    let lo = to_ascii_lower_str(t)
-    if lo.contains("fail") {
-        if lo.contains("live-fail")
-            || lo.contains("failed")
-            || lo.contains("failure")
-            || lo.contains("fail:")
-            || lo.contains("--- fail:")
-            || lo.starts_with("fail ")
-            || lo.starts_with("fail\t")
-            || ((lo.contains(" fail ") || lo.contains("... fail")) && !lo.contains("0 fail"))
-        {
-            return true
-        }
-    }
-    if lo.contains("err") {
-        if lo.contains("error:")
-            || lo.contains("error[")
-            || lo.contains("error ts")
-            || lo.contains("err:")
-            || lo.contains("err!")
-            || lo.contains("[error]")
-            || lo.contains("syntaxerror")
-            || lo.contains("typeerror")
-            || lo.contains("valueerror")
-            || lo.contains("keyerror")
-            || lo.contains("attributeerror")
-            || lo.contains("importerror")
-            || lo.contains("modulenotfounderror")
-            || lo.contains("runtimeerror")
-            || lo.contains("nameerror")
-            || lo.contains("indexerror")
-            || lo.contains("zerodivisionerror")
-            || lo.contains("referenceerror")
-            || lo.contains("rangeerror")
-            || lo.contains("bus error")
-            || lo.contains("\"level\":\"error\"")
-            || lo.contains("\"level\": \"error\"")
-            || lo.contains("\"status\":\"error\"")
-            || lo.contains("\"status\": \"error\"")
-            || ((lo.contains(" error ") || lo.starts_with("error ") || lo.ends_with(" error"))
-                && !lo.contains("0 error")
-                && !lo.contains("no error"))
-        {
-            return true
-        }
-    }
-    if lo.contains("blood trap:")
-        || lo.contains("blood failure:")
-        || lo.contains("traceback")
-        || lo.contains("stack trace")
-        || lo.contains("stack backtrace")
-        || lo.contains("backtrace:")
-        || lo.contains("caused by:")
-        || lo.contains("panicked")
-        || lo.contains("panic:")
-        || lo.contains("fatal:")
-        || lo.contains("fatal ")
-        || lo.contains("exception")
-        || lo.contains("assertion")
-        || lo.contains("assert ")
-        || lo.contains("denied")
-        || lo.contains("eperm")
-        || lo.contains("eacces")
-        || lo.contains("enoent")
-        || lo.contains("econnrefused")
-        || lo.contains("etimedout")
-        || lo.contains("enospc")
-        || lo.contains("segfault")
-        || lo.contains("segmentation fault")
-        || lo.contains("sigsegv")
-        || lo.contains("sigabrt")
-        || lo.contains("sigkill")
-        || lo.contains("sigterm")
-        || lo.contains("core dumped")
-        || lo.contains("out of memory")
-        || lo.contains("oom-kill")
-        || lo.contains("exit code")
-        || lo.contains("exit status")
-        || lo.contains("exited with")
-        || lo.contains("non-zero")
-        || lo.contains("uncaught ")
-        || lo.contains("unhandled")
-        || lo.contains("undefined reference")
-        || lo.contains("unresolved")
-        || lo.contains("cannot find")
-        || lo.contains("command not found")
-        || lo.contains("no such file")
-        || lo.contains("merge conflict")
-        || lo.contains("conflict (")
-        || lo.contains("unmerged")
-        || lo.contains("[rejected]")
-        || lo.contains("\"ok\":false")
-        || lo.contains("\"ok\": false")
-        || lo.contains("not ok ")
-        || lo.contains("mismatch")
-        || lo.contains("expected:")
-        || lo.contains("received:")
-    {
-        return true
-    }
-    if has_file_line_col_pattern(t)
-        && (lo.contains("error") || lo.contains("warn") || lo.contains("fail") || lo.contains("got ") || lo.contains("want "))
-    {
-        return true
-    }
-    false
-}
 
 priv fn is_diagnostic_continuation(line: str) -> bool {
     let t = trim_ascii_str(line)
@@ -1188,7 +1059,7 @@ pub fn classify_output(cmd_hint: str, clean_lines: Vec<str>, clean_text: str) ->
         if t.starts_with("test result:")
             || (t.starts_with("File \"") && is_runner_frame(t) && is_frame_head(t))
             || t.starts_with("=== RUN ")
-            || t.starts_with("--- PASS:")
+            || passed_row(t) || skipped_row(t) || t.starts_with("FAIL:")
             || t.starts_with("--- FAIL:")
             || t.starts_with("ok listed=")
             || t.starts_with("Test Suites:")
@@ -1286,7 +1157,9 @@ priv fn is_pure_dots_or_progress(t: str) -> bool {
 
 priv fn is_unambiguous_passing_test_line(t: str) -> bool {
     // Unambiguous passing-test lines even if the test NAME contains words like "error"/"fail"/"panic".
-    (t.starts_with("test ") && (t.ends_with("... ok") || t.ends_with("... ignored")))
+    if t.starts_with("FAIL") || t.starts_with("--- FAIL:") || t.starts_with("LIVE-FAIL") { return false }
+    (passed_row(t) && !t.starts_with("ok listed="))
+        || (t.starts_with("test ") && (t.ends_with("... ok") || t.ends_with("... ignored")))
         || t.ends_with(" ... ok")
         || t.ends_with(" ... skipped")
         || t.ends_with(" PASSED")
@@ -1552,7 +1425,7 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
                 passing_collapsed = passing_collapsed + 1
             } else {
                 keep[i] = true
-                if is_diagnostic_continuation(line) {
+                if is_diagnostic_continuation(line) || test_detail(t) {
                     must_keep[i] = true
                 }
             }
@@ -4046,168 +3919,12 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     let in_diag = false
     let mocha_detail = false
     let diag_streak: u64 = 0
-    let line_hit = false
-    let prev_alpha = false
-
-    // Single-pass byte scanner: finds line boundaries AND Stage-1 error triggers in one pass over `body`.
-    while pos <= n {
-        let is_eol = pos == n || body[pos] == 10u8
-        if !is_eol {
-            if !line_hit && line_no >= head_n && !(in_diag && diag_streak < 24) {
-                let raw_b = body[pos]
-                let c = raw_b | 32u8
-                let cur_alpha = c >= 97u8 && c <= 122u8
-                if prev_alpha && raw_b != 69u8 && raw_b != 70u8 {
-                    prev_alpha = cur_alpha
-                    pos = pos + 1
-                    continue
-                }
-                prev_alpha = cur_alpha
-                if cur_alpha {
-                    if pos + 3 <= n {
-                        let c1 = body[pos + 1] | 32u8
-                        let c2 = body[pos + 2] | 32u8
-                        match c {
-                            101u8 => {
-                                if (c1 == 114u8 && c2 == 114u8)
-                                    || (c1 == 120u8 && (c2 == 99u8 || c2 == 105u8 || c2 == 112u8))
-                                    || (c1 == 112u8 && c2 == 101u8)
-                                    || (c1 == 97u8 && c2 == 99u8)
-                                    || (c1 == 110u8 && c2 == 111u8)
-                                    || (c1 == 99u8 && c2 == 111u8)
-                                    || (c1 == 116u8 && c2 == 105u8)
-                                    || (pos == line_start && raw_b == 69u8 && (body[pos + 1] == 9u8 || (body[pos + 1] == 32u8 && body[pos + 2] == 32u8)))
-                                {
-                                    line_hit = true
-                                }
-                            },
-                            102u8 => {
-                                if (c1 == 97u8 && (c2 == 105u8 || c2 == 116u8))
-                                    || ((is_test || is_build) && ((c1 == 105u8 && c2 == 110u8) || (c1 == 111u8 && c2 == 117u8)))
-                                {
-                                    line_hit = true
-                                }
-                            },
-                            112u8 => {
-                                if c1 == 97u8 && (c2 == 110u8 || (is_test && c2 == 115u8)) {
-                                    line_hit = true
-                                }
-                            },
-                            116u8 => {
-                                if (c1 == 114u8 && c2 == 97u8) || (is_test && c1 == 101u8 && c2 == 115u8) {
-                                    line_hit = true
-                                }
-                            },
-                            115u8 => {
-                                if (c1 == 101u8 && c2 == 103u8)
-                                    || (c1 == 105u8 && c2 == 103u8)
-                                    || (c1 == 116u8 && c2 == 97u8 && pos + 3 < n && (body[pos + 3] | 32u8) == 99u8)
-                                    || (is_test && ((c1 == 107u8 && c2 == 105u8) || (c1 == 104u8 && c2 == 111u8)))
-                                {
-                                    line_hit = true
-                                }
-                            },
-                            97u8 => {
-                                if c1 == 115u8 && c2 == 115u8 { line_hit = true }
-                            },
-                            100u8 => {
-                                if c1 == 101u8 && c2 == 110u8 { line_hit = true }
-                            },
-                            99u8 => {
-                                if pos + 3 < n {
-                                    let c3 = body[pos + 3] | 32u8
-                                    if (c1 == 97u8 && ((c2 == 117u8 && c3 == 115u8) || (c2 == 110u8 && c3 == 110u8)))
-                                        || (c1 == 111u8 && ((c2 == 114u8 && c3 == 101u8) || (c2 == 110u8 && c3 == 102u8) || (c2 == 109u8 && c3 == 109u8)))
-                                    {
-                                        line_hit = true
-                                    }
-                                }
-                            },
-                            98u8 => {
-                                if (c1 == 97u8 && c2 == 99u8)
-                                    || (c1 == 108u8 && c2 == 111u8)
-                                    || (c1 == 117u8 && c2 == 115u8 && pos + 3 < n && body[pos + 3] == 32u8)
-                                {
-                                    line_hit = true
-                                }
-                            },
-                            117u8 => {
-                                if c1 == 110u8 && (c2 == 99u8 || c2 == 104u8 || c2 == 100u8 || c2 == 114u8 || c2 == 109u8) {
-                                    line_hit = true
-                                }
-                            },
-                            111u8 => {
-                                if pos + 3 < n && ((c1 == 117u8 && c2 == 116u8 && body[pos + 3] == 32u8) || (c1 == 111u8 && c2 == 109u8 && body[pos + 3] == 45u8)) {
-                                    line_hit = true
-                                }
-                            },
-                            109u8 => {
-                                if (c1 == 101u8 && c2 == 114u8) || (c1 == 105u8 && c2 == 115u8) {
-                                    line_hit = true
-                                }
-                            },
-                            110u8 => {
-                                if c1 == 111u8 && pos + 3 < n {
-                                    let d2 = body[pos + 2]
-                                    let d3 = body[pos + 3]
-                                    if (c2 == 110u8 && d3 == 45u8)
-                                        || (d2 == 32u8 && (d3 | 32u8) == 115u8)
-                                        || (c2 == 116u8 && d3 == 32u8)
-                                    {
-                                        line_hit = true
-                                    }
-                                }
-                            },
-                            114u8 => {
-                                if (c1 == 101u8 && c2 == 99u8) || (is_test && c1 == 97u8 && c2 == 110u8) {
-                                    line_hit = true
-                                }
-                            },
-                            108u8 => {
-                                if c1 == 105u8 && c2 == 118u8 { line_hit = true }
-                            },
-                            119u8 => {
-                                if (is_test || is_build) && c1 == 97u8 && c2 == 114u8 { line_hit = true }
-                            },
-                            120u8 => {
-                                if is_test && (c1 == 102u8 || c1 == 112u8) && c2 == 97u8 { line_hit = true }
-                            },
-                            _ => {},
-                        }
-                    }
-                } else if raw_b == 27u8 && pos + 1 < n && body[pos + 1] == 91u8 {
-                    let j = pos + 2
-                    while j < n && body[j] != 10u8 {
-                        let cb = body[j]
-                        if cb >= 64u8 && cb <= 126u8 {
-                            j = j + 1
-                            break
-                        }
-                        j = j + 1
-                    }
-                    pos = j
-                    continue
-                } else if raw_b == 226u8 || raw_b == 195u8 || (is_test && raw_b == 41u8) {
-                    line_hit = true
-                } else if pos + 3 <= n {
-                    if (raw_b == 60u8 && body[pos + 1] == 60u8 && body[pos + 2] == 60u8)
-                        || (raw_b == 62u8 && body[pos + 1] == 62u8 && body[pos + 2] == 62u8)
-                        || (raw_b == 91u8 && (body[pos + 1] | 32u8) == 114u8 && (body[pos + 2] | 32u8) == 101u8)
-                        || (raw_b == 34u8 && (body[pos + 1] | 32u8) == 111u8 && (body[pos + 2] | 32u8) == 107u8)
-                    {
-                        line_hit = true
-                    }
-                }
-            }
-            pos = pos + 1
-            continue
-        }
-
-        // End of line (or EOF)
-        if pos == n && line_start == n {
-            break
-        }
-        let line_end = pos
+    while pos < n {
+        line_start = pos
+        let line_end = std.bytes.next_line(body, mut pos)
+        let row = trimmed_bytes(body[line_start..line_end])
+        let line_hit = critical_bytes(row) || std.bytes.find_byte(row, 0, row.len(), 27) < row.len()
+            || ((is_test || is_build) && summary_candidate(row))
         let slot = line_no & 15u64
         tail_starts[slot] = line_start
         tail_ends[slot] = line_end
@@ -4278,10 +3995,7 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
         }
 
         line_no = line_no + 1
-        line_hit = false
-        prev_alpha = false
-        pos = pos + 1
-        line_start = pos
+
     }
 
     let total_lines = line_no
@@ -4374,11 +4088,12 @@ priv fn first_ci_match(raw: [u8], pos: u64, n: u64, names: [str]) -> u64 {
 priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64) -> u64 {
     match to_ascii_lower_byte(raw[pos]) {
         99u8 => first_ci_match(raw, pos, n, ["client_secret"]),
+        116u8 => first_ci_match(raw, pos, n, ["token"]),
         119u8 => first_ci_match(raw, pos, n, ["webhook_secret"]),
         115u8 => first_ci_match(raw, pos, n, ["signing_secret", "secret_key", "secret"]),
         114u8 => first_ci_match(raw, pos, n, ["refresh_token"]),
         112u8 => first_ci_match(raw, pos, n, ["private_token", "private_key", "password", "passwd"]),
-        97u8 => first_ci_match(raw, pos, n, ["access_token", "api_secret", "app_secret", "auth_token", "api_key", "apikey"]),
+        97u8 => first_ci_match(raw, pos, n, ["access_token", "api_secret", "app_secret", "auth_token", "api_key", "apikey", "authorization"]),
         106u8 => first_ci_match(raw, pos, n, ["jwt_secret"]),
         120u8 => first_ci_match(raw, pos, n, ["x-api-key"]),
         105u8 => first_ci_match(raw, pos, n, ["id_token"]),
@@ -4389,7 +4104,7 @@ priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64) -> u64 {
 /// True for bytes that can start a secret: `-` (PEM) and the first letters of token prefixes and key names.
 priv fn is_secret_start_byte(b: u8) -> bool {
     match to_ascii_lower_byte(b) {
-        45u8 | 97u8 | 98u8 | 99u8 | 103u8 | 105u8 | 106u8 | 112u8 | 114u8 | 115u8 | 119u8 | 120u8 => true,
+        45u8 | 97u8 | 98u8 | 99u8 | 103u8 | 105u8 | 106u8 | 112u8 | 114u8 | 115u8 | 116u8 | 119u8 | 120u8 => true,
         _ => false,
     }
 }
@@ -4445,6 +4160,21 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
 
     while i < stop {
         let b = raw[i]
+        // A URL may carry a database password or a token in the authority.
+        // Leave the host and path intact, and never search into the next URL.
+        if b == 58 && i + 3 < n && raw[i + 1] == 47 && raw[i + 2] == 47 {
+            let at = i + 3
+            while at < n && !is_ascii_space(raw[at]) && raw[at] != 47 && raw[at] != 63 && raw[at] != 35 && raw[at] != 64 {
+                at += 1
+            }
+            if at < n && raw[at] == 64 && at > i + 3 {
+                out.push_bytes(raw[run..i + 3])
+                out.push_str("[REDACTED]")
+                run = at
+                i = at
+                continue
+            }
+        }
         if !is_secret_start_byte(b) {
             i = i + 1
             continue
@@ -4590,6 +4320,11 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
                     while sep_end < n && (raw[sep_end] == 32u8 || raw[sep_end] == 9u8) {
                         sep_end = sep_end + 1
                     }
+                    if slice_starts_with_ci(raw, i, n, "authorization") {
+                        if slice_starts_with_ci(raw, sep_end, n, "bearer ") { sep_end += 7 }
+                        else if slice_starts_with_ci(raw, sep_end, n, "basic ") { sep_end += 6 }
+                        while sep_end < n && (raw[sep_end] == 32 || raw[sep_end] == 9) { sep_end += 1 }
+                    }
                     if sep_end < n && raw[sep_end] != 10u8 && raw[sep_end] != 13u8 {
                         if raw[sep_end] == 34u8 || raw[sep_end] == 39u8 {
                             let q = raw[sep_end]
@@ -4728,6 +4463,7 @@ pub fn gc_raw_logs_with_age_ns(
                 std.sys.IoError { .. } => false
             }
             if rm_ok {
+                let _ = try { std.sys.Fs.remove("$full.idx")?; true } catch { std.sys.IoError { .. } => false }
                 report.removed = report.removed + 1
                 report.freed_bytes = report.freed_bytes + st.len
             } else {
@@ -4836,7 +4572,9 @@ priv fn finalize_non_verbatim(
     raw_len: u64,
     raw_tok: u64,
 ) -> FilterResult {
-    let safe = redact_tokens(bytes)
+    let safe = if kind is .Test || kind is .Vitest || kind is .Ci || kind is .Blood {
+        redact_secrets(bytes)
+    } else { redact_tokens(bytes) }
     let safe_len = safe.len()
     FilterResult {
         output: move safe,
@@ -4871,7 +4609,7 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     }
 
     // Keep the short-output fast path for general-purpose filters.
-    if raw_len <= threshold && !domain_active(opts.kind, opts.cmd_hint) && !(opts.kind is .Auto && domain_kind(opts.cmd_hint, "").is_some()) {
+    if raw_len <= threshold && !contains_test_noise(raw) && !domain_active(opts.kind, opts.cmd_hint) && !(opts.kind is .Auto && domain_kind(opts.cmd_hint, "").is_some()) {
         let detected = if opts.kind is .Auto {
             if classify_from_cmd(opts.cmd_hint) is .Some(ck) {
                 ck
@@ -4920,7 +4658,10 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         // File paths, commit boundaries and grouped hits require the full parser.
         if !(kind is .Git || kind is .Search || (kind is .Build &&
             (str_contains_ci(eff_cmd_hint, "ruff") || str_contains_ci(eff_cmd_hint, "eslint")))) {
-            let inner_comp = if domain_active(kind, eff_cmd_hint) {
+            let inner_comp = if kind is .Test || kind is .Vitest {
+                let all = strip_ansi_and_cr(body_slice)
+                compact_runner(all.view_of(), kind, max_lines, eff_cmd_hint)
+            } else if domain_active(kind, eff_cmd_hint) {
                 let all = strip_ansi_and_cr(body_slice)
                 compress_domain(kind, split_lines_fast(bytes_to_lossy_str(all.view_of())), max_lines)
             } else { compress_large_streaming(body_slice, kind, max_lines) }
@@ -4939,12 +4680,15 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
 
     let clean_bytes = strip_ansi_and_cr(body_slice)
     let clean_str = bytes_to_lossy_str(clean_bytes.view_of())
-    let lines = split_lines_fast(clean_str)
+    let sample = if clean_str.len() > 32768 { clean_str[0..clean_str.floor_char_boundary(32768)].clone() } else { clean_str.clone() }
     let kind = if opts.kind is .Auto {
-        classify_output(eff_cmd_hint, lines, clean_str)
+        classify_output(eff_cmd_hint, split_lines_fast(sample), clean_str)
     } else {
         opts.kind
     }
+
+    let runner = kind is .Test || kind is .Vitest
+    let lines = if runner { [] } else { split_lines_fast(clean_str) }
 
     // Exact-context edit-target heuristic: pass through verbatim when reading a source file
     // or a single non-lockfile git diff target in Auto mode.
@@ -4953,8 +4697,8 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
     }
 
     let inner_compressed = match kind {
-        .Vitest | .Tsc | .Ci | .Docker | .Blood => compress_domain(kind, lines, max_lines),
-        .Test => if domain_active(kind, eff_cmd_hint) { compress_domain(kind, lines, max_lines) } else { compress_test(lines, max_lines) },
+        .Tsc | .Ci | .Docker | .Blood => compress_domain(kind, lines, max_lines),
+        .Test | .Vitest => compact_runner(clean_bytes.view_of(), kind, max_lines, eff_cmd_hint),
         .Git => compress_git(lines, max_lines, eff_cmd_hint),
         .Build => compress_build(lines, max_lines),
         .Json => compress_json(clean_str, lines, max_lines),
@@ -4997,6 +4741,7 @@ priv fn save_raw_output(
     raw: [u8],
     save_dir: str,
     kind: FilterKind,
+    mut failures: FailureScan,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let dir = if !save_dir.is_empty() {
         save_dir.clone()
@@ -5030,7 +4775,18 @@ priv fn save_raw_output(
             while pos < raw.len() {
                 chunk.clear()
                 let stop = std.num.min(pos + RAW_LOG_CHUNK_BYTES, raw.len())
+                // Finish the last row before indexing. A multiline secret may
+                // consume more bytes than requested, so resume at its true end.
+                while stop < raw.len() && raw[stop - 1] != 10 {
+                    let _ = std.bytes.next_line(raw, mut stop)
+                }
                 pos = redact_range(raw, pos, stop, true, mut chunk)
+                while pos < raw.len() && raw[pos - 1] != 10 {
+                    stop = pos
+                    let _ = std.bytes.next_line(raw, mut stop)
+                    pos = redact_range(raw, pos, stop, true, mut chunk)
+                }
+                scan_failures(mut failures, chunk.view_of())
                 af.write_all(chunk.view_of())?
             }
             true
@@ -5056,6 +4812,8 @@ priv fn save_raw_output(
         } catch {
             std.sys.IoError { .. } => false
         }
+        finish_suite(mut failures)
+        if !failures.rows.is_empty() && !write_index(full, failures) { return "" }
         full
     } else {
         ""
@@ -5112,8 +4870,9 @@ pub fn filter_bytes(
         return res
     }
 
+    let failures = FailureScan {}
     let raw_path = if opts.save_raw {
-        save_raw_output(raw, opts.save_raw_dir, res.kind)
+        save_raw_output(raw, opts.save_raw_dir, res.kind, mut failures)
     } else {
         ""
     }
@@ -5123,6 +4882,7 @@ pub fn filter_bytes(
     if out_buf.len() > 0 && out_buf.view_of()[out_buf.len() - 1] != 10u8 {
         out_buf.push_byte(10u8)
     }
+    if !raw_path.is_empty() { append_ids(mut out_buf, failures) }
     let footer = format_footer(
         res.raw_tokens,
         res.out_tokens,
@@ -5572,10 +5332,11 @@ pub fn run_wrapped_command_captured(
             raw.push_bytes(raw_stdout.view_of())
             if !raw_stdout.is_empty() && !raw_stderr.is_empty() && raw_stdout[raw_stdout.len() - 1] != 10u8 { raw.push_byte(10u8) }
             raw.push_bytes(raw_stderr.view_of())
-            let path = save_raw_output(raw.view_of(), opts.save_raw_dir, opts.kind)
+            let failures = FailureScan {}
+            let path = save_raw_output(raw.view_of(), opts.save_raw_dir, opts.kind, mut failures)
             let delta = std.bytes.Bytes.new()
             delta.push_bytes(out.view_of())
-            if !path.is_empty() { delta.push_str("[bcomp raw: $path]\n") }
+            if !path.is_empty() { append_ids(mut delta, failures); delta.push_str("[bcomp raw: $path]\n") }
             return WrappedRunResult {
                 exit_code, stdout: std.bytes.Bytes.into_vec(move delta), stderr: err, bypassed: false,
                 stdout_drained_bytes: out_drained, stdout_omitted_bytes: 0,

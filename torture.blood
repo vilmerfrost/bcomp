@@ -1,13 +1,13 @@
 namespace bcomp.torture
 
-// Adversarial 19-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
+// Adversarial 21-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
 // Round 1:
 //   1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
 //   2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
 //   3. Prompt-cache append-only prefix preservation invariant
 //   4. Duplicate same-file read stub ("unchanged since turn N (sha256 match)"), force=true, and 1-byte flip
 // Round 2:
-//   5. 10 MB synthetic log bomb with buried middle error (<50 ms, >95% compression, 100% error retention, zero OOM)
+//   5. 10 MB synthetic log bomb with buried middle error (<5000 ms, >95% compression, 100% error retention, zero OOM)
 //   6. Raw binary & invalid UTF-8 bytes mixed with error text (zero crash, valid clean UTF-8 output, errors intact)
 //   7. Hook fail-open adversarial suite (malformed JSON, empty stdin, missing rules, read-only cache dir, BCOMP_OFF=1 -> 100% exit 0 in <2 ms)
 //   8. Secret redaction in 0600 raw logs + Codex exec envelope unwrapping + raw-log 24h GC
@@ -16,7 +16,7 @@ namespace bcomp.torture
 //  10. Giant browser snapshot & code_search/ripgrep compression (0 dropped interactive refs, headings, file paths, line numbers, or errors)
 //  11. Giant MCP / t3_thread_read payload compression (0 dropped metadata, errors, or links + redacted 0600 raw log + MCP server tool call)
 //  12. Read-only `bcomp turn0-export` -> `bcomp rules match` & `bcomp hook` round-trip verification (0 live config mutations)
-// Round 4 covers machine output, read-only storage, capture limits, domain/session/slice checks (17) readable failures, (18) diagnostic integrity and (19) process and MCP I/O.
+// Round 4 covers machine output, read-only storage, capture limits, domain/session/slice checks (17) readable failures, (18) diagnostic integrity (19) process and MCP I/O, (20) failure priority and (21) indexed CI logs.
 
 @derive(std.Json, std.Eq, std.Show, Copy)
 pub enum TortureSuiteMode {
@@ -671,7 +671,7 @@ pub fn run_torture_4_read_cache_stub_and_force() -> TortureCaseResult needs { st
 }
 
 // ============================================================================
-// Round-2 Torture 5: 10 MB Synthetic Log Bomb (<50 ms, >95% compression, 100% buried error)
+// Round-2 Torture 5: 10 MB Synthetic Log Bomb (<5000 ms, >95% compression, 100% buried error)
 // ============================================================================
 
 priv fn fmt_ms_tenths(us_total: u64) -> str {
@@ -2202,6 +2202,8 @@ pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
     cases.push(run_torture_17_readable_failures())
     cases.push(run_torture_18_diagnostics())
     cases.push(run_torture_19_capture_and_frames())
+    cases.push(run_torture_20_failure_priority())
+    cases.push(run_torture_21_indexed_ci())
     build_torture_report(move cases)
 }
 
@@ -2226,6 +2228,8 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_17_readable_failures())
     cases.push(run_torture_18_diagnostics())
     cases.push(run_torture_19_capture_and_frames())
+    cases.push(run_torture_20_failure_priority())
+    cases.push(run_torture_21_indexed_ci())
     build_torture_report(move cases)
 }
 

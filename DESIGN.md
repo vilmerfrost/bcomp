@@ -2,7 +2,7 @@
 
 ## Core Thesis
 
-Shrink AI agent context bloat **without forking any IDE, CLI, or agent harness** — using **one `<15 ms` native Blood `0.0.26+` binary** that profiles real token waste, compiles hard-budgeted task capsules, injects rules just-in-time, and compresses noisy tool outputs while preserving **90% prompt-cache prefix stability**.
+Shrink AI agent context bloat **without forking any IDE, CLI, or agent harness** — using **one `<15 ms` native Blood `0.0.28+` binary** that profiles real token waste, compiles hard-budgeted task capsules, injects rules just-in-time, and compresses noisy tool outputs while preserving **90% prompt-cache prefix stability**.
 
 ---
 

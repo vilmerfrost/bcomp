@@ -160,10 +160,9 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
             if !step.is_empty() { rows.push((step.clone(), false)) }
         }
         let t = line.trim()
-        let lo = to_ascii_lower_str(t)
-        let critical = is_critical_error_line(t) || lo.contains("sqlstate") || lo.contains("panic:")
-            || lo.contains("fatal:") || lo.contains("error:") || lo.contains("crash") || lo.contains("traceback")
-            || lo.contains("exception") || lo.contains("##[error") || lo.contains("failed")
+        let lo = if k is .Ci || k is .Docker { to_ascii_lower_str(t) } else { "" }
+        let critical = is_critical_error_line(t) || ((k is .Ci || k is .Docker) && !passed_row(t)
+            && (lo.contains("sqlstate") || lo.contains("crash")))
         if critical { failing = true }
         let noise = if k is .Ci {
             let job = to_ascii_lower_str(step)
@@ -182,7 +181,7 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
         } else {
             let must_keep = critical || is_summary_line(t) || is_diagnostic_continuation(line)
                 || (test_output && (is_failure_section_start(t) || is_silent_test_regression_line(line)
-                    || (failing && (line.starts_with("    ") || t.starts_with("- ") || t.starts_with("+ ") || t.starts_with("❯ ")))))
+                    || (failing && (line.starts_with("    ") || test_detail(t)))))
                 || (k is .Docker && (lo.contains("healthcheck") || lo.contains("get /health") || lo.contains("unhealthy")))
             if !must_keep && ordinary >= max_lines {
                 fold_line(mut omitted, line)

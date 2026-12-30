@@ -11,6 +11,8 @@ bcomp profiles and compiles context windows for AI coding agents in a single nat
 |---|---|
 | `bcomp run -- <cmd>` | Runs a command and prints compressed output. Error lines and the exit code are kept. |
 | `bcomp filter` | Compresses test, git, build, JSON, search, snapshot and MCP output from stdin or a file. Plain pipes pass through verbatim unless you add `--boundary tool-result`. |
+| `bcomp ci [FILE or -] [--json]` | Extracts distinct failures and local reruns from a CI log. Defaults to stdin. |
+| `bcomp expand F1 [--raw-log FILE]` | Prints the scrubbed bytes for a failure without rerunning anything. |
 | `bcomp pack --task "..."` | Packs the files, callers, tests and commits a task needs into a hard token budget (4,000 by default). |
 | `bcomp rules match` | Prints only the rules that match the file or command at hand. |
 | `bcomp read-check` | Tells an agent when a file it already read has not changed. |
@@ -28,7 +30,7 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 19 adversarial checks on these promises (`19/19` pass).
+`./bcomp torture-check --all` runs 21 adversarial checks on these promises.
 
 ## What a shortened output looks like
 
@@ -37,6 +39,21 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - **The full log is one step away.** When a raw log was saved, its path is the last line of the output.
 - **Redaction.** Non-verbatim output masks recognized tokens even when the input exceeds 1 MiB. Verbatim and machine-output bypasses preserve the original bytes.
 - **Diagnostics.** Build output keeps Ruff locations and groups ESLint findings by file. Test logs retain Unicode failure titles and Mocha summaries. Git logs keep subjects and critical details with their commits, including headers between patches.
+
+## Inspect a failed CI run
+
+```sh
+bcomp ci build.log
+bcomp expand F1
+bcomp ci --json < build.log
+bcomp expand F2 --raw-log /tmp/bcomp-raw/example.log
+```
+
+`ci` strips GitHub Actions prefixes and skips setup chatter. Each entry in the JSON `failures` array has an `id`, `name`, `assertion`, first project `frame`, `diff` lines and suggested `rerun`. Missing details are empty. Review reruns before using them. The command displays suggestions and never executes them.
+
+`ci` saves a scrubbed capture. Compressed `run` and `filter` output also lists IDs when a capture with recognized failures was saved. IDs start at `F1` in first-seen order within each log. Repeated test names share one ID. `expand` defaults to the latest indexed log in the temporary `bcomp-raw` directory. For an older capture, a custom directory or separate stdout and stderr logs, pass the exact raw path printed in the footer. Missing IDs and stale indexes exit with code 2.
+
+The private `.log.idx` sidecar stores file metadata, IDs and byte ranges measured after redaction. `expand` preserves line endings. `gc` removes the index with its log. Treat captures as sensitive even after redaction. Recognition covers known token formats, credential assignments and URL credentials.
 
 ## Exit codes
 
@@ -59,9 +76,11 @@ bcomp run --kind docker -- docker compose logs
 bcomp run --kind blood -- blood test
 ```
 
-In 1.5.1, `filter` and `run` use content hints for unknown, test and build commands. Git, search, JSON, snapshot and MCP commands keep their own format. `--max-lines` limits ordinary domain output while preserving diagnostics. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists every location. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
+`filter` and `run` use content hints for unknown, test and build commands. Git, search, JSON, snapshot and MCP commands keep their own format. `--max-lines` limits ordinary domain output while preserving diagnostics. Use `--kind vitest` for Vitest or Jest. TypeScript groups repeated codes, keeps each distinct diagnostic and lists every location. CI prints the job name when it changes and removes repeated prefixes and timestamps. Compose and PostgreSQL keep SQLSTATE codes, failed health checks and crash details. A port, byte count or duration containing `200` does not imply HTTP success. Blood keeps spans, notes, hints and failures.
 
 The first `--session ID` run saves hashes and redacted one-line summaries. Reuse the ID for retries. Changes to durations such as `12ms`, `(5.1 s)` and `0.41s` leave the comparison unchanged. Printed timings stay intact. The delta reports unchanged, FIXED and NEW counts, lists fixed and unchanged summaries, and prints new failure blocks in full. Unmatched diagnostics on either stream count as new failures. The delta footer points to the redacted raw log for both streams when the write succeeds. Machine-output bypasses, interruptions and truncated captures skip session updates. Files under `$TMPDIR/bcomp-sessions/` use sanitized IDs, atomic writes and mode `0600`. Session runs sweep snapshots after 24 hours. Unwritable storage silently falls back to the usual output.
+
+On failing runs, test output drops passing and skipped names before applying the ordinary line limit. `PASS:`, `ok `, `✓`, `✔` and `PASSED` take priority over error words in test names. Assertions, expected and actual values, diffs, source locations and exit status stay visible.
 
 ## Read definitions by range
 
@@ -87,8 +106,8 @@ Median of 5 rounds on Apple Silicon macOS with a 587 KB release binary (Blood 0.
 ## Build
 
 ```sh
-blood check && blood test          # needs Blood 0.0.26
-blood build --release -o bcomp     # builds a ~2.4 MB native binary
+blood check && blood lint && blood test  # needs Blood 0.0.28
+blood build --release -o bcomp
 ```
 
 Run `./bcomp audit` to profile local Claude (`~/.claude/projects`) and Codex (`~/.codex/sessions`) transcripts read-only, or `./bcomp --help` for options (`--days`, `--limit`, `--json`, `--claude-dir`, `--codex-dir`).
@@ -97,7 +116,7 @@ Run `./bcomp audit` to profile local Claude (`~/.claude/projects`) and Codex (`~
 
 ## Local telemetry
 
-`btelemetry` 0.1.0 appends a local JSON line with the tool, a known command
+`btelemetry` 0.2.0 appends a local JSON line with the tool, a known command
 name, project directory name, elapsed time, peak RSS, stdout bytes written
 by the CLI, estimated tokens and exit status. It records no arguments or
 output content and sends nothing over the network.

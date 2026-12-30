@@ -1002,7 +1002,7 @@ priv fn render_exported_rules_toml(acc: InspectAccum) -> (str, u64) {
             continue
         }
         let body_raw = if i < acc.section_bodies.len() {
-            acc.section_bodies[i]
+            acc.section_bodies[i].clone()
         } else {
             "${s.heading}: apply ${s.source} guidance."
         }

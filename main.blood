@@ -6,6 +6,8 @@ pub enum CliAction {
     Help,
     Version,
     Audit { opts: bcomp.audit.AuditOptions },
+    Ci { file: str, json: bool },
+    Expand { id: str, file: str },
     Filter { opts: bcomp.filter.FilterOptions },
     Run { opts: bcomp.filter.RunOptions },
     FilterBench { opts: bcomp.filter_bench.FilterBenchOptions },
@@ -1014,6 +1016,27 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
     if cmd == "audit" {
         return parse_audit_args(args)
     }
+    if cmd == "ci" || cmd == "expand" {
+        let target = ""
+        let file = ""
+        let json = false
+        let i = 1u64
+        while i < args.len() {
+            if args[i] == "--json" && !json { json = true }
+            else if args[i] == "--raw-log" && i + 1 < args.len() {
+                i += 1
+                file = args[i].clone()
+            } else if target.is_empty() && args[i] != "--json" { target = args[i].clone() }
+            else { return .Error { message: "$cmd: unexpected argument '${args[i]}'" } }
+            i += 1
+        }
+        if cmd == "ci" { return .Ci { file: target, json } }
+        if !target.starts_with("F") || target.len() < 2 || target.byte(1) == 48
+            || (std.num.parse_u64(target[1..target.len()]) ?? 0u64) == 0 {
+            return .Error { message: "expand: expected a failure ID such as F1" }
+        }
+        return .Expand { id: target, file }
+    }
     if cmd == "filter" {
         return parse_filter_args(args)
     }
@@ -1163,6 +1186,24 @@ fn measured_cli(argv: Vec<str>, total: std.sync.Atomic<u64>) -> u8
                     }
                 }
                 0
+            },
+            .Ci { file, json } => {
+                let input = try {
+                    if file.is_empty() || file == "-" { std.bytes.Bytes.into_vec(std.sys.Stdio.read_all_bytes(std.u64.MAX)?) }
+                    else { std.sys.Fs.read(file)? }
+                } catch { _ => { std.sys.Stdio.eprintln("bcomp ci: cannot read input"); return 2 } }
+                let .Some(out) = bcomp.filter.ci_report(input, json, "") else {
+                    std.sys.Stdio.eprintln("bcomp ci: cannot save capture")
+                    return 1
+                }
+                try { std.sys.Stdio.write_out(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
+            },
+            .Expand { id, file } => {
+                let .Some(out) = bcomp.filter.expand_failure(id, file) else {
+                    std.sys.Stdio.eprintln("bcomp expand: missing or stale capture, or unknown failure $id")
+                    return 2
+                }
+                try { std.sys.Stdio.write_out(out)?; 0u8 } catch { std.sys.IoError { .. } => 1u8 }
             },
             .Filter { opts } => {
                 let t0 = std.perf.now_ns()
@@ -1416,7 +1457,7 @@ fn measured_cli(argv: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 }
 
 test "version_nonempty" {
-    assert(version() == "1.5.1")
+    assert(version() == "1.6.0")
 }
 
 test "invalid filter and run kinds show all supported choices" {

@@ -9,9 +9,9 @@ Before writing or editing Blood code, run:
 Never guess Rust, Zig, or Go syntax.
 
 ## Engineering Skill
-Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.26` engineering laws and shipping gate.
+Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs.org/docs/](https://bloodtools.bloodpkgs.org/docs/)) for the full Blood `0.0.28` engineering laws and shipping gate.
 
-## Blood `0.0.26` Hard Laws
+## Blood `0.0.28` Hard Laws
 - Keep new or edited functions `<= 450` lines with minimal `needs` (convention; only `btest`'s torture suite checks it mechanically, at `<= 500` lines for `fn`/`pub fn` in its own top-level files; prevents cold `--release` OOM).
 - Keep `provide { std.sys.Host }` strictly in `main.blood` and `test` blocks — never inside exported library functions.
 - Run `blood check && blood lint && blood test` (`0` lint findings) after edits (auto-syncs disk).
@@ -25,7 +25,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bcomp`)
-- Run `./bcomp torture-check --all --json` (`19/19` torture checks) after filter, auditor, pack, hook, or MCP edits.
+- Run `./bcomp torture-check --all --json` (`21/21` torture checks) after filter, auditor, pack, hook, or MCP edits.
 - Resolve relative paths with `read_cache.absolute_path` (real OS cwd via `std.sys.Fs.resolve(".")`), never `$PWD`: it goes stale when a parent spawns `bcomp` with another cwd.
 - Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `2` (runtime failure stays `1`, `bcomp hook` always exits `0`), `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets. Use documentation ranges for network fixtures.
@@ -34,6 +34,10 @@ Torture #16 checks domain compression, `run --session` and `pack --slices --json
 
 Torture #17 checks readable failures: library frames fold into one counted line, no marker hides fewer than three lines, and the raw log path is the last line.
 
-Version `1.5.1`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` in `main.blood` and tests.
+Version `1.6.0`. `cli.blood` holds one flag table per command. The table drives both `--help` and the argument check, so add a new flag there first. `pack` needs `std.tasks.Tasks` for its parallel first index; provide `std.tasks.PoolTasks` in `main.blood` and tests.
 
 Torture #18 checks large-log redaction, lint paths, failure titles, domain limits, commit attribution, grouped search matches and JSON errors. #19 checks signal forwarding, inherited pipes and multi-read MCP frames. Keep CLI and MCP kinds in `KINDS`. Bash replacements use `updatedToolOutput`. Partial reads have separate cache keys. Ignore durations only in session hashes. Slice JSON omits the text capsule.
+
+Torture #20 checks that pass and skip names yield to failures in shell, pytest, Jest and Vitest logs. Keep the borrowed byte classifier in `diagnostics.blood` ahead of name matching. Never discard an assertion, diff, frame or exit status to meet the ordinary line budget.
+
+Torture #21 checks `ci` and `expand` in `failures.blood`. Assign IDs in first-seen order within a capture. Index only scrubbed byte offsets, preserve line endings and remove the private `.log.idx` with its raw log. Keep CI reruns quoted and display-only. The dependency is `btelemetry` 0.2.0.

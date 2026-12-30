@@ -1,0 +1,72 @@
+namespace bcomp.torture
+
+pub fn run_torture_20_failure_priority() -> TortureCaseResult {
+    let bad: Vec<str> = []
+    let passes = "PASS: failed refresh does not fail provisioning\nPASS: ERROR: Service Unavailable retries PUT\nok panic: retry\n✓ failed timeout\n✔ error: retry\nPASSED failure\n"
+    let skips = "↓ skipped name\nSKIP: failed auth retry\ntests/test_api.py::test_error SKIPPED [ 50%]\n"
+    let failure = "FAIL: retries exhausted\nAssertionError: status\nExpected: 200\nActual: 503\n- healthy\n+ unavailable\nsrc/api.ts:72:5\nexit status 1\n"
+    let raw = "${passes.repeat(90)}${skips.repeat(90)}$failure$passes$skips"
+    for cmd in ["vitest run", "jest", "pytest", "bash checks.sh"] {
+        let res = bcomp.filter.filter_in_memory(raw, bcomp.filter.FilterOptions { cmd_hint: cmd.clone(), max_lines: 1 })
+        let out = out_text_of(res)
+        for marker in failure.lines() {
+            if !out.contains(marker) { bad.push("$cmd lost $marker") }
+        }
+        if out.contains("failed refresh") || out.contains("Service Unavailable") || out.contains("skipped name")
+            || out.contains("SKIPPED") || out.contains("failed auth") || out.len() > 400 { bad.push(cmd.clone()) }
+    }
+    TortureCaseResult { id: 20, name: "failure_priority", passed: bad.is_empty(),
+        detail: if bad.is_empty() { "passing and skipped names yield to assertions, diffs, source and status" } else { std.text.join(bad, ", ") } }
+}
+
+pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let work = make_work_dir("t21")
+    defer cleanup_dir(work)
+    let bad: Vec<str> = []
+    let secret = "ghp_${"Z".repeat(36)}"
+    let large = "PASS: failed refresh does not fail provisioning\n".repeat(25000)
+    let first = "FAIL: auth β\r\nAssertionError: password=fixture-value\r\n"
+    let second = "FAIL: checkout\r\nExpected: 1\r\nReceived: 0"
+    let raw = "$large$first$second"
+    let res = bcomp.filter.filter_bytes(raw, bcomp.filter.FilterOptions { kind: .Vitest, save_raw_dir: work.clone() })
+    let out = out_text_of(res)
+    let path = res.raw_path
+    let disk = std.sys.Fs.read_text(path) ?? ""
+    let idx = std.sys.Fs.read_text("$path.idx") ?? ""
+    if disk.len() <= 1048576 || disk.contains("fixture-value") || idx.contains("auth") || idx.len() > 160
+        || !out.contains("[F1]") || !out.contains("[F2]") || out.contains("fixture-value") { bad.push("capture") }
+    for (id, expected) in [("F1", first.replace("fixture-value", "[REDACTED]")), ("F2", second)] {
+        let bytes = bcomp.filter.expand_failure(id, path) ?? []
+        if bytes != std.bytes.of_str(expected) { bad.push(id.clone()) }
+    }
+    if bcomp.filter.expand_failure("F3", path).is_some() { bad.push("unknown ID") }
+
+    let noise = "db | LOG: database system is ready to accept connections\n".repeat(800)
+    let prefix = "linux\tRun tests\t2026-01-02T03:04:05Z "
+    let log = "$noise${prefix}tests/test_cart.py::test_tax FAILED [ 50%]\n${prefix}___ test_tax ___\n${prefix}File \"/lib/python3/site-packages/_pytest/run.py\", line 1\n${prefix}File \"src/cart.py\", line 9\n${prefix}E   assert total == 4\n${prefix}FAILED tests/test_cart.py::test_tax - assert total == 4\n${prefix}FAIL cart.test.ts > saves\n${prefix}AssertionError: $secret\n${prefix}- old\n${prefix}+ new\n${prefix}❯ src/cart.ts:8:3\n${prefix}Run bash tests/check.sh\n${prefix}FAIL: refresh\n${prefix}ERROR: token=fixture-value postgres://db:fixture-value@db.example.test/app\n$noise"
+    for json in [false, true] {
+        let report = bcomp.filter.ci_report(log, json, work) ?? ""
+        for marker in ["F1", "F2", "F3", "btest pytest tests/test_cart.py::test_tax", "E   assert total == 4", "src/cart.py",
+            "vitest run cart.test.ts", "src/cart.ts:8:3", "- old", "+ new", "bash tests/check.sh", "[REDACTED"] {
+            if !report.contains(marker) { bad.push(marker.clone()) }
+        }
+        if report.contains("F4") || report.contains("fixture-value") || report.contains(secret) || report.contains("_pytest")
+            || report.contains("ready to accept") || (json && !bcomp.filter.is_valid_json_stdout(report)) { bad.push("CI noise or secret") }
+    }
+    let suite = bcomp.filter.ci_report("FAIL suite.test.ts\nExpected: two\nActual: one\nFAIL second.test.ts\n● handles failure\n", false, work) ?? ""
+    if !suite.contains("F1 suite.test.ts\nExpected: two") || !suite.contains("F2 second.test.ts > handles failure") || suite.contains("F3") {
+        bad.push("suite headings")
+    }
+    TortureCaseResult { id: 21, name: "indexed_ci", passed: bad.is_empty(),
+        detail: if bad.is_empty() { "scrubbed offsets above 1 MiB, CRLF, unique test names and CI reruns" } else { std.text.join(bad, ", ") } }
+}
+
+test "runner priority and indexed CI" {
+    provide { std.sys.Host } {
+        let a = run_torture_20_failure_priority()
+        let b = run_torture_21_indexed_ci()
+        if !a.passed { dbg(a.detail) }
+        if !b.passed { dbg(b.detail) }
+        assert a.passed && b.passed
+    }
+}

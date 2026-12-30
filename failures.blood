@@ -1,0 +1,324 @@
+namespace bcomp.filter
+
+// Ranges refer to the scrubbed file, including its original CRLF or missing
+// final newline. Never derive offsets from display text or unsanitized input.
+@derive(std.Json)
+struct IndexedFailure {
+    id: str,
+    name: str,
+    assertion: str = "",
+    frame: str = "",
+    diff: Vec<str> = [],
+    rerun: str = "",
+}
+
+struct FailureScan {
+    rows: Vec<IndexedFailure> = [],
+    ranges: Vec<(u64, u64)> = [],
+    names: Map<str, u64> = Map.new(),
+    offset: u64 = 0,
+    current: Option<u64> = .None,
+    capture: bool = false,
+    aliases: Map<str, u64> = Map.new(),
+    script: str = "",
+    suite: str = "",
+    pending_suite: Option<(u64, u64)> = .None,
+    job: str = "",
+}
+
+fn before(s: str, separator: str) -> str {
+    let n = s.find(separator) ?? s.len()
+    s[0..n].trim()
+}
+
+fn shell_arg(s: str) -> str {
+    if !s.is_empty() && !s.starts_with("-") {
+        let safe = for i in 0u64..s.len() {
+            let b = s.byte(i)
+            if !is_ident_byte(b) && b != 46 && b != 47 && b != 58 && b != 45 { break false }
+        } else { true }
+        if safe { return s.clone() }
+    }
+    "'${s.replace("'", "'\\''")}'"
+}
+
+fn rerun_for(name: str, script: str) -> str {
+    if name.starts_with("-") { return "vitest run -t ${shell_arg(name)}" }
+    if name.contains(".py") || name.contains("::") { return "btest pytest ${shell_arg(name)}" }
+    if name.starts_with("test_") { return "btest pytest -k ${shell_arg(name)}" }
+    let file = before(name, " > ")
+    if file.contains(".test.") || file.contains(".spec.") || file.ends_with(".ts") || file.ends_with(".js") {
+        let title = if name.len() > file.len() + 3 { name[file.len() + 3..name.len()].trim() } else { "" }
+        let target = if title.is_empty() { "" } else { " -t ${shell_arg(title.replace(" > ", " "))}" }
+        return "vitest run ${shell_arg(file)}$target"
+    }
+    if !script.is_empty() && !script.starts_with("-") { return "bash ${shell_arg(script)}" }
+    if file.ends_with(".sh") { return "bash ${shell_arg(file)}" }
+    "vitest run -t ${shell_arg(name)}"
+}
+
+fn failure_title(t: str) -> str {
+    if t.starts_with("___") && t.ends_with("___") {
+        let title = t.trim_matches("_ ")
+        if title.contains("Captured ") { return "" }
+        return title
+    }
+    if t.contains("::") && (t.ends_with(" FAILED") || t.contains(" FAILED [")) { return before(t, " FAILED") }
+    for prefix in ["--- FAIL:", "FAIL:", "FAIL ", "FAIL\t", "FAILED ", "ERROR tests/", "LIVE-FAIL ", "● ", "× ", "✗ ", "✖ ", "not ok "] {
+        if t.starts_with(prefix) {
+            let name = t[prefix.len()..t.len()].trim()
+            if prefix == "ERROR tests/" { return "tests/${before(name, " - ")}" }
+            if prefix == "FAILED " {
+                if name.starts_with("(") { return "" }
+                return before(name, " - ")
+            }
+            return name
+        }
+    }
+    ""
+}
+
+fn project_frame(t: str) -> bool {
+    if is_library_frame(t) || t.contains("node_modules/") || t.contains("node:internal")
+        || t.contains("/site-packages/") || t.contains("/dist-packages/") || t.contains("/.venv/") { return false }
+    is_frame_head(t) || has_file_line_col_pattern(t) || t.starts_with("❯ ")
+        || t.contains(".py:") || t.contains(".sh:") || t.contains(".ts:") || t.contains(".js:")
+}
+
+fn diff_row(t: str) -> bool {
+    t.starts_with("- ") || t.starts_with("+ ") || t.starts_with("@@") || t.starts_with("> ")
+        || str_starts_with_ci(t, "expected") || str_starts_with_ci(t, "actual")
+        || str_starts_with_ci(t, "received") || str_starts_with_ci(t, "got:")
+        || t.starts_with("E +") || t.starts_with("E -")
+}
+
+fn start_failure(mut scan: FailureScan, name: str, start: u64, end: u64) {
+    if (try scan.names.get(name)) is .Ok(i) {
+        scan.current = .Some(i)
+        scan.capture = false
+        return
+    }
+    let i = scan.rows.len()
+    scan.names.insert(name.clone(), i)
+    scan.rows.push(IndexedFailure { id: "F${i + 1}", name: name.clone(), rerun: rerun_for(name, scan.script) })
+    scan.ranges.push((start, end))
+    scan.current = .Some(i)
+    scan.capture = true
+}
+
+// Pytest may print three headings for one test: a verbose progress row,
+// the traceback title and a final node ID. Prefer the traceback range.
+fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64) {
+    if name.contains("::") {
+        let parts = name.split("::")
+        let short = parts[parts.len() - 1]
+        if (try scan.names.get(short)) is .Ok(i) && scan.rows[i].name == short {
+            scan.rows[i].name = name.clone()
+            scan.rows[i].rerun = rerun_for(name, scan.script)
+            scan.names.insert(name.clone(), i)
+        }
+        start_failure(mut scan, name, start, end)
+        if scan.current is .Some(i) {
+            scan.aliases.insert(short.clone(), i)
+            if t.starts_with("FAILED ") && (try t.find(" - ")) is .Ok(at) && scan.rows[i].assertion.is_empty() {
+                scan.rows[i].assertion = t[at + 3..t.len()].clone()
+            }
+        }
+        return
+    }
+    if t.starts_with("___") && (try scan.aliases.get(name)) is .Ok(i) {
+        scan.current = .Some(i)
+        scan.capture = true
+        scan.ranges[i] = (start, end)
+        return
+    }
+    start_failure(mut scan, name, start, end)
+}
+
+// Jest uses a file heading before a list of named tests. Emit the file
+// itself only if the suite failed before it could report a named test.
+fn finish_suite(mut scan: FailureScan) {
+    if scan.pending_suite is .Some((a, b)) {
+        let suite = scan.suite.clone()
+        scan.pending_suite = .None
+        start_failure(mut scan, suite, a, b)
+    }
+}
+
+fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
+    let (job, _, payload) = ci_payload(line)
+    if job != scan.job {
+        finish_suite(mut scan)
+        scan.current = .None
+        scan.script = ""
+        scan.suite = ""
+        scan.job = job
+    }
+    let t = payload.trim()
+    if t.starts_with("##[error]") { t = t[9..t.len()].trim() }
+    if t.starts_with("::error::") { t = t[9..t.len()].trim() }
+    if t.is_empty() { return }
+    if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
+        || t.starts_with("##[endgroup]") || t.starts_with("Post job cleanup")
+        || t.starts_with("Test Files ") || t.starts_with("Test Suites:") || t.starts_with("===") {
+        scan.current = .None
+        return
+    }
+    if (try t.find("bash ")) is .Ok(at) {
+        let path = before(t[at + 5..t.len()].trim(), " ")
+        if path.ends_with(".sh") { scan.script = path }
+    }
+    if t.starts_with("Run ./") && t.ends_with(".sh") { scan.script = t[4..t.len()].clone() }
+    let name = failure_title(t)
+    if !name.is_empty() {
+        if t.starts_with("FAIL ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx")) {
+            finish_suite(mut scan)
+            scan.suite = name.clone()
+            scan.pending_suite = .Some((start, end))
+            scan.current = .None
+            return
+        }
+        if (t.starts_with("● ") || t.starts_with("× ")) && !scan.suite.is_empty() {
+            scan.pending_suite = .None
+            name = "${scan.suite} > $name"
+        } else {
+            finish_suite(mut scan)
+            scan.suite = ""
+        }
+        if t.starts_with("FAIL ") && name.contains(" > ") {
+            let at = name.find(" > ") ?? 0u64
+            let title = name[at + 3..name.len()].trim()
+            if (try scan.names.get(title)) is .Ok(i) && scan.rows[i].name == title {
+                scan.rows[i].name = name.clone()
+                scan.rows[i].rerun = rerun_for(name, scan.script)
+                scan.names.insert(name.clone(), i)
+                scan.current = .Some(i)
+                scan.capture = true
+                scan.ranges[i] = (start, end)
+                return
+            }
+        }
+        start_test(mut scan, name, t, start, end)
+        return
+    }
+    let assertion = t.starts_with("E ") || fold_at(t, 0, "assert ") || t.contains("AssertionError")
+        || t.starts_with("Error:") || t.starts_with("error:") || t.starts_with("TypeError:")
+        || fold_at(t, 0, "assertion failed") || t.starts_with("ERROR:") || t.starts_with("expect(")
+    if scan.pending_suite.is_some() && (assertion || diff_row(t) || project_frame(t)) { finish_suite(mut scan) }
+    if scan.current.is_none() && (assertion || t.starts_with("FATAL:") || t.starts_with("panic:") || t.starts_with("error[")) {
+        let title = if !scan.suite.is_empty() { scan.suite.clone() } else { t.clone() }
+        start_failure(mut scan, title, start, end)
+    }
+    let .Some(i) = scan.current else { return }
+    let frame = project_frame(t)
+    let diff = diff_row(t)
+    if assertion && (scan.rows[i].assertion.is_empty() || t.starts_with("E   assert ")) {
+        scan.rows[i].assertion = t.clone()
+    }
+    if frame && scan.rows[i].frame.is_empty() { scan.rows[i].frame = t.clone() }
+    if diff && !scan.rows[i].diff.contains(t) { scan.rows[i].diff.push(t.clone()) }
+    if assertion || frame || diff || t.starts_with("Traceback") || t.starts_with("at ") || t.starts_with("File \"")
+        || t.starts_with("exit ") || t.starts_with("Process completed with exit code") || t.starts_with("^")
+        || (payload.starts_with("    ") && !t.contains(" | ")) || (t.contains(" | ") && !t.contains("LOG:")) {
+        if scan.capture { scan.ranges[i] = (scan.ranges[i].0, end) }
+    }
+}
+
+fn scan_failures(mut scan: FailureScan, data: [u8]) {
+    let at = 0u64
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let raw = data[start..end]
+        let t = trimmed_bytes(raw)
+        if t.is_empty() { continue }
+        if passed_row(t) || skipped_row(t) {
+            scan.current = .None
+            continue
+        }
+        // On unprefixed output ignore ordinary rows before making a string.
+        if scan.current.is_none() && scan.pending_suite.is_none() && !begins(t, "FAIL") && !begins(t, "ERROR") && !begins(t, "LIVE-FAIL")
+            && !begins(t, "___") && !begins(t, "--- FAIL") && !begins(t, "not ok ")
+            && t[0] < 128 && t[0] != 27 && !is_ascii_digit(t[0])
+            && std.bytes.find_byte(t, 0, t.len(), 9) == t.len()
+            && !begins(t, "Run ./") && find_subslice_ascii(t, 0, t.len(), "bash ").is_none()
+            && !critical_bytes(t) { continue }
+        scan_row(mut scan, sanitize_single_line_bytes(raw), scan.offset + start, scan.offset + at)
+    }
+    scan.offset += data.len()
+}
+
+fn append_ids(mut out: std.bytes.Bytes, scan: FailureScan) {
+    for row in scan.rows { out.push_str("[${row.id}] ${safe_truncate_str(row.name, 120)}\n") }
+}
+
+fn write_index(path: str, scan: FailureScan) -> bool needs { std.sys.Fs } {
+    try {
+        let stat = std.sys.Fs.stat(path)?
+        let index = "bcomp1 ${stat.len} ${stat.modified.ns}\n"
+        for i in 0u64..scan.rows.len() {
+            let (a, b) = scan.ranges[i]
+            index.push("F${i + 1} $a $b\n")
+        }
+        std.sys.Fs.write("$path.idx", std.bytes.of_str(index))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn latest_capture() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let dir = default_raw_dir()
+    let latest = ""
+    let stamp = 0i64
+    for entry in std.sys.Fs.list(dir)? {
+        if !(entry.kind is .File) || !entry.name.starts_with("bcomp-") || !entry.name.ends_with(".log.idx") { continue }
+        let index = std.path.join(dir, entry.name)
+        let time = (std.sys.Fs.stat(index)?).modified.ns
+        if time > stamp { stamp = time; latest = index[0..index.len() - 4].clone() }
+    }
+    latest
+}
+
+pub fn expand_failure(id: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
+    try {
+        let path = if file.is_empty() { latest_capture()? } else { file.clone() }
+        if path.is_empty() { return .None }
+        let st = std.sys.Fs.stat(path)?
+        let index = std.sys.Fs.read_text("$path.idx")?.lines()
+        if index.is_empty() || index[0] != "bcomp1 ${st.len} ${st.modified.ns}" { return .None }
+        for line in index {
+            let fields = line.split(" ")
+            if fields.len() != 3 || fields[0] != id { continue }
+            let a = std.num.parse_u64(fields[1]) ?? st.len
+            let b = std.num.parse_u64(fields[2]) ?? 0u64
+            if a >= b || b > st.len { return .None }
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let out = std.bytes.Bytes.new()
+            if std.sys.Fs.read_at(fd, a, b - a, mut out)? != b - a { return .None }
+            return .Some(std.bytes.Bytes.into_vec(move out))
+        }
+        .None
+    } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+}
+
+@derive(std.Json)
+struct CiReport {
+    failures: Vec<IndexedFailure>,
+}
+
+pub fn ci_report(raw: [u8], json: bool, dir: str) -> Option<str>
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let scan = FailureScan {}
+    let path = save_raw_output(raw, dir, .Ci, mut scan)
+    if path.is_empty() { return .None }
+    if json { return .Some("${std.json.encode(CiReport { failures: move scan.rows })}\n") }
+    let out = ""
+    for row in scan.rows {
+        out.push("${row.id} ${row.name}\n")
+        if !row.assertion.is_empty() { out.push("${row.assertion}\n") }
+        if !row.frame.is_empty() { out.push("${row.frame}\n") }
+        for line in row.diff { out.push("$line\n") }
+        out.push("rerun: ${row.rerun}\n")
+    }
+    .Some(out)
+}

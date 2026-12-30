@@ -1,8 +1,8 @@
 # bcomp Status
 
-- **Version:** `1.5.1`
-- **Toolchain:** Blood `0.0.26`
-- **Status:** The 19 torture checks cover capture, redaction, diagnostic retention, session changes, slice budgets, hooks and MCP.
+- **Version:** `1.6.0`
+- **Toolchain:** Blood `0.0.28`
+- **Status:** The 21 torture checks cover failure priority, indexed CI logs, capture, redaction, diagnostic retention, session changes, slice budgets, hooks and MCP.
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
@@ -18,6 +18,12 @@
 | **Slice 4:** Antigravity (P0) + Factory Droid + Muse 5-provider support, Giant MCP/Snapshot/Search compressors, Read-Only `bcomp turn0-export`, and `12/12` torture suite | Done | 5-provider multi-account discovery & streaming parsers (`audit.blood`, `filter_bench.blood`, `bench.blood`), lossless-signal `snapshot`/`search`/`mcp` compressors (`filter.blood`, `mcp.blood`), read-only `bcomp turn0-export` (`turn0.blood`, `main.blood`), and Round-3 torture suite (`torture.blood`); `0` lint findings, **`51/51` tests passing**, **`12/12` torture checks passing**, `8.46 GB` scanned at **`710–1,276 MB/s`** (`71 MB` RSS, `0` malformed lines), **`98.0M` filter tokens saved** (`-47.3%`) across 238.7k calls |
 | **v1.5:** faster filter and pack, readable failures, one help page per command | Done | See the v1.5 summary below. `77/77` tests, `17/17` torture checks, `0` lint findings |
 | **v1.5.1** | Done | Preserve diagnostics and commit boundaries, forward signals, cap domain logs and emit smaller agent responses. Slice token counts include the JSON and its trailing newline. Savings use tenths of a percent. |
+
+## v1.6.0 changes
+
+- Scan borrowed line bytes for diagnostics and discard passing names before budgeting failing test output.
+- Assign failure IDs in scrubbed captures. `bcomp ci` reports local reruns and `bcomp expand F1` reads the indexed range.
+- Build with Blood 0.0.28 and btelemetry 0.2.0.
 
 ## v1.5.1 changes
 

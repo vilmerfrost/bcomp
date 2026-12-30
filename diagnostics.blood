@@ -1,0 +1,279 @@
+namespace bcomp.filter
+
+@inline
+fn trimmed_bytes(line: [u8]) -> [u8] from { line } {
+    let a = 0u64
+    let b = line.len()
+    while a < b && is_ascii_space(line[a]) { a += 1 }
+    while b > a && is_ascii_space(line[b - 1]) { b -= 1 }
+    line[a..b]
+}
+
+@inline
+fn begins(t: [u8], prefix: str) -> bool {
+    slice_starts_with_ascii(t, 0, t.len(), prefix)
+}
+
+@inline
+fn fold_at(t: [u8], i: u64, lower: str) -> bool {
+    if lower.len() > t.len() - i { return false }
+    for j in 0u64..lower.len() {
+        if to_ascii_lower_byte(t[i + j]) != lower.byte(j) { return false }
+    }
+    true
+}
+
+fn passed_row(t: [u8]) -> bool {
+    if t.is_empty() { return false }
+    match t[0] {
+        80 => begins(t, "PASS:") || begins(t, "PASS ") || begins(t, "PASSED"),
+        111 => begins(t, "ok "),
+        226 => begins(t, "✓") || begins(t, "✔"),
+        45 => begins(t, "--- PASS:"),
+        _ => false,
+    }
+}
+
+fn skipped_row(t: [u8]) -> bool {
+    begins(t, "SKIP:") || begins(t, "SKIP ") || begins(t, "SKIPPED")
+        || begins(t, "↓") || begins(t, "○") || begins(t, "- skipped ")
+}
+
+pub fn is_critical_error_line(line: str) -> bool {
+    critical_bytes(trimmed_bytes(line))
+}
+
+// Match lowercase literals at the current byte only. The line and its trimmed
+// view are borrowed. A pass marker takes precedence over words in a test name.
+fn critical_bytes(t: [u8]) -> bool {
+    let n = t.len()
+    if n == 0 || passed_row(t) || skipped_row(t) { return false }
+    if slice_eq_ascii(t, 0, n, "FAIL") || slice_eq_ascii(t, 0, n, "=======")
+        || begins(t, "<<<<<<<") || begins(t, ">>>>>>>") || begins(t, "E   ") || begins(t, "E\t")
+        || begins(t, "● ") || begins(t, "✗ ") || begins(t, "× ") || begins(t, "✖ ")
+        || fold_at(t, 0, "fail ") || fold_at(t, 0, "fail\t") { return true }
+
+    let location = false
+    let diagnostic = false
+    let dot = n
+    for i in 0u64..n {
+        let c = t[i] | 32u8
+        if c == 46 { dot = i }
+        if (c == 58 || c == 40) && i + 1 < n && is_ascii_digit(t[i + 1]) {
+            let j = i + 2
+            while j < n && is_ascii_digit(t[j]) { j += 1 }
+            if j < n && ((c == 58 && dot < i && i - dot <= 40 && t[j] == 58)
+                || (c == 40 && t[j] == 44 && j + 1 < n && is_ascii_digit(t[j + 1]))) { location = true }
+        }
+        if c == 101 && i + 4 < n && (t[i + 1] | 32u8) == 114 && fold_at(t, i, "error") {
+            diagnostic = true
+            if (i == 0 || t[i - 1] == 32) && (i + 5 == n || t[i + 5] == 32)
+                && !(i >= 2 && t[i - 2] == 48) && !(i >= 3 && fold_at(t, i - 3, "no ")) { return true }
+        }
+        if c == 102 && i + 3 < n && (t[i + 1] | 32u8) == 97 && fold_at(t, i, "fail") {
+            diagnostic = true
+            if i > 0 && t[i - 1] == 32 && !(i >= 2 && t[i - 2] == 48)
+                && ((i + 4 < n && t[i + 4] == 32) || (i >= 4 && fold_at(t, i - 4, "... "))) { return true }
+        }
+        if c == 119 && (fold_at(t, i, "warn") || fold_at(t, i, "want ")) || c == 103 && fold_at(t, i, "got ") {
+            diagnostic = true
+        }
+        if location && diagnostic { return true }
+        if i + 3 > n { break }
+        // A three-byte dispatch avoids probing every literal that begins
+        // with a common letter. The final comparison checks punctuation too.
+        let key = ((t[i].to_u32() << 16u32) | (t[i + 1].to_u32() << 8u32) | t[i + 2].to_u32()) | 0x202020u32
+        let hit = match key {
+            0x226c65 => fold_at(t, i, "\"level\":\"error\"")
+                || fold_at(t, i, "\"level\": \"error\""),
+            0x226f6b => fold_at(t, i, "\"ok\":false")
+                || fold_at(t, i, "\"ok\": false"),
+            0x227374 => fold_at(t, i, "\"status\":\"error\"")
+                || fold_at(t, i, "\"status\": \"error\""),
+            0x23237b => fold_at(t, i, "##[error"),
+            0x616374 => fold_at(t, i, "actual:"),
+            0x617373 => fold_at(t, i, "assertion")
+                || fold_at(t, i, "assert "),
+            0x617474 => fold_at(t, i, "attributeerror"),
+            0x626163 => fold_at(t, i, "backtrace:"),
+            0x626c6f => fold_at(t, i, "blood trap:")
+                || fold_at(t, i, "blood failure:"),
+            0x627573 => fold_at(t, i, "bus error"),
+            0x63616e => fold_at(t, i, "cannot find"),
+            0x636175 => fold_at(t, i, "caused by:"),
+            0x636f6d => fold_at(t, i, "command not found"),
+            0x636f6e => fold_at(t, i, "conflict ("),
+            0x636f72 => fold_at(t, i, "core dumped"),
+            0x64656e => fold_at(t, i, "denied"),
+            0x656163 => fold_at(t, i, "eacces"),
+            0x65636f => fold_at(t, i, "econnrefused"),
+            0x656e6f => fold_at(t, i, "enoent")
+                || fold_at(t, i, "enospc"),
+            0x657065 => fold_at(t, i, "eperm"),
+            0x657272 => fold_at(t, i, "error:")
+                || fold_at(t, i, "error[")
+                || fold_at(t, i, "error ts")
+                || fold_at(t, i, "err:")
+                || fold_at(t, i, "err!"),
+            0x657469 => fold_at(t, i, "etimedout"),
+            0x657863 => fold_at(t, i, "exception"),
+            0x657869 => fold_at(t, i, "exit code")
+                || fold_at(t, i, "exit status")
+                || fold_at(t, i, "exited with")
+                || fold_at(t, i, "exit="),
+            0x657870 => fold_at(t, i, "expected:"),
+            0x666169 => fold_at(t, i, "failed")
+                || fold_at(t, i, "failure")
+                || fold_at(t, i, "fail:"),
+            0x666174 => fold_at(t, i, "fatal:")
+                || fold_at(t, i, "fatal "),
+            0x696d70 => fold_at(t, i, "importerror"),
+            0x696e64 => fold_at(t, i, "indexerror"),
+            0x6b6579 => fold_at(t, i, "keyerror"),
+            0x6c6976 => fold_at(t, i, "live-fail"),
+            0x6d6572 => fold_at(t, i, "merge conflict"),
+            0x6d6973 => fold_at(t, i, "mismatch"),
+            0x6d6f64 => fold_at(t, i, "modulenotfounderror"),
+            0x6e616d => fold_at(t, i, "nameerror"),
+            0x6e6f20 => fold_at(t, i, "no such file"),
+            0x6e6f6e => fold_at(t, i, "non-zero"),
+            0x6e6f74 => fold_at(t, i, "not ok "),
+            0x6f6f6d => fold_at(t, i, "oom-kill"),
+            0x6f7574 => fold_at(t, i, "out of memory"),
+            0x70616e => fold_at(t, i, "panicked")
+                || fold_at(t, i, "panic:"),
+            0x72616e => fold_at(t, i, "rangeerror"),
+            0x726563 => fold_at(t, i, "received:"),
+            0x726566 => fold_at(t, i, "referenceerror"),
+            0x72756e => fold_at(t, i, "runtimeerror"),
+            0x736567 => fold_at(t, i, "segfault")
+                || fold_at(t, i, "segmentation fault"),
+            0x736967 => fold_at(t, i, "sigsegv")
+                || fold_at(t, i, "sigabrt")
+                || fold_at(t, i, "sigkill")
+                || fold_at(t, i, "sigterm"),
+            0x737461 => fold_at(t, i, "stack trace")
+                || fold_at(t, i, "stack backtrace"),
+            0x73796e => fold_at(t, i, "syntaxerror"),
+            0x747261 => fold_at(t, i, "traceback"),
+            0x747970 => fold_at(t, i, "typeerror"),
+            0x756e63 => fold_at(t, i, "uncaught "),
+            0x756e64 => fold_at(t, i, "undefined reference"),
+            0x756e68 => fold_at(t, i, "unhandled"),
+            0x756e6d => fold_at(t, i, "unmerged"),
+            0x756e72 => fold_at(t, i, "unresolved"),
+            0x76616c => fold_at(t, i, "valueerror"),
+            0x7a6572 => fold_at(t, i, "zerodivisionerror"),
+            0x7b6572 => fold_at(t, i, "[error]"),
+            0x7b7265 => fold_at(t, i, "[rejected]"),
+            _ => false,
+        }
+        if hit { return true }
+    }
+    false
+}
+
+fn summary_candidate(t: [u8]) -> bool {
+    if t.is_empty() { return false }
+    is_ascii_digit(t[0]) || begins(t, "===") || begins(t, "___") || begins(t, "ok listed=")
+        || fold_at(t, 0, "test") || fold_at(t, 0, "ran ") || fold_at(t, 0, "finished ")
+        || fold_at(t, 0, "found ") || fold_at(t, 0, "summary") || fold_at(t, 0, "warn")
+        || begins(t, "SKIP") || begins(t, "XPASS") || begins(t, "XFAIL")
+}
+
+fn test_detail(t: str) -> bool {
+    t.starts_with("- ") || t.starts_with("+ ") || t.starts_with("❯ ") || t.starts_with("@@")
+        || str_starts_with_ci(t, "expected") || str_starts_with_ci(t, "actual")
+        || str_starts_with_ci(t, "received") || has_file_line_col_pattern(t)
+        || t.contains(".py:") || t.contains(".sh:") || t.contains(".ts:") || t.contains(".js:")
+}
+
+fn contains_test_noise(raw: [u8]) -> bool {
+    let pos = 0u64
+    while pos < raw.len() {
+        let start = pos
+        let end = std.bytes.next_line(raw, mut pos)
+        let t = trimmed_bytes(raw[start..end])
+        if passed_row(t) || skipped_row(t) || begins(t, "FAIL:") || begins(t, "FAILED ") { return true }
+    }
+    false
+}
+
+fn pytest_status(t: [u8], status: str) -> bool {
+    if t.len() <= status.len() || begins(t, "FAIL") || begins(t, "--- FAIL:") || begins(t, "LIVE-FAIL")
+        || begins(t, "E ") || begins(t, "Assertion") || begins(t, "- ") || begins(t, "+ ") { return false }
+    let from = if t.len() > 32 { t.len() - 32 } else { 0u64 }
+    let .Some(at) = find_subslice_ascii(t, from, t.len(), status) else { return false }
+    let end = at + status.len()
+    end == t.len() || (end + 1 < t.len() && t[end] == 32 && (t[end + 1] == 91 || t[end + 1] == 40))
+}
+
+// Drop confirmed passing names before the head, tail or line budget can
+// reintroduce them. Keep skipped names on green runs as regression evidence.
+fn compact_runner(raw: [u8], kind: FilterKind, limit: u64, cmd: str) -> str {
+    let lines: Vec<str> = []
+    let skips: Vec<(u64, u64, u64)> = []
+    let pos = 0u64
+    let hidden = 0u64
+    let failed = false
+    let omitted = 0u64
+    while pos < raw.len() {
+        let start = pos
+        let end = std.bytes.next_line(raw, mut pos)
+        let t = trimmed_bytes(raw[start..end])
+        if (passed_row(t) && !begins(t, "ok listed=")) || pytest_status(t, " PASSED") {
+            hidden += 1
+            continue
+        }
+        if skipped_row(t) || pytest_status(t, " SKIPPED") || pytest_status(t, " ... skipped") {
+            if !failed { skips.push((lines.len(), start, end)) }
+            hidden += 1
+            continue
+        }
+        let critical = critical_bytes(t)
+        if !failed && critical && !begins(t, "exit code 0") && !begins(t, "exit status 0")
+            && find_subslice_ascii(t, 0, t.len(), "0 failed").is_none() { failed = true }
+        // Once the ordinary budget is full, keep scanning borrowed rows.
+        // Leave the tail and potential traceback, warning and diff lines
+        // to the runner parser. A failing block may contain arbitrary text.
+        if raw.len() > LARGE_LOG_FAST_BYTES && !failed && !critical && lines.len() >= limit
+            && raw.len() - end > 4096 && !summary_candidate(t) && !begins(t, "File ") && !begins(t, "at ")
+            && !begins(t, "❯ ") && !begins(t, "+ ") && !begins(t, "- ") && !begins(t, "> ") && !begins(t, "E ")
+            && std.bytes.find_byte(t, 0, t.len(), 58) == t.len()
+            && find_subslice_ascii(t, 0, t.len(), "Warning").is_none() {
+            omitted += 1
+            continue
+        }
+        lines.push(bytes_to_lossy_str(raw[start..end]))
+    }
+    if !failed && hidden > 0 && hidden < 3 { return bytes_to_lossy_str(raw) }
+    if !failed && !skips.is_empty() {
+        let all: Vec<str> = []
+        let next = 0u64
+        for i in 0u64..(lines.len() + 1) {
+            while next < skips.len() && skips[next].0 == i {
+                all.push(bytes_to_lossy_str(raw[skips[next].1..skips[next].2]))
+                next += 1
+            }
+            if i < lines.len() { all.push(lines[i].clone()) }
+        }
+        lines = move all
+        hidden -= skips.len()
+    }
+    let output = if domain_active(kind, cmd) { compress_domain(kind, lines, limit) } else { compress_test(lines, limit) }
+    let prefix = if hidden >= 3 { "[${filter_kind_name(kind)}: collapsed $hidden passing/skipped]\n" } else { "" }
+    if omitted >= 3 { prefix.push("... ($omitted lines omitted)\n") }
+    "$prefix$output"
+}
+
+test "pass markers beat diagnostics in test names" {
+    for p in ["PASS:", "ok ", "✓", "✔", "PASSED"] {
+        assert !is_critical_error_line("  $p failed refresh ERROR: Service Unavailable")
+    }
+    assert is_critical_error_line("FAIL: refresh")
+    assert is_critical_error_line("src/main.ts:7:1 warn")
+    assert is_critical_error_line("unhandled Exception")
+    assert !is_critical_error_line("no error here")
+}
+
+
