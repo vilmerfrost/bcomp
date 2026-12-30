@@ -1025,13 +1025,17 @@ pub fn parse_cli_args(args: Vec<str>) -> CliAction {
             if args[i] == "--json" && !json { json = true }
             else if args[i] == "--raw-log" && i + 1 < args.len() {
                 i += 1
+                if args[i].is_empty() { return .Error { message: "expand: expected a capture path" } }
                 file = args[i].clone()
             } else if target.is_empty() && args[i] != "--json" { target = args[i].clone() }
             else { return .Error { message: "$cmd: unexpected argument '${args[i]}'" } }
             i += 1
         }
         if cmd == "ci" { return .Ci { file: target, json } }
-        if !target.starts_with("F") || target.len() < 2 || target.byte(1) == 48
+        let digits = for j in 1u64..target.len() {
+            if target.byte(j) < 48 || target.byte(j) > 57 { break false }
+        } else { true }
+        if !target.starts_with("F") || target.len() < 2 || !digits || target.byte(1) == 48
             || (std.num.parse_u64(target[1..target.len()]) ?? 0u64) == 0 {
             return .Error { message: "expand: expected a failure ID such as F1" }
         }
@@ -1458,6 +1462,14 @@ fn measured_cli(argv: Vec<str>, total: std.sync.Atomic<u64>) -> u8
 
 test "version_nonempty" {
     assert(version() == "1.6.0")
+}
+
+test "expand requires a canonical ASCII failure ID" {
+    for id in ["F+1", "F0", "F01", "F１", "F1x", "F-1"] {
+        assert parse_cli_args(["expand", id.clone()]) is .Error { .. }
+    }
+    assert parse_cli_args(["expand", "F123"]) is .Expand { .. }
+    assert parse_cli_args(["expand", "F1", "--raw-log", ""]) is .Error { .. }
 }
 
 test "invalid filter and run kinds show all supported choices" {

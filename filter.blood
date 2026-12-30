@@ -4085,8 +4085,17 @@ priv fn first_ci_match(raw: [u8], pos: u64, n: u64, names: [str]) -> u64 {
 
 /// Length of the secret key name at `pos` (case-insensitive), or 0. The first byte picks the
 /// candidates, so ordinary text costs one branch. Longer names come before their own prefixes.
-priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64) -> u64 {
-    match to_ascii_lower_byte(raw[pos]) {
+priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64, include_kv: bool) -> u64 {
+    let first = to_ascii_lower_byte(raw[pos])
+    // AWS credential names are specific enough for every kind. Broader
+    // names such as "secret:" also occur in paths and source excerpts.
+    let aws = match first {
+        97u8 => first_ci_match(raw, pos, n, ["aws_secret_access_key", "aws_session_token"]),
+        115u8 => first_ci_match(raw, pos, n, ["secret_access_key"]),
+        _ => 0u64,
+    }
+    if aws > 0 || !include_kv { return aws }
+    match first {
         99u8 => first_ci_match(raw, pos, n, ["client_secret"]),
         116u8 => first_ci_match(raw, pos, n, ["token"]),
         119u8 => first_ci_match(raw, pos, n, ["webhook_secret"]),
@@ -4164,7 +4173,9 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
         // Leave the host and path intact, and never search into the next URL.
         if b == 58 && i + 3 < n && raw[i + 1] == 47 && raw[i + 2] == 47 {
             let at = i + 3
-            while at < n && !is_ascii_space(raw[at]) && raw[at] != 47 && raw[at] != 63 && raw[at] != 35 && raw[at] != 64 {
+            // Quotes, commas and closing braces end the field in structured logs.
+            while at < n && !is_ascii_space(raw[at]) && raw[at] != 47 && raw[at] != 63 && raw[at] != 35 && raw[at] != 64
+                && raw[at] != 34 && raw[at] != 39 && raw[at] != 44 && raw[at] != 125 {
                 at += 1
             }
             if at < n && raw[at] == 64 && at > i + 3 {
@@ -4302,9 +4313,9 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
         }
 
         // 6. Key-value secrets (`password=...`, `secret=...`, `API_KEY=...`, `*_API_KEY=...`, `"password": "..."`)
-        let kv_boundary = include_kv && (prev_ok || raw[i - 1] == 95u8) // allow `FOO_API_KEY=...` after '_'
+        let kv_boundary = prev_ok || raw[i - 1] == 95u8 // allow `FOO_API_KEY=...` after '_'
         if kv_boundary {
-            let klen = match_kv_secret_key_len(raw, i, n)
+            let klen = match_kv_secret_key_len(raw, i, n, include_kv)
             if klen > 0 {
                 let after_key = i + klen
                 let p = after_key

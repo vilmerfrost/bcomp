@@ -38,7 +38,7 @@ ${FLAGS_SHAPE.trim()}
 --max-capture-bytes N | memory cap per stream (default 33554432)
 """
         "ci" => "--json | return a JSON object with a failures array\n",
-        "expand" => "--raw-log FILE | read this indexed capture instead of the latest in the default directory\n",
+        "expand" => "--raw-log FILE | read an indexed bcomp-*.log file (no .. components or symlinked log or index)\n",
         "filter" => """
 --file FILE | read this file instead of stdin
 --cmd TEXT | command that made the output, helps to detect the kind
@@ -111,7 +111,7 @@ fn command_intro(sub: str) -> (str, str, str) {
     match sub {
         "run" => ("Use this instead of running a noisy command directly. Prints errors in full, folds the rest, keeps the exit code and names the file with the full output. Forwards INT and TERM during capture.", "bcomp run -- npm test", "[flags] -- COMMAND [ARG...]"),
         "ci" => ("Extract unique failures, assertions, the first project frame, diffs and local reruns. Saves a scrubbed capture for expand.", "bcomp ci build.log --json", "[FILE or -] [--json]"),
-        "expand" => ("Print one scrubbed failure range verbatim without running the command again.", "bcomp expand F1 --raw-log build.log", "ID [--raw-log FILE]"),
+        "expand" => ("Print one scrubbed failure range by ID (F1, F2, ...) without running the command again.", "bcomp expand F1 --raw-log bcomp-ci-123-456-789.log", "ID [--raw-log FILE]"),
         "filter" => ("Use this instead of `tail` and `grep error` on a log. A plain pipe passes through unchanged unless you add --boundary tool-result.", "bcomp filter --file build.log --boundary tool-result", "[flags]"),
         "pack" => ("Use this instead of opening files one by one. Prints the files, callers, tests and commits for a task inside a token budget.", "bcomp pack --task \"retry failed uploads\" --budget 4000", "[flags]"),
         "read-check" => ("Use this instead of reading a file again. Says HIT when it did not change since your last read.", "bcomp read-check --session s1 --file src/app.py", "[flags]"),

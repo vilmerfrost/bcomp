@@ -46,14 +46,16 @@ Every command has its own `--help` with an example you can copy, for example `bc
 bcomp ci build.log
 bcomp expand F1
 bcomp ci --json < build.log
-bcomp expand F2 --raw-log /tmp/bcomp-raw/example.log
+bcomp expand F2 --raw-log /tmp/bcomp-raw/bcomp-ci-123-456-789.log
 ```
 
 `ci` strips GitHub Actions prefixes and skips setup chatter. Each entry in the JSON `failures` array has an `id`, `name`, `assertion`, first project `frame`, `diff` lines and suggested `rerun`. Missing details are empty. Review reruns before using them. The command displays suggestions and never executes them.
 
 `ci` saves a scrubbed capture. Compressed `run` and `filter` output also lists IDs when a capture with recognized failures was saved. IDs start at `F1` in first-seen order within each log. Repeated test names share one ID. `expand` defaults to the latest indexed log in the temporary `bcomp-raw` directory. For an older capture, a custom directory or separate stdout and stderr logs, pass the exact raw path printed in the footer. Missing IDs and stale indexes exit with code 2.
 
-The private `.log.idx` sidecar stores file metadata, IDs and byte ranges measured after redaction. `expand` preserves line endings. `gc` removes the index with its log. Treat captures as sensitive even after redaction. Recognition covers known token formats, credential assignments and URL credentials.
+For Vitest, `expand` prints the detailed `FAIL` section for a test listed earlier with `×`. It stops before the `Tests` totals. Use `F` followed by a positive ASCII decimal number without a sign or leading zeros. The capture name must match `bcomp-*.log`. Paths containing a `..` component and symbolic links in place of the log or its index exit with code 2.
+
+The private `.log.idx` sidecar stores file metadata, IDs and byte ranges measured after redaction. `expand` preserves line endings. `gc` removes the index with its log. Treat captures as sensitive even after redaction. All filter kinds redact `AWS_SECRET_ACCESS_KEY`, `SECRET_ACCESS_KEY` and `AWS_SESSION_TOKEN` assignments in filtered output and saved logs. URL credential detection stops at field boundaries so a separate email address stays intact. Verbatim and pipeline passthrough still preserve the original bytes.
 
 ## Exit codes
 

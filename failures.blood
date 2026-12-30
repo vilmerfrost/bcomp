@@ -160,7 +160,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     if t.is_empty() { return }
     if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
         || t.starts_with("##[endgroup]") || t.starts_with("Post job cleanup")
-        || t.starts_with("Test Files ") || t.starts_with("Test Suites:") || t.starts_with("===") {
+        || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Test Suites:") || t.starts_with("===") {
         scan.current = .None
         return
     }
@@ -171,7 +171,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     if t.starts_with("Run ./") && t.ends_with(".sh") { scan.script = t[4..t.len()].clone() }
     let name = failure_title(t)
     if !name.is_empty() {
-        if t.starts_with("FAIL ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx")) {
+        if t.starts_with("FAIL ") && !name.contains(" > ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx")) {
             finish_suite(mut scan)
             scan.suite = name.clone()
             scan.pending_suite = .Some((start, end))
@@ -188,10 +188,15 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         if t.starts_with("FAIL ") && name.contains(" > ") {
             let at = name.find(" > ") ?? 0u64
             let title = name[at + 3..name.len()].trim()
-            if (try scan.names.get(title)) is .Ok(i) && scan.rows[i].name == title {
-                scan.rows[i].name = name.clone()
-                scan.rows[i].rerun = rerun_for(name, scan.script)
-                scan.names.insert(name.clone(), i)
+            // Vitest progress rows can contain the file or only the title.
+            // Keep the first ID but capture the later diagnostic section.
+            let key = if scan.names.contains(name) { name.clone() } else { title }
+            if (try scan.names.get(key)) is .Ok(i) && scan.rows[i].name == key {
+                if key != name {
+                    scan.rows[i].name = name.clone()
+                    scan.rows[i].rerun = rerun_for(name, scan.script)
+                    scan.names.insert(name.clone(), i)
+                }
                 scan.current = .Some(i)
                 scan.capture = true
                 scan.ranges[i] = (start, end)
@@ -278,12 +283,36 @@ fn latest_capture() -> str needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoE
     latest
 }
 
+// Compare the non-following path lookup with the open descriptor before
+// reading either file. Use only that descriptor for metadata and bytes.
+fn pinned_stat(st: std.sys.Stat, fd: std.os.Fd) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let opened = std.sys.Fs.stat_fd(fd)?
+    if !(opened.kind is .File) || st.file_id().is_none() || st.file_id() != opened.file_id() {
+        return .None
+    }
+    .Some(opened)
+}
+
 pub fn expand_failure(id: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Env } {
     try {
         let path = if file.is_empty() { latest_capture()? } else { file.clone() }
-        if path.is_empty() { return .None }
-        let st = std.sys.Fs.stat(path)?
-        let index = std.sys.Fs.read_text("$path.idx")?.lines()
+        let leaf = std.path.file_name(path) ?? ""
+        if !leaf.starts_with("bcomp-") || !leaf.ends_with(".log") || leaf.len() <= 10
+            || path.split("/").contains("..") { return .None }
+        let log_stat = std.sys.Fs.stat(path)?
+        if !(log_stat.kind is .File) { return .None }
+        let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let .Some(st) = pinned_stat(log_stat, fd)? else { return .None }
+        let sidecar = "$path.idx"
+        let idx_stat = std.sys.Fs.stat(sidecar)?
+        if !(idx_stat.kind is .File) { return .None }
+        let idx = std.sys.Fs.open(sidecar, .ReadNonBlockNoFollow)?
+        defer std.sys.Fs.close_quiet(move idx)
+        let .Some(meta) = pinned_stat(idx_stat, idx)? else { return .None }
+        let data = std.bytes.Bytes.new()
+        if std.sys.Fs.read_at(idx, 0, meta.len, mut data)? != meta.len { return .None }
+        let index = data.to_str()?.lines()
         if index.is_empty() || index[0] != "bcomp1 ${st.len} ${st.modified.ns}" { return .None }
         for line in index {
             let fields = line.split(" ")
@@ -291,8 +320,6 @@ pub fn expand_failure(id: str, file: str) -> Option<Vec<u8>> needs { std.sys.Fs,
             let a = std.num.parse_u64(fields[1]) ?? st.len
             let b = std.num.parse_u64(fields[2]) ?? 0u64
             if a >= b || b > st.len { return .None }
-            let fd = std.sys.Fs.open(path, .Read)?
-            defer std.sys.Fs.close_quiet(move fd)
             let out = std.bytes.Bytes.new()
             if std.sys.Fs.read_at(fd, a, b - a, mut out)? != b - a { return .None }
             return .Some(std.bytes.Bytes.into_vec(move out))

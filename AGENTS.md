@@ -41,3 +41,5 @@ Torture #18 checks large-log redaction, lint paths, failure titles, domain limit
 Torture #20 checks that pass and skip names yield to failures in shell, pytest, Jest and Vitest logs. Keep the borrowed byte classifier in `diagnostics.blood` ahead of name matching. Never discard an assertion, diff, frame or exit status to meet the ordinary line budget.
 
 Torture #21 checks `ci` and `expand` in `failures.blood`. Assign IDs in first-seen order within a capture. Index only scrubbed byte offsets, preserve line endings and remove the private `.log.idx` with its raw log. Keep CI reruns quoted and display-only. The dependency is `btelemetry` 0.2.0.
+
+Keep the Vitest detail range when a full or short progress title repeats. Stop before `Tests` totals. Require canonical IDs (`F1`, `F2`, …) and `bcomp-*.log` paths without `..` components. Pin both regular files with no-follow opens and compare file identities before reading. Torture #21 also checks AWS assignments in every filter kind and in large captures, plus separate URL and email fields.

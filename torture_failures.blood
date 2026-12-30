@@ -19,7 +19,66 @@ pub fn run_torture_20_failure_priority() -> TortureCaseResult {
         detail: if bad.is_empty() { "passing and skipped names yield to assertions, diffs, source and status" } else { std.text.join(bad, ", ") } }
 }
 
-pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn check_capture_paths(work: str, mut bad: Vec<str>) needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let path = "$work/bcomp-safe.log"
+    std.sys.Fs.write(path, std.bytes.of_str("fixture"))?
+    let link = "$work/bcomp-link.log"
+    std.sys.Fs.symlink(path, link)?
+    std.sys.Fs.make_dir_all("$work/nested")?
+    std.sys.Fs.write("$work/other.log", std.bytes.of_str("fixture"))?
+    // Match even the link's own metadata so a stale index cannot hide a bad open.
+    for file in [path.clone(), link.clone(), "$work/other.log"] {
+        let st = std.sys.Fs.stat(file)?
+        let index = std.bytes.of_str("bcomp1 ${st.len} ${st.modified.ns}\nF1 0 7\n")
+        std.sys.Fs.write("$file.idx", index)?
+        if file == path { std.sys.Fs.write("$path.index", index)? }
+    }
+    if bcomp.filter.expand_failure("F1", path) != .Some(std.bytes.of_str("fixture")) { bad.push("valid capture") }
+    for file in [link.clone(), "$work/nested/../bcomp-safe.log", "$work/other.log"] {
+        if bcomp.filter.expand_failure("F1", file).is_some() { bad.push("accepted ${std.path.file_name(file) ?? ""}") }
+    }
+    std.sys.Fs.remove("$path.idx")?
+    std.sys.Fs.symlink("$path.index", "$path.idx")?
+    if bcomp.filter.expand_failure("F1", path).is_some() { bad.push("index link") }
+}
+
+fn check_aws_logs(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals } fails { std.sys.IoError, std.Malformed } {
+    let row = "AssertionError: AWS_SECRET_ACCESS_KEY=fixture-aws+/= SECRET_ACCESS_KEY=fixture-short AWS_SESSION_TOKEN=fixture-session\n"
+    let kinds: Vec<bcomp.filter.FilterKind> = [.Auto, .Test, .Git, .Build, .Json, .Snapshot, .Search, .Mcp,
+        .Vitest, .Tsc, .Ci, .Docker, .Blood, .Generic]
+    for kind in kinds {
+        let res = bcomp.filter.filter_bytes(row, bcomp.filter.FilterOptions { kind })
+        let out = out_text_of(res)
+        if out.contains("fixture-") || !out.contains("AWS_SECRET_ACCESS_KEY=[REDACTED]") { bad.push(bcomp.filter.filter_kind_name(kind)) }
+    }
+    let json = r#"{"url":"https://api.example.com","email":"user@example.com"}"#
+    if bcomp.filter.redact_secrets(json) != std.bytes.of_str(json) { bad.push("URL and email") }
+    for boundary in ["\"", "'", ",", "}", " ", "\t"] {
+        let fields = "https://api.example.com${boundary}user@example.com"
+        if bcomp.filter.redact_secrets(fields) != std.bytes.of_str(fields) { bad.push("URL boundary") }
+    }
+    let raw = "PASS: test passed\n".repeat(90000)
+    raw.push("FAIL: cloud\n$row")
+    let input = "$work/cloud.log"
+    std.sys.Fs.write(input, std.bytes.of_str(raw))?
+    let run = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        kind: .Generic, program: "/bin/cat", args: [input], save_raw_dir: work.clone(),
+    }, false)
+    let out = std.text.from_utf8_lossy(run.stdout.view_of())
+    if run.exit_code != 0 || out.contains("fixture-") || !out.contains("[REDACTED]") { bad.push("run AWS") }
+    let disk = std.sys.Fs.read_text(run.raw_path)?
+    if disk.len() <= 1572864 || disk.contains("fixture-") || !disk.contains("[REDACTED]")
+        || (std.sys.Fs.stat(run.raw_path)?.mode & 511) != 384 { bad.push("large AWS log") }
+    let expanded = std.text.from_utf8_lossy(bcomp.filter.expand_failure("F1", run.raw_path) ?? [])
+    if expanded.contains("fixture-") || !expanded.contains("AWS_SECRET_ACCESS_KEY=[REDACTED]") { bad.push("expand AWS") }
+    for json_mode in [false, true] {
+        let report = bcomp.filter.ci_report(raw, json_mode, work) ?? ""
+        if report.contains("fixture-") || !report.contains("AWS_SECRET_ACCESS_KEY=[REDACTED]") { bad.push("CI AWS") }
+    }
+}
+
+pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Signals } {
     let work = make_work_dir("t21")
     defer cleanup_dir(work)
     let bad: Vec<str> = []
@@ -40,6 +99,16 @@ pub fn run_torture_21_indexed_ci() -> TortureCaseResult needs { std.sys.Fs, std.
         if bytes != std.bytes.of_str(expected) { bad.push(id.clone()) }
     }
     if bcomp.filter.expand_failure("F3", path).is_some() { bad.push("unknown ID") }
+
+    let title = "src/payments.test.ts > checkout > rejects expired card"
+    let detail = "FAIL  $title\nAssertionError: expired\n❯ src/payments.ts:9:3\n"
+    let next = "FAIL  src/payments.test.ts > checkout > declines\nAssertionError: declined\n"
+    let vitest = "$large× $title\n$detail${next}Tests  2 failed | 1 passed\n"
+    let capture = bcomp.filter.filter_bytes(vitest, bcomp.filter.FilterOptions { kind: .Vitest, save_raw_dir: work.clone() })
+    if bcomp.filter.expand_failure("F1", capture.raw_path) != .Some(std.bytes.of_str(detail)) { bad.push("Vitest detail") }
+    if bcomp.filter.expand_failure("F2", capture.raw_path) != .Some(std.bytes.of_str(next)) { bad.push("Vitest totals") }
+    try { check_capture_paths(work, mut bad)?; check_aws_logs(work, mut bad)? }
+    catch { std.sys.IoError { .. } => bad.push("fixture IO"), std.Malformed { .. } => bad.push("fixture encoding") }
 
     let noise = "db | LOG: database system is ready to accept connections\n".repeat(800)
     let prefix = "linux\tRun tests\t2026-01-02T03:04:05Z "
