@@ -1898,9 +1898,20 @@ test "expand F1 keeps diagnostic prose starting with numeric verdicts or Ran tes
     assert is_unittest_ran_summary("Ran 5 tests")
     assert !is_unittest_ran_summary("  Ran the test with retries enabled")
     assert !is_unittest_ran_summary("Ran the test with retries enabled")
-    assert !is_unittest_ran_summary("  Ran 1 test in 0.001s")
+    assert is_unittest_ran_summary("  Ran 1 test in 0.001s")
+    assert is_unittest_ran_summary("  Ran 5 tests in 0.12s")
     assert !is_unittest_ran_summary("Ran 2 tests with retries enabled")
     assert !is_unittest_ran_summary("Ran 2 tests in retry mode")
+
+    assert is_labeled_tests_summary("Tests  1 failed")
+    assert is_labeled_tests_summary("Tests  1 failed (1)")
+    assert is_labeled_tests_summary("Tests: 2 failed, 1 passed")
+    assert is_labeled_tests_summary("Test Files  1 failed (1)")
+    assert is_labeled_tests_summary("Test Suites: 1 failed, 1 total")
+    assert !is_labeled_tests_summary("Tests were retried")
+    assert !is_labeled_tests_summary("Tests: were retried")
+    assert !is_labeled_tests_summary("Test Files were moved")
+    assert !is_labeled_tests_summary("Tests 1 failed request was retried")
 
     assert is_numeric_verdict("1 failed")
     assert is_numeric_verdict("2 passed")
@@ -1982,7 +1993,7 @@ test "expand F1 keeps diagnostic prose starting with numeric verdicts or Ran tes
             "=== 1 failed in 0.10s ===",
         ]
         for term in boundaries {
-            let b = " FAIL  a.test.ts > suite > case\nAssertionError: boom\n  1 failed request was retried\n  Ran the test with retries enabled\n- expected\n+ actual\n  ❯ src/a.ts:10:3\n"
+            let b = " FAIL  a.test.ts > suite > case\nAssertionError: boom\n  1 failed request was retried\n  Ran the test with retries enabled\n  Tests were retried\n- expected\n+ actual\n  ❯ src/a.ts:10:3\n"
             let l = "${prefix}${b}${term}\n"
             let r = filter_bytes(std.bytes.of_str(l).view_of(), FilterOptions {
                 kind: .Vitest,
@@ -1994,5 +2005,74 @@ test "expand F1 keeps diagnostic prose starting with numeric verdicts or Ran tes
             assert e == b
             assert !e.contains(term)
         }
+    }
+}
+
+test "expand F1 keeps Tests prose and F2 stops on indented or CI-annotated Ran summary" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress5-term-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+        let prefix = "PASS ok\n".repeat(20)
+
+        let f1_blk = "FAIL: test_one\nAssertionError: lost\n  Tests were retried\n- Expected\n+ Received\n"
+        let f2_blk = "FAIL: test_two\nAssertionError: B\n"
+        for term in [
+            "  Ran 5 tests in 0.12s",
+            "Ran 5 tests in 0.12s",
+            "##[error]Ran 5 tests in 0.12s",
+            "::error::Ran 5 tests in 0.12s",
+        ] {
+            let log = "${prefix}${f1_blk}${f2_blk}${term}\n"
+            let res = filter_bytes(std.bytes.of_str(log).view_of(), FilterOptions {
+                kind: .Test,
+                boundary: .ToolResult,
+                save_raw: true,
+                save_raw_dir: raw_dir.clone(),
+            })
+            let e1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+            let e2 = std.text.from_utf8_lossy((expand_failure("F2", res.raw_path) ?? []).view_of())
+            assert e1 == f1_blk
+            assert e1.contains("  Tests were retried\n")
+            assert e1.contains("- Expected\n+ Received\n")
+            assert e2 == f2_blk
+            assert !e2.contains("Ran 5 tests")
+        }
+    }
+}
+
+test "raw capture sidecar index uses 0600 mode and raw-dir normalizes parent segments" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress5-dir-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let logs = tmp.join("logs")?
+        std.sys.Fs.make_dir_all(logs)?
+        let dotted_dir = "${logs}/../logs"
+
+        let f1_blk = "FAIL: test_one\nAssertionError: lost\n  Tests were retried\n- Expected\n+ Received\n"
+        let log = "${"PASS ok\n".repeat(20)}${f1_blk}  Ran 5 tests in 0.12s\n"
+        let res = filter_bytes(std.bytes.of_str(log).view_of(), FilterOptions {
+            kind: .Test,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: dotted_dir.clone(),
+        })
+        assert !res.raw_path.is_empty()
+        assert !res.raw_path.contains("/../")
+
+        let log_st = std.sys.Fs.stat(res.raw_path)?
+        let idx_st = std.sys.Fs.stat("${res.raw_path}.idx")?
+        assert (log_st.mode & 511u16) == 384u16
+        assert (idx_st.mode & 511u16) == 384u16
+
+        let raw_latest = std.text.from_utf8_lossy((read_raw_capture("latest", dotted_dir, true) ?? []).view_of())
+        assert raw_latest == log
+        let exp_f1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", dotted_dir, true) ?? []).view_of())
+        assert exp_f1 == f1_blk
+
+        // Traversal inside capture IDs or direct file paths remains rejected.
+        assert expand_failure_opts("F1@../evil", "", dotted_dir, true).is_none()
+        assert read_raw_capture("../bcomp-evil.log", dotted_dir, true).is_none()
+        assert expand_failure("F1", "${logs}/../logs/bcomp-evil.log").is_none()
     }
 }

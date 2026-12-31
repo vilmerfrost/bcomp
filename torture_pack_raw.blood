@@ -1167,6 +1167,127 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_5_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys }
+{
+    let prefix = "PASS ok\n".repeat(20)
+    let f1_blk = "FAIL: test_one\nAssertionError: lost\n  Tests were retried\n- Expected\n+ Received\n"
+    let f2_blk = "FAIL: test_two\nAssertionError: B\n"
+
+    // 1. `  Tests were retried` keeps diff lines in F1; indented & CI-annotated `Ran 5 tests in 0.12s` stop F2.
+    let s5_dir = std.path.join(work, "cs5_term_raw")
+    for term in [
+        "  Ran 5 tests in 0.12s",
+        "Ran 5 tests in 0.12s",
+        "##[error]Ran 5 tests in 0.12s",
+        "::error::Ran 5 tests in 0.12s",
+    ] {
+        let log = "${prefix}${f1_blk}${f2_blk}${term}\n"
+        let res = bcomp.filter.filter_bytes(std.bytes.of_str(log).view_of(), bcomp.filter.FilterOptions {
+            kind: .Test,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: s5_dir.clone(),
+        })
+        let e1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", res.raw_path) ?? []).view_of())
+        let e2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F2", res.raw_path) ?? []).view_of())
+        if e1 != f1_blk || e2 != f2_blk || e2.contains("Ran 5 tests") {
+            bad.push("cs5 tests/ran boundary ($term)")
+        }
+    }
+
+    // 2. Sidecar index 0600 permissions under `umask 022` + symmetric `../` normalization across CLI commands.
+    let d_root = std.path.join(work, "cs5_dir")
+    let logs = std.path.join(d_root, "logs")
+    let _ = try { std.sys.Fs.make_dir_all(logs)?; true } catch { std.sys.IoError { .. } => false }
+    let dotted = "${logs}/../logs"
+
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let in_file = std.path.join(d_root, "input.log")
+        let full_log = "${prefix}${f1_blk}${f2_blk}  Ran 5 tests in 0.12s\n"
+        let _ = try { std.sys.write_text(in_file, full_log)?; true } catch { std.sys.IoError { .. } => false }
+
+        let fcmd = std.sys.command("/bin/sh")
+        fcmd.args = [
+            "-c",
+            "umask 022 && \"$$1\" filter --kind test --boundary tool-result --save-raw-dir \"$$2\" < \"$$3\"",
+            "_",
+            self_bin.clone(),
+            dotted.clone(),
+            in_file.clone(),
+        ]
+        fcmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(fcmd)) is .Ok(fo) {
+            let code = bcomp.filter.exit_status_to_code(fo.status)
+            if code != 0 {
+                bad.push("cs5 cli filter dotted dir code=$code")
+            }
+        } else {
+            bad.push("cs5 cli filter dotted dir spawn failed")
+        }
+
+        let found_log = false
+        let found_idx = false
+        if (try std.sys.Fs.list(logs)) is .Ok(entries) {
+            for e in entries {
+                let fp = std.path.join(logs, e.name)
+                if e.name.starts_with("bcomp-") && e.name.ends_with(".log") {
+                    found_log = true
+                    if (try std.sys.Fs.stat(fp)) is .Ok(st) && (st.mode & 511u16) != 384u16 {
+                        bad.push("cs5 raw log mode=${st.mode & 511u16}")
+                    }
+                } else if e.name.starts_with("bcomp-") && e.name.ends_with(".log.idx") {
+                    found_idx = true
+                    if (try std.sys.Fs.stat(fp)) is .Ok(st) && (st.mode & 511u16) != 384u16 {
+                        bad.push("cs5 idx mode=${st.mode & 511u16}")
+                    }
+                }
+            }
+        }
+        if !found_log || !found_idx {
+            bad.push("cs5 missing raw/idx in normalized dir")
+        }
+
+        let rcmd = std.sys.command(self_bin)
+        rcmd.args = ["raw", "latest", "--raw-dir", dotted.clone()]
+        rcmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(rcmd)) is .Ok(ro) {
+            let code = bcomp.filter.exit_status_to_code(ro.status)
+            if code != 0 || ro.stdout != full_log {
+                bad.push("cs5 cli raw latest dotted dir code=$code")
+            }
+        } else {
+            bad.push("cs5 cli raw latest dotted dir spawn failed")
+        }
+
+        let e1cmd = std.sys.command(self_bin)
+        e1cmd.args = ["expand", "F1", "--raw-dir", dotted.clone()]
+        e1cmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(e1cmd)) is .Ok(eo) {
+            let code = bcomp.filter.exit_status_to_code(eo.status)
+            if code != 0 || eo.stdout != f1_blk {
+                bad.push("cs5 cli expand F1 dotted dir code=$code")
+            }
+        } else {
+            bad.push("cs5 cli expand F1 dotted dir spawn failed")
+        }
+
+        let e2cmd = std.sys.command(self_bin)
+        e2cmd.args = ["expand", "F2", "--raw-dir", dotted.clone()]
+        e2cmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(e2cmd)) is .Ok(eo) {
+            let code = bcomp.filter.exit_status_to_code(eo.status)
+            if code != 0 || eo.stdout != f2_blk {
+                bad.push("cs5 cli expand F2 dotted dir code=$code")
+            }
+        } else {
+            bad.push("cs5 cli expand F2 dotted dir spawn failed")
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1182,6 +1303,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_3_regressions(work, mut bad)
     check_qa6_yaml_env_and_64k_regressions(work, mut bad)
     check_cold_stress_4_regressions(work, mut bad)
+    check_cold_stress_5_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

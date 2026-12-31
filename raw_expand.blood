@@ -176,7 +176,7 @@ priv fn safe_capture_path_syntax(path: str) -> bool {
 /// Remove prior `bcomp-*-<tag>.log` (and `.idx`) captures for a session tag so retries never leave stale handles.
 pub fn clear_tag_captures(raw_dir: str, tag: str) needs { std.sys.Fs, std.sys.Env } {
     if tag.is_empty() { return }
-    let dir = if raw_dir.is_empty() { default_raw_dir() } else { raw_dir.clone() }
+    let dir = resolve_raw_dir(raw_dir)
     let entries = match try std.sys.Fs.list(dir) { .Ok(v) => v, .Err(_) => return }
     let suffix = "-$tag.log"
     for entry in entries {
@@ -193,7 +193,7 @@ pub fn clear_tag_captures(raw_dir: str, tag: str) needs { std.sys.Fs, std.sys.En
 pub fn resolve_capture_path(run_ref: str, raw_dir: str, require_idx: bool) -> Option<str>
     needs { std.sys.Fs, std.sys.Env }
 {
-    let dir = if raw_dir.is_empty() { default_raw_dir() } else { raw_dir.clone() }
+    let dir = resolve_raw_dir(raw_dir)
     if run_ref.contains("/") || run_ref.ends_with(".log") {
         let cand = if run_ref.contains("/") { run_ref.clone() } else { std.path.join(dir, run_ref) }
         if !safe_capture_path_syntax(cand) { return .None }

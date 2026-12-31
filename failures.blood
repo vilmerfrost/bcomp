@@ -307,9 +307,9 @@ fn is_verdict_time_token(s: str) -> bool {
     true
 }
 
-fn is_unittest_ran_summary(payload: str) -> bool {
-    if !payload.starts_with("Ran ") { return false }
-    let trimmed = payload.trim()
+fn is_unittest_ran_summary(text: str) -> bool {
+    let trimmed = text.trim()
+    if !trimmed.starts_with("Ran ") { return false }
     let i: u64 = 4
     while i < trimmed.len() && is_ascii_digit(trimmed.byte(i)) { i += 1 }
     if i == 4 || i >= trimmed.len() { return false }
@@ -323,6 +323,23 @@ fn is_unittest_ran_summary(payload: str) -> bool {
         return false
     }
     is_verdict_time_token(after_in.trim())
+}
+
+fn is_labeled_tests_summary(t: str) -> bool {
+    let rest = if t.starts_with("Test Files ") || t.starts_with("Test Files:") {
+        t[11..t.len()]
+    } else if t.starts_with("Test Suites:") || t.starts_with("Test Suites ") {
+        t[12..t.len()]
+    } else if t.starts_with("Tests:") || t.starts_with("Tests ") {
+        t[6..t.len()]
+    } else {
+        return false
+    }
+    let body = rest.trim()
+    if body.starts_with(":") {
+        body = body[1..body.len()].trim()
+    }
+    is_numeric_verdict(body)
 }
 
 fn is_numeric_verdict(t: str) -> bool {
@@ -383,10 +400,10 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
         || t == "PASS" || t == "FAIL"
         || t.starts_with("##[endgroup]") || t.starts_with("##[group]") || t.starts_with("Post job cleanup")
-        || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Tests:")
-        || t.starts_with("Test Suites:") || t.starts_with("Duration ") || t.starts_with("Start at ")
+        || is_labeled_tests_summary(t)
+        || t.starts_with("Duration ") || t.starts_with("Start at ")
         || t.starts_with("Snapshots:") || t.starts_with("Time:") || t.starts_with("Ran all test suites")
-        || is_unittest_ran_summary(payload) || t.starts_with("FAILED (")
+        || is_unittest_ran_summary(t) || t.starts_with("FAILED (")
         || t.starts_with("test result:") || t.starts_with("tests: pass=")
         || is_numeric_verdict(t)
         || t.starts_with("⎯") || t.starts_with("===") {
@@ -596,7 +613,27 @@ fn write_index(path: str, scan: FailureScan) -> bool needs { std.sys.Fs } {
             let (a, b) = scan.dom_ranges[i]
             index.push("D${i + 1} $a $b\n")
         }
-        std.sys.Fs.write_atomic("$path.idx", std.bytes.of_str(index))?
+        let idx_path = "$path.idx"
+        let af = std.sys.AtomicFile.create(idx_path, 384u32)?
+        let write_ok = try {
+            af.write_all(std.bytes.of_str(index).view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !write_ok {
+            std.sys.AtomicFile.abort(move af)
+            return false
+        }
+        std.sys.AtomicFile.commit(move af)?
+        let _ = try {
+            let fd = std.sys.Fs.open(idx_path, .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.set_file_mode(fd, 384u32)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
         true
     } catch { std.sys.IoError { .. } => false }
 }
