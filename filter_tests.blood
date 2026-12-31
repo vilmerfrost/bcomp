@@ -870,3 +870,60 @@ test "verbatim run and filter preserve invalid UTF-8 and NUL bytes untouched" {
         assert r.exit_code == 0 && r.stdout == want
     }
 }
+
+test "redact_secrets and redact_tokens preserve typed params and redact secret defaults" {
+    let canary = "FAKE-CANARY-12345"
+    let sample_sig = "def receipt(token: str = \"$canary\"):\n"
+    let want_redacted = "def receipt(token: str = \"[REDACTED]\"):\n"
+    let empty_sig = "def receipt(token: str = \"\", password: str = \"\"):\n"
+    let bare_sig = "def verify(token: str, password: str) -> bool:\n"
+    let opt_sig = "def opt(api_key: str | None = None, secret: Optional[str] = None):\n"
+    let ts_sig = "function auth(token?: string = \"$canary\"): void\n"
+    let want_ts = "function auth(token?: string = \"[REDACTED]\"): void\n"
+
+    // Both redact_secrets and redact_tokens redact typed secret defaults while keeping types intact
+    let s1 = std.text.from_utf8_lossy(redact_secrets(sample_sig).view_of())
+    let s2 = std.text.from_utf8_lossy(redact_tokens(sample_sig).view_of())
+    assert s1 == want_redacted && !s1.contains(canary)
+    assert s2 == want_redacted && !s2.contains(canary)
+    // Idempotent on second pass
+    assert std.text.from_utf8_lossy(redact_secrets(s1).view_of()) == want_redacted
+
+    // Harmless defaults and bare type annotations stay verbatim
+    assert std.text.from_utf8_lossy(redact_secrets(empty_sig).view_of()) == empty_sig
+    assert std.text.from_utf8_lossy(redact_tokens(empty_sig).view_of()) == empty_sig
+    assert std.text.from_utf8_lossy(redact_secrets(bare_sig).view_of()) == bare_sig
+    assert std.text.from_utf8_lossy(redact_secrets(opt_sig).view_of()) == opt_sig
+    assert std.text.from_utf8_lossy(redact_secrets(ts_sig).view_of()) == want_ts
+    assert std.text.from_utf8_lossy(redact_tokens(ts_sig).view_of()) == want_ts
+
+    // End-to-end saved 0600 raw log + raw + expand F1
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-tp-redact-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+        let log_buf = std.bytes.Bytes.new()
+        for i in 1u64..45u64 {
+            log_buf.push_str("PASS: ok_case_$i\n")
+        }
+        log_buf.push_str("FAIL: test_receipt\nAssertionError: $sample_sig$empty_sig")
+        let in_file = tmp.join("suite.log")?
+        std.sys.Fs.write(in_file, std.bytes.Bytes.into_vec(move log_buf))?
+
+        let run = run_wrapped_command_captured(RunOptions {
+            program: "/bin/cat",
+            args: [in_file],
+            save_raw_dir: raw_dir.clone(),
+            pulse_secs: 0,
+        }, false)
+        let stdout_txt = std.text.from_utf8_lossy(run.stdout.view_of())
+        assert !run.raw_path.is_empty()
+        assert !stdout_txt.contains(canary) && stdout_txt.contains("token: str = \"[REDACTED]\"")
+        let disk = std.sys.Fs.read_text(run.raw_path)?
+        assert !disk.contains(canary) && disk.contains("token: str = \"[REDACTED]\"") && disk.contains(empty_sig)
+        let raw_txt = std.text.from_utf8_lossy((read_raw_capture(run.raw_path, raw_dir, true) ?? []).view_of())
+        assert !raw_txt.contains(canary) && raw_txt.contains("token: str = \"[REDACTED]\"")
+        let exp_txt = std.text.from_utf8_lossy((expand_failure("F1", run.raw_path) ?? []).view_of())
+        assert !exp_txt.contains(canary) && exp_txt.contains("token: str = \"[REDACTED]\"")
+    }
+}

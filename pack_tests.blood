@@ -772,3 +772,52 @@ test "pack_preserves_typed_param_defaults_and_redacts_secret_defaults" {
         assert(!json.contains(pw_val))
     }
 }
+
+test "pack_prioritizes_task_symbol_signatures_under_tight_budget" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-tight-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "deep_repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let src = std.bytes.Bytes.new()
+        for i in 1u64..45u64 {
+            src.push_str("def helper_unrelated_${i}(alpha: str, beta: int = 0) -> str:\n    return alpha\n\n")
+        }
+        src.push_str("def run_doctor(root: str, harness: bool = False) -> dict:\n    return {}\n\n")
+        src.push_str("def format_doctor_report(rep: dict, json_mode: bool = False) -> str:\n    return \"\"\n")
+        std.sys.write_text(std.path.join(repo, "commands.py"), src.to_str() ?? "")?
+
+        let cold = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "format_doctor_report run_doctor",
+            budget: 512,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(cold.ok)
+        assert(cold.cache_status == "cold")
+        assert(cold.output_tokens <= 512)
+        assert(cold.target_files.len() == 1)
+        assert(cold.target_files[0].symbols_included < cold.target_files[0].symbols_total)
+        assert(cold.capsule.contains("def format_doctor_report(rep: dict, json_mode: bool = False) -> str:"))
+        assert(cold.capsule.contains("def run_doctor(root: str, harness: bool = False) -> dict:"))
+        assert((cold.capsule.find("def format_doctor_report(") ?? 999999) < (cold.capsule.find("def helper_unrelated_1(") ?? 999999))
+
+        let warm = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "format_doctor_report run_doctor",
+            budget: 512,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(warm.ok)
+        assert(warm.cache_status == "warm")
+        assert(warm.output_tokens <= 512)
+        assert(warm.target_files[0].symbols_included < warm.target_files[0].symbols_total)
+        assert(warm.capsule.contains("def format_doctor_report(rep: dict, json_mode: bool = False) -> str:"))
+        assert(warm.capsule.contains("def run_doctor(root: str, harness: bool = False) -> dict:"))
+    }
+}

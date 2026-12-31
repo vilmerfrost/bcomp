@@ -236,6 +236,124 @@ priv fn check_raw_stdin_and_binary_fidelity(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_run_typed_param_redaction(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let canary = "FAKE-CANARY-12345"
+    let sample_line = "def receipt(token: str = \"$canary\"):"
+    let want_line = "def receipt(token: str = \"[REDACTED]\"):"
+    let empty_line = "def receipt(token: str = \"\"):"
+
+    // In-process check across redact_secrets, redact_tokens, saved raw log, raw, and expand
+    let raw_dir = std.path.join(work, "tp_raw")
+    let log_buf = std.bytes.Bytes.new()
+    for i in 1u64..42u64 {
+        log_buf.push_str("PASS: ok_case_$i\n")
+    }
+    log_buf.push_str("FAIL: test_receipt\nAssertionError: $sample_line\n$empty_line\n")
+    let log_file = std.path.join(work, "tp_suite.log")
+    let _ = try { std.sys.Fs.write(log_file, std.bytes.Bytes.into_vec(move log_buf))?; true } catch { std.sys.IoError { .. } => false }
+
+    let cap = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/cat",
+        args: [log_file],
+        save_raw_dir: raw_dir.clone(),
+        pulse_secs: 0,
+    }, false)
+    let out_txt = std.text.from_utf8_lossy(cap.stdout.view_of())
+    if cap.exit_code != 0 || cap.raw_path.is_empty() || out_txt.contains(canary) || !out_txt.contains(want_line) {
+        bad.push("run_wrapped typed-param redaction failed")
+    } else {
+        let disk = std.sys.Fs.read_text(cap.raw_path) ?? ""
+        let raw_txt = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(cap.raw_path, raw_dir, true) ?? []).view_of())
+        let exp_txt = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", cap.raw_path) ?? []).view_of())
+        if disk.contains(canary) || !disk.contains(want_line) || !disk.contains(empty_line) {
+            bad.push("saved 0600 raw log typed-param redaction failed")
+        }
+        if raw_txt.contains(canary) || !raw_txt.contains(want_line) {
+            bad.push("bcomp raw typed-param redaction failed")
+        }
+        if exp_txt.contains(canary) || !exp_txt.contains(want_line) {
+            bad.push("bcomp expand F1 typed-param redaction failed")
+        }
+    }
+
+    // Live CLI checks via real `bcomp` binary
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "printf '%s\\n' \"$$2\" | \"$$1\" run -- cat", "_", self_bin.clone(), sample_line.clone()]
+        cmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout.contains(canary) || po.stdout.trim() != want_line {
+                bad.push("cli run tiny typed-param redaction: code=$code out='${po.stdout.trim()}'")
+            }
+        } else {
+            bad.push("cli run tiny typed-param spawn failed")
+        }
+
+        let cmd_empty = std.sys.command("/bin/sh")
+        cmd_empty.args = ["-c", "printf '%s\\n' 'def receipt(token: str = \"\"):' | \"$$1\" run -- cat", "_", self_bin.clone()]
+        cmd_empty.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(cmd_empty)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout.trim() != empty_line {
+                bad.push("cli run empty typed-param altered: code=$code out='${po.stdout.trim()}'")
+            }
+        } else {
+            bad.push("cli run empty typed-param spawn failed")
+        }
+
+        if !cap.raw_path.is_empty() {
+            let ecmd = std.sys.command(self_bin.clone())
+            ecmd.args = ["expand", "F1", "--raw-log", cap.raw_path.clone()]
+            ecmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(ecmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout.contains(canary) || !po.stdout.contains(want_line) {
+                    bad.push("cli expand F1 typed-param redaction: code=$code")
+                }
+            } else {
+                bad.push("cli expand F1 spawn failed")
+            }
+        }
+    }
+}
+
+priv fn check_pack_tight_budget_symbol_priority(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks }
+{
+    let repo = std.path.join(work, "pack_tight")
+    let cache_dir = std.path.join(work, "pack_tight_cache")
+    let _ = try { std.sys.Fs.make_dir_all(repo)?; true } catch { std.sys.IoError { .. } => false }
+
+    let src = std.bytes.Bytes.new()
+    for i in 1u64..44u64 {
+        src.push_str("def unrelated_helper_${i}(arg_a: str, arg_b: int = 0) -> str:\n    return arg_a\n\n")
+    }
+    src.push_str("def run_doctor(root: str, harness: bool = False) -> dict:\n    return {}\n\n")
+    src.push_str("def format_doctor_report(rep: dict, json_mode: bool = False) -> str:\n    return \"\"\n")
+    let _ = try { std.sys.write_text(std.path.join(repo, "commands.py"), src.to_str() ?? "")?; true } catch { std.sys.IoError { .. } => false }
+
+    for pass_name in ["cold", "warm"] {
+        let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "format_doctor_report run_doctor",
+            budget: 512,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        if !res.ok || res.cache_status != pass_name || res.output_tokens > 512 {
+            bad.push("pack tight budget ($pass_name) ok=${res.ok} tok=${res.output_tokens}")
+        }
+        if !res.capsule.contains("def format_doctor_report(") || !res.capsule.contains("def run_doctor(") {
+            bad.push("pack tight budget ($pass_name) dropped deep task symbol signature")
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -244,6 +362,8 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     let bad: Vec<str> = []
 
     check_pack_secret_redaction(work, mut bad)
+    check_pack_tight_budget_symbol_priority(work, mut bad)
+    check_run_typed_param_redaction(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
@@ -251,7 +371,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
         name: "pack_secret_redaction_and_raw_stdio",
         passed: bad.is_empty(),
         detail: if bad.is_empty() {
-            "bcomp pack redacts AWS/Bearer/password/API_KEY/ghp_/sk-/DSN secrets in text/JSON/slices/warm cache; run --raw/--verbatim preserves piped stdin and invalid UTF-8/NUL bytes"
+            "shared typed-param redaction across pack/run/raw/expand, deep task-symbol priority under budget 512, and run --raw/--verbatim byte-faithful stdio"
         } else { std.text.join(bad, ", ") },
     }
 }

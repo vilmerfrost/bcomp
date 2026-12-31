@@ -197,7 +197,7 @@ Other commands (`bcomp COMMAND --help` lists flags, an example and exit codes):
   turn0-plan     cost of startup rules; turn0-export writes a smaller set
   hook, mcp      connect to Claude Code or an MCP client
   gc             delete old full logs
-  torture-check  bcomp's own proofs
+  torture-check  bcomp's own proofs (30 checks)
 
 Every folded output ends with `[bcomp: ... | raw: PATH]`. PATH holds the full output with secrets removed.
 
