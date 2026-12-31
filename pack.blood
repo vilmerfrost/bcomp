@@ -247,7 +247,7 @@ priv fn collapse_ws_bounded(s: str, max_len: u64) -> str {
                 prev_space = true
             }
         } else {
-            if b.len() >= max_len {
+            if b.len() >= max_len && (ch & 192u8) != 128u8 {
                 b.push_str("...")
                 break
             }
@@ -590,6 +590,51 @@ priv fn resolve_py_relative_import(rel_path: str, module_spec: str) -> str {
     }
 }
 
+priv fn strip_sig_line_comments_bytes(raw: [u8]) -> str {
+    let n = raw.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = raw[i]
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            let q = ch
+            out.push_byte(q)
+            i = i + 1
+            while i < n {
+                let c = raw[i]
+                out.push_byte(c)
+                i = i + 1
+                if c == 92u8 && i < n {
+                    out.push_byte(raw[i])
+                    i = i + 1
+                    continue
+                }
+                if c == q || c == 10u8 {
+                    break
+                }
+            }
+            continue
+        }
+        if ch == 35u8 && (i == 0 || raw[i - 1] == 32u8 || raw[i - 1] == 9u8 || raw[i - 1] == 10u8)
+            && !(i + 1 < n && raw[i + 1] == 91u8)
+        {
+            while i < n && raw[i] != 10u8 {
+                i = i + 1
+            }
+            continue
+        }
+        if ch == 47u8 && i + 1 < n && raw[i + 1] == 47u8 && (i == 0 || raw[i - 1] != 58u8) {
+            while i < n && raw[i] != 10u8 {
+                i = i + 1
+            }
+            continue
+        }
+        out.push_byte(ch)
+        i = i + 1
+    }
+    out.to_str() ?? ""
+}
+
 priv fn collect_multiline_until(lines: Vec<str>, start_idx: u64, stop_char: u8, max_extra_lines: u64) -> (str, u64) {
     let b = std.bytes.Bytes.new()
     let end_idx = start_idx
@@ -599,7 +644,7 @@ priv fn collect_multiline_until(lines: Vec<str>, start_idx: u64, stop_char: u8, 
     while idx < limit {
         let ln = lines[idx].trim()
         if idx > start_idx {
-            b.push_byte(32u8)
+            b.push_byte(10u8)
         }
         let stopped = for j in 0..ln.len() {
             let ch = ln.byte(j)
@@ -625,6 +670,11 @@ priv fn collect_multiline_until(lines: Vec<str>, start_idx: u64, stop_char: u8, 
         idx = idx + 1
     }
     let raw = b.to_str() ?? ""
+    if end_idx > start_idx {
+        let safe = redact_pack_text(raw)
+        let stripped = strip_sig_line_comments_bytes(safe)
+        return (collapse_ws_bounded(stripped, MAX_SIG_CHARS), end_idx)
+    }
     (collapse_ws_bounded(raw, MAX_SIG_CHARS), end_idx)
 }
 

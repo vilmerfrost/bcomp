@@ -831,3 +831,61 @@ test "pack_prioritizes_task_symbol_signatures_under_tight_budget" {
         assert(warm.capsule.contains("def run_doctor(root: str, harness: bool = False) -> dict:"))
     }
 }
+
+test "pack_handles_utf8_placeholders_comments_and_concat_defaults" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-qa4-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "utf_repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let canary = "FAKE-CANARY-12345"
+        let py = "def receipt(token: str):\n    return \"_123456789éabc\"\n\ndef receipt_comment(token: str =  # note\n    \"$canary\"):\n    return \"_123456789—🔒日本語\"\n\ndef receipt_adjacent(token: str =\n    \"first\"\n    \"$canary\"):\n    pass\n\ndef receipt_paren(token: str = (\n    \"first\"\n    \"$canary\"\n)):\n    pass\n"
+        std.sys.write_text(std.path.join(repo, "receipt.py"), py)?
+
+        let cold = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(cold.ok && cold.cache_status == "cold")
+        let cold_json = bcomp.pack.format_json_result(cold)
+        assert(!cold.capsule.contains(canary) && !cold_json.contains(canary))
+        assert(cold.capsule.contains("def receipt(token: str):"))
+        assert(cold.capsule.contains("def receipt_comment(token: str = \"[REDACTED]\"):"))
+        assert(cold.capsule.contains("def receipt_adjacent(token: str = \"[REDACTED]\"):"))
+        assert(cold.capsule.contains("def receipt_paren(token: str = (\"[REDACTED]\")):"))
+
+        let body_redacted = bcomp.pack.redact_pack_text(py)
+        assert(!body_redacted.contains(canary))
+        assert(body_redacted.contains("_123456789éabc") && body_redacted.contains("_123456789—🔒日本語"))
+
+        let warm = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(warm.ok && warm.cache_status == "warm")
+        let warm_json = bcomp.pack.format_json_result(warm)
+        assert(!warm.capsule.contains(canary) && !warm_json.contains(canary))
+        assert(warm.capsule.contains("def receipt_comment(token: str = \"[REDACTED]\"):"))
+        assert(warm.capsule.contains("def receipt_adjacent(token: str = \"[REDACTED]\"):"))
+        assert(warm.capsule.contains("def receipt_paren(token: str = (\"[REDACTED]\")):"))
+
+        let sl = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            slices: true,
+            as_json: true,
+        })
+        assert(sl.ok && sl.slices.len() == 4 && !bcomp.pack.format_json_result(sl).contains(canary))
+    }
+}

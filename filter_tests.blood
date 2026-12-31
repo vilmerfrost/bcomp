@@ -1076,3 +1076,145 @@ test "generic YAML JSON and env key-value secrets redact across all filter kinds
         assert !disk.contains(raw_secret) && !disk.contains(db_secret)
     }
 }
+
+test "utf8 placeholder safety comments after equals and adjacent multiline defaults" {
+    let canary = "FAKE-CANARY-12345"
+
+    // 1. UTF-8 multi-byte chars right after placeholder-like prefixes must never trap utf8_boundary
+    let utf_repro = "def receipt(token: str):\n    return \"_123456789éabc\"\n"
+    assert redact_safe_text(utf_repro) == utf_repro
+    let utf_multi = "def receipt(token: str = \"\"):\n    return (\"_123456789éabc\", \"_123456789—abc\", \"_123456789🔒abc\", \"_123456789日本語abc\", \"__BCOMP_TP_éabc\", \"__BCOMP_TP_99999999999999999999999999__\")\n"
+    assert redact_safe_text(utf_multi) == utf_multi
+
+    // 2. Comments after `=` and `:` in multiline typed defaults
+    let c_eq = "def receipt(token: str =  # note\n    \"$canary\"):\n"
+    let want_c_eq = "def receipt(token: str =  # note\n    \"[REDACTED]\"):\n"
+    let c_colon = "def receipt(token: # note\n    str = \"$canary\"):\n"
+    let want_c_colon = "def receipt(token: # note\n    str = \"[REDACTED]\"):\n"
+    let c_before_eq = "def receipt(token: str # note\n    = \"$canary\"):\n"
+    let want_c_before_eq = "def receipt(token: str # note\n    = \"[REDACTED]\"):\n"
+    let c_ts_line = "function receipt(token: // note\n    string = // note\n    \"$canary\"): void\n"
+    let want_c_ts_line = "function receipt(token: // note\n    string = // note\n    \"[REDACTED]\"): void\n"
+    let c_ts_block = "function receipt(token: /* note */ string = /* note */ \"$canary\"): void\n"
+    let want_c_ts_block = "function receipt(token: /* note */ string = /* note */ \"[REDACTED]\"): void\n"
+    let c_utf_note = "def receipt(token: str =  # résumé — 🔒\n    \"$canary\"):\n"
+    let want_c_utf_note = "def receipt(token: str =  # résumé — 🔒\n    \"[REDACTED]\"):\n"
+    let c_empty = "def ok(token: str =  # note\n    \"\"):\n"
+
+    for (inp, want) in [
+        (c_eq.clone(), want_c_eq.clone()),
+        (c_colon, want_c_colon),
+        (c_before_eq, want_c_before_eq),
+        (c_ts_line, want_c_ts_line),
+        (c_ts_block, want_c_ts_block),
+        (c_utf_note, want_c_utf_note),
+        (c_empty.clone(), c_empty),
+    ] {
+        let s_stream = std.text.from_utf8_lossy(redact_secrets(inp).view_of())
+        let s_pack = redact_safe_text(inp)
+        assert s_stream == want && !s_stream.contains(canary)
+        assert s_pack == want && !s_pack.contains(canary)
+        assert std.text.from_utf8_lossy(redact_secrets(s_stream).view_of()) == want
+        assert redact_safe_text(s_pack) == want
+    }
+
+    // 3. Adjacent implicit / `+`-concatenated / parenthesized multiline string literals in defaults
+    let adj_ml = "def receipt(token: str =\n    \"first\"\n    \"$canary\"):\n"
+    let want_adj_ml = "def receipt(token: str =\n    \"[REDACTED]\"):\n"
+    let adj_empty_first = "def receipt(token: str =\n    \"\"\n    \"$canary\"):\n"
+    let adj_single_line = "def receipt(token: str = \"first\" \"$canary\"):\n"
+    let want_adj_single = "def receipt(token: str = \"[REDACTED]\"):\n"
+    let adj_empty_single = "def receipt(token: str = \"\" \"$canary\"):\n"
+    let adj_comment = "def receipt(token: str =\n    \"first\"  # part 1\n    \"$canary\"):\n"
+    let plus_trail = "def receipt(token: str =\n    \"first\" +\n    \"$canary\"):\n"
+    let plus_lead = "def receipt(token: str =\n    \"first\"\n    + \"$canary\"):\n"
+    let plus_block = "function receipt(token: string =\n    \"first\" + /* part */\n    \"$canary\"): void\n"
+    let want_plus_block = "function receipt(token: string =\n    \"[REDACTED]\"): void\n"
+    let paren_ml = "def receipt(token: str = (\n    \"first\"\n    \"$canary\"\n)):\n"
+    let want_paren_ml = "def receipt(token: str = (\"[REDACTED]\")):\n"
+    let paren_comment = "def receipt(token: str = (\n    \"first\"  # don't close ) early\n    \"$canary\"\n)):\n"
+    let prefixed_ml = "def receipt(token: str =\n    r\"first\"\n    f\"$canary\"):\n"
+
+    for (inp, want) in [
+        (adj_ml.clone(), want_adj_ml.clone()),
+        (adj_empty_first, want_adj_ml.clone()),
+        (adj_single_line, want_adj_single.clone()),
+        (adj_empty_single, want_adj_single),
+        (adj_comment, want_adj_ml.clone()),
+        (plus_trail, want_adj_ml.clone()),
+        (plus_lead, want_adj_ml.clone()),
+        (plus_block, want_plus_block),
+        (paren_ml.clone(), want_paren_ml.clone()),
+        (paren_comment, want_paren_ml.clone()),
+        (prefixed_ml, want_adj_ml.clone()),
+    ] {
+        let s_stream = std.text.from_utf8_lossy(redact_secrets(inp).view_of())
+        let s_pack = redact_safe_text(inp)
+        assert s_stream == want && !s_stream.contains(canary)
+        assert s_pack == want && !s_pack.contains(canary)
+        assert std.text.from_utf8_lossy(redact_secrets(s_stream).view_of()) == want
+        assert redact_safe_text(s_pack) == want
+    }
+
+    // Whole default empty `""` stays preserved even before a git diff `+` line
+    let diff_safe = " class Foo:\n     token: str = \"\"\n+    other: str = \"hello\"\n"
+    assert std.text.from_utf8_lossy(redact_secrets(diff_safe).view_of()) == diff_safe
+
+    // 4. 16 MiB stream with comment-after-`=` + adjacent multiline literals straddling 256 KiB chunk boundary
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa4-16m-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let c_chunk = "FAKE-CANARY-COMMENT-CHUNK"
+        let c_adj_chunk = "FAKE-CANARY-ADJ-CHUNK"
+        let line1 = "def receipt(token: str =  # note\n"
+        let line2 = "    \"first\"\n    \"$c_chunk\"):\n"
+        let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+        let pad_target = 262144u64 - line1.len()
+        let buf = std.bytes.Bytes.with_capacity(17000000)
+        while buf.len() + pad_row.len() <= pad_target {
+            buf.push_str(pad_row)
+        }
+        let rem = pad_target - buf.len()
+        if rem > 0 {
+            for _ in 1u64..rem { buf.push_byte(120u8) }
+            buf.push_byte(10u8)
+        }
+        assert buf.len() + line1.len() == 262144u64
+        buf.push_str(line1)
+        buf.push_str(line2)
+        for _ in 0u64..265000u64 { buf.push_str(pad_row) }
+        buf.push_str("FAIL: test_qa4_comment\nAssertionError: $c_eq")
+        buf.push_str("FAIL: test_qa4_adj\nAssertionError: $adj_ml")
+        buf.push_str("FAIL: test_qa4_paren\nAssertionError: $paren_ml")
+        for _ in 0u64..64u64 { buf.push_str(pad_row) }
+        buf.push_str("def tail_adj(token: str =\n    \"first\"\n    \"$c_adj_chunk\"):\n")
+        for _ in 0u64..10u64 { buf.push_str(pad_row) }
+        assert buf.len() > 16777216u64
+
+        let res = filter_bytes(buf.view_of(), FilterOptions {
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let out_txt = std.text.from_utf8_lossy(res.output.view_of())
+        assert res.compressed && !res.raw_path.is_empty()
+        assert !out_txt.contains(canary) && !out_txt.contains(c_chunk) && !out_txt.contains(c_adj_chunk)
+        assert out_txt.contains("def tail_adj(token: str =\n    \"[REDACTED]\"):")
+
+        let disk = std.sys.Fs.read_text(res.raw_path)?
+        assert !disk.contains(canary) && !disk.contains(c_chunk) && !disk.contains(c_adj_chunk)
+        assert disk.contains(want_c_eq) && disk.contains(want_adj_ml) && disk.contains(want_paren_ml)
+
+        let raw_txt = std.text.from_utf8_lossy((read_raw_capture(res.raw_path, raw_dir, true) ?? []).view_of())
+        assert !raw_txt.contains(canary) && !raw_txt.contains(c_chunk) && !raw_txt.contains(c_adj_chunk)
+
+        let exp1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+        let exp2 = std.text.from_utf8_lossy((expand_failure("F2", res.raw_path) ?? []).view_of())
+        let exp3 = std.text.from_utf8_lossy((expand_failure("F3", res.raw_path) ?? []).view_of())
+        assert !exp1.contains(canary) && exp1.contains(want_c_eq)
+        assert !exp2.contains(canary) && exp2.contains(want_adj_ml)
+        assert !exp3.contains(canary) && exp3.contains(want_paren_ml)
+    }
+}

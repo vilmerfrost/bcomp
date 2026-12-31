@@ -505,6 +505,135 @@ priv fn check_multiline_and_generic_kv_redaction(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_utf8_comments_and_concat_redaction(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let canary = "FAKE-CANARY-12345"
+
+    // 1. UTF-8 multi-byte chars right after placeholder-like prefixes (`_123456789éabc`, em-dash, emoji, CJK)
+    let utf_repo = std.path.join(work, "utf")
+    let utf_cache = std.path.join(work, "utf_cache")
+    let _ = try { std.sys.Fs.make_dir_all(utf_repo)?; true } catch { std.sys.IoError { .. } => false }
+    let utf_py = "def receipt(token: str):\n    return \"_123456789éabc\"\n\ndef receipt_comment(token: str =  # note\n    \"$canary\"):\n    return \"_123456789—🔒日本語\"\n\ndef receipt_adjacent(token: str =\n    \"first\"\n    \"$canary\"):\n    pass\n\ndef receipt_paren(token: str = (\n    \"first\"\n    \"$canary\"\n)):\n    pass\n"
+    let _ = try { std.sys.write_text(std.path.join(utf_repo, "receipt.py"), utf_py)?; true } catch { std.sys.IoError { .. } => false }
+
+    for pass_name in ["cold", "warm"] {
+        let pres = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: utf_repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: utf_cache.clone(),
+            as_json: true,
+        })
+        let pjson = bcomp.pack.format_json_result(pres)
+        if !pres.ok || pres.cache_status != pass_name || pres.capsule.contains(canary) || pjson.contains(canary) {
+            bad.push("pack utf8/comment/concat ($pass_name) ok=${pres.ok} leaked")
+        }
+        if !pres.capsule.contains("def receipt(token: str):")
+            || !pres.capsule.contains("def receipt_comment(token: str = \"[REDACTED]\"):")
+            || !pres.capsule.contains("def receipt_adjacent(token: str = \"[REDACTED]\"):")
+            || !pres.capsule.contains("def receipt_paren(token: str = (\"[REDACTED]\")):")
+        {
+            bad.push("pack utf8/comment/concat ($pass_name) outline mismatch")
+        }
+    }
+    let sres = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+        repo: utf_repo.clone(),
+        task: "receipt",
+        budget: 4000,
+        cache_dir: utf_cache.clone(),
+        slices: true,
+        as_json: true,
+    })
+    if !sres.ok || sres.slices.len() != 4 || bcomp.pack.format_json_result(sres).contains(canary) {
+        bad.push("pack utf8/comment/concat slices mismatch")
+    }
+
+    // 2. Comment after `=` + adjacent multiline + parenthesized multiline defaults across filter, run, 0600 log, raw, expand
+    let c_in = "def receipt(token: str =  # note\n    \"$canary\"):\n"
+    let c_want = "def receipt(token: str =  # note\n    \"[REDACTED]\"):\n"
+    let a_in = "def receipt(token: str =\n    \"first\"\n    \"$canary\"):\n"
+    let a_want = "def receipt(token: str =\n    \"[REDACTED]\"):\n"
+    let p_in = "def receipt(token: str = (\n    \"first\"\n    \"$canary\"\n)):\n"
+    let p_want = "def receipt(token: str = (\"[REDACTED]\")):\n"
+
+    let fc = bcomp.filter.filter_bytes(c_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fa = bcomp.filter.filter_bytes(a_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fp = bcomp.filter.filter_bytes(p_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(fc.output.view_of()) != c_want { bad.push("filter comment-after-eq mismatch") }
+    if std.text.from_utf8_lossy(fa.output.view_of()) != a_want { bad.push("filter adjacent-ml mismatch") }
+    if std.text.from_utf8_lossy(fp.output.view_of()) != p_want { bad.push("filter paren-ml mismatch") }
+
+    let raw_dir = std.path.join(work, "qa4_raw")
+    let log_buf = std.bytes.Bytes.new()
+    for i in 1u64..42u64 { log_buf.push_str("PASS: ok_case_$i\n") }
+    log_buf.push_str("FAIL: test_qa4_1\nAssertionError: $c_in")
+    log_buf.push_str("FAIL: test_qa4_2\nAssertionError: $a_in")
+    log_buf.push_str("FAIL: test_qa4_3\nAssertionError: $p_in")
+    let log_file = std.path.join(work, "qa4_suite.log")
+    let _ = try { std.sys.Fs.write(log_file, std.bytes.Bytes.into_vec(move log_buf))?; true } catch { std.sys.IoError { .. } => false }
+    let cap = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/cat",
+        args: [log_file],
+        save_raw_dir: raw_dir.clone(),
+        pulse_secs: 0,
+    }, false)
+    let out_txt = std.text.from_utf8_lossy(cap.stdout.view_of())
+    if cap.exit_code != 0 || cap.raw_path.is_empty() || out_txt.contains(canary) {
+        bad.push("run_wrapped qa4 leaked canary")
+    } else {
+        let disk = std.sys.Fs.read_text(cap.raw_path) ?? ""
+        let raw_txt = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(cap.raw_path, raw_dir, true) ?? []).view_of())
+        let exp1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", cap.raw_path) ?? []).view_of())
+        let exp2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F2", cap.raw_path) ?? []).view_of())
+        let exp3 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F3", cap.raw_path) ?? []).view_of())
+        if disk.contains(canary) || !disk.contains(c_want) || !disk.contains(a_want) || !disk.contains(p_want) {
+            bad.push("saved 0600 raw log qa4 leaked canary")
+        }
+        if raw_txt.contains(canary) || exp1.contains(canary) || exp2.contains(canary) || exp3.contains(canary)
+            || !exp1.contains(c_want) || !exp2.contains(a_want) || !exp3.contains(p_want)
+        {
+            bad.push("raw/expand qa4 leaked canary")
+        }
+    }
+
+    // 3. Exact live CLI repros when running via the real `bcomp` binary
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let pcmd = std.sys.command(self_bin.clone())
+        pcmd.args = ["pack", "--repo", utf_repo, "--task", "receipt", "--cache-dir", utf_cache, "--slices", "--json"]
+        pcmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(pcmd)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout.contains(canary) || !po.stdout.contains("receipt_adjacent") {
+                bad.push("cli pack utf8/qa4: code=$code")
+            }
+        } else {
+            bad.push("cli pack utf8/qa4 spawn failed")
+        }
+
+        let cli_cases: Vec<(str, str, str)> = [
+            ("filter comment-after-eq", "printf 'def receipt(token: str =  # note\\n    \"FAKE-CANARY-12345\"):\\n' | \"$$1\" filter --boundary tool-result", c_want.clone()),
+            ("run adjacent-ml", "printf 'def receipt(token: str =\\n    \"first\"\\n    \"FAKE-CANARY-12345\"):\\n' | \"$$1\" run -- cat", a_want.clone()),
+            ("run paren-ml", "printf 'def receipt(token: str = (\\n    \"first\"\\n    \"FAKE-CANARY-12345\"\\n)):\\n' | \"$$1\" run -- cat", p_want.clone()),
+        ]
+        for (label, script, want) in cli_cases {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout != want || po.stdout.contains(canary) {
+                    bad.push("cli $label: code=$code out='${po.stdout}'")
+                }
+            } else {
+                bad.push("cli $label spawn failed")
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -516,6 +645,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_pack_tight_budget_symbol_priority(work, mut bad)
     check_run_typed_param_redaction(work, mut bad)
     check_multiline_and_generic_kv_redaction(work, mut bad)
+    check_utf8_comments_and_concat_redaction(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
