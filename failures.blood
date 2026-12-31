@@ -282,14 +282,89 @@ fn finish_suite(mut scan: FailureScan) {
     }
 }
 
+fn is_verdict_word(word: str, first: bool) -> bool {
+    if word == "failed" || word == "passed" || word == "skipped"
+        || word == "failing" || word == "passing"
+        || word == "error" || word == "errors" {
+        return true
+    }
+    if first { return false }
+    word == "pending" || word == "total" || word == "warning" || word == "warnings"
+        || word == "xfailed" || word == "xpassed" || word == "deselected"
+        || word == "rerun" || word == "reruns" || word == "flaky"
+        || word == "todo" || word == "filtered" || word == "ignored"
+}
+
+fn is_verdict_time_token(s: str) -> bool {
+    if s.is_empty() || !is_ascii_digit(s.byte(0)) { return false }
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if !is_ascii_digit(b) && b != 46u8 && b != 58u8 && b != 44u8
+            && b != 115u8 && b != 109u8 && b != 104u8 && b != 117u8 && b != 110u8 && b != 32u8 {
+            return false
+        }
+    }
+    true
+}
+
+fn is_unittest_ran_summary(payload: str) -> bool {
+    if !payload.starts_with("Ran ") { return false }
+    let trimmed = payload.trim()
+    let i: u64 = 4
+    while i < trimmed.len() && is_ascii_digit(trimmed.byte(i)) { i += 1 }
+    if i == 4 || i >= trimmed.len() { return false }
+    let rest = trimmed[i..trimmed.len()]
+    if rest == " test" || rest == " tests" { return true }
+    let after_in = if rest.starts_with(" test in ") {
+        rest[9..rest.len()]
+    } else if rest.starts_with(" tests in ") {
+        rest[10..rest.len()]
+    } else {
+        return false
+    }
+    is_verdict_time_token(after_in.trim())
+}
+
 fn is_numeric_verdict(t: str) -> bool {
-    if t.is_empty() || !is_ascii_digit(t.byte(0)) { return false }
+    let n = t.len()
+    if n == 0 || !is_ascii_digit(t.byte(0)) { return false }
     let i: u64 = 0
-    while i < t.len() && is_ascii_digit(t.byte(i)) { i += 1 }
-    if i >= t.len() { return false }
-    let rest = t[i..t.len()]
-    rest.starts_with(" failed") || rest.starts_with(" passed") || rest.starts_with(" skipped")
-        || rest.starts_with(" failing") || rest.starts_with(" passing")
+    let first = true
+    while i < n {
+        let num_start = i
+        while i < n && is_ascii_digit(t.byte(i)) { i += 1 }
+        if i == num_start || i >= n || t.byte(i) != 32u8 { return false }
+        while i < n && t.byte(i) == 32u8 { i += 1 }
+        let word_start = i
+        while i < n && is_ident_byte(t.byte(i)) { i += 1 }
+        if i == word_start || !is_verdict_word(t[word_start..i], first) { return false }
+        first = false
+        while i < n && t.byte(i) == 32u8 { i += 1 }
+        if i >= n { return true }
+        let sep = t.byte(i)
+        if sep == 44u8 || sep == 124u8 || sep == 59u8 {
+            i += 1
+            while i < n && t.byte(i) == 32u8 { i += 1 }
+            if i >= n { return false }
+            continue
+        }
+        break
+    }
+    let rem = t[i..n]
+    if rem.starts_with("in ") {
+        let after = rem[3..rem.len()].trim()
+        if (try after.find("(")) is .Ok(open) {
+            let dur = after[0..open].trim()
+            let paren = after[open..after.len()].trim()
+            if !is_verdict_time_token(dur) || !paren.ends_with(")") || paren.len() < 3 { return false }
+            return is_verdict_time_token(paren[1..paren.len() - 1].trim())
+        }
+        return is_verdict_time_token(after)
+    }
+    if rem.starts_with("(") && rem.ends_with(")") && rem.len() >= 3 {
+        return is_verdict_time_token(rem[1..rem.len() - 1].trim())
+    }
+    false
 }
 
 fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
@@ -311,7 +386,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Tests:")
         || t.starts_with("Test Suites:") || t.starts_with("Duration ") || t.starts_with("Start at ")
         || t.starts_with("Snapshots:") || t.starts_with("Time:") || t.starts_with("Ran all test suites")
-        || (t.starts_with("Ran ") && t.contains(" test")) || t.starts_with("FAILED (")
+        || is_unittest_ran_summary(payload) || t.starts_with("FAILED (")
         || t.starts_with("test result:") || t.starts_with("tests: pass=")
         || is_numeric_verdict(t)
         || t.starts_with("⎯") || t.starts_with("===") {

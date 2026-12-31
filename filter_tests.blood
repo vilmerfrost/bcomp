@@ -1888,3 +1888,111 @@ test "expand F1 preserves unindented trailing context and stops before summary o
             && !mexp2.contains("Duration") && !mexp2.contains("Start at") && !mexp2.contains("PASS ok")
     }
 }
+
+test "expand F1 keeps diagnostic prose starting with numeric verdicts or Ran test and stops on real summaries" {
+    // Direct unit checks on tightened summary-terminator predicates.
+    assert is_unittest_ran_summary("Ran 1 test in 0.001s")
+    assert is_unittest_ran_summary("Ran 12 tests in 0.10s")
+    assert is_unittest_ran_summary("Ran 5 tests in 0.12s")
+    assert is_unittest_ran_summary("Ran 1 test")
+    assert is_unittest_ran_summary("Ran 5 tests")
+    assert !is_unittest_ran_summary("  Ran the test with retries enabled")
+    assert !is_unittest_ran_summary("Ran the test with retries enabled")
+    assert !is_unittest_ran_summary("  Ran 1 test in 0.001s")
+    assert !is_unittest_ran_summary("Ran 2 tests with retries enabled")
+    assert !is_unittest_ran_summary("Ran 2 tests in retry mode")
+
+    assert is_numeric_verdict("1 failed")
+    assert is_numeric_verdict("2 passed")
+    assert is_numeric_verdict("3 skipped")
+    assert is_numeric_verdict("1 error")
+    assert is_numeric_verdict("2 errors")
+    assert is_numeric_verdict("1 failing")
+    assert is_numeric_verdict("2 passing (15ms)")
+    assert is_numeric_verdict("1 failed, 2 passed in 0.5s")
+    assert is_numeric_verdict("1 failed, 2 passed, 1 skipped in 0.12s")
+    assert is_numeric_verdict("1 failed | 2 passed (3)")
+    assert is_numeric_verdict("1 failed (1)")
+    assert is_numeric_verdict("1 failed, 2 passed in 1.20s (0:00:01)")
+    assert !is_numeric_verdict("1 failed request was retried")
+    assert !is_numeric_verdict("1 failed attempt in retry loop")
+    assert !is_numeric_verdict("2 passed checks before crash")
+    assert !is_numeric_verdict("1 error occurred while connecting")
+    assert !is_numeric_verdict("1 failed (timeout waiting for db)")
+    assert !is_numeric_verdict("1 failed, retrying next endpoint")
+    assert !is_numeric_verdict("1 failed in retry mode")
+    assert !is_numeric_verdict("1 failed_request")
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-summary-term-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+        let prefix = "PASS ok\n".repeat(20)
+
+        // Diagnostic prose `  1 failed request was retried` must NOT truncate subsequent diff/frame.
+        let blk1 = " FAIL  src/retry.test.ts > retries > recovers\nAssertionError: status mismatch\n  1 failed request was retried\n- expected: 200\n+ actual: 503\n  ❯ src/retry.ts:42:5\n"
+        let log1 = "${prefix}${blk1}1 failed, 2 passed in 0.5s\n"
+        let r1 = filter_bytes(std.bytes.of_str(log1).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let e1 = std.text.from_utf8_lossy((expand_failure("F1", r1.raw_path) ?? []).view_of())
+        assert e1 == blk1
+        assert e1.contains("  1 failed request was retried\n")
+        assert e1.contains("- expected: 200\n+ actual: 503\n")
+        assert e1.contains("❯ src/retry.ts:42:5\n")
+        assert !e1.contains("1 failed, 2 passed in 0.5s")
+
+        // Diagnostic prose `  Ran the test with retries enabled` must NOT truncate subsequent diff/frame.
+        let blk2 = "FAIL: test_retries (tests.test_retry.RetryTest)\nAssertionError: retry count\n  Ran the test with retries enabled\n- expected: 3\n+ actual: 1\n  File \"src/retry.py\", line 29, in run\n"
+        let log2 = "${prefix}${blk2}Ran 5 tests in 0.12s\nFAILED (failures=1)\n"
+        let r2 = filter_bytes(std.bytes.of_str(log2).view_of(), FilterOptions {
+            kind: .Test,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let e2 = std.text.from_utf8_lossy((expand_failure("F1", r2.raw_path) ?? []).view_of())
+        assert e2 == blk2
+        assert e2.contains("  Ran the test with retries enabled\n")
+        assert e2.contains("- expected: 3\n+ actual: 1\n")
+        assert e2.contains("File \"src/retry.py\", line 29, in run\n")
+        assert !e2.contains("Ran 5 tests in 0.12s")
+        assert !e2.contains("FAILED (failures=1)")
+
+        // All summary boundaries still terminate failure capture cleanly.
+        let boundaries = [
+            " Tests  1 failed (1)",
+            " Test Files  1 failed (1)",
+            "Tests: 1 failed, 1 total",
+            "Test Suites: 1 failed, 1 total",
+            " Duration  1.20s",
+            " Start at  12:00:00",
+            "Snapshots: 0 total",
+            "Time: 1.2s",
+            "Ran all test suites.",
+            "Ran 5 tests in 0.12s",
+            "FAILED (failures=1)",
+            "test result: FAILED. 0 passed; 1 failed",
+            "tests: pass=0  fail=1  error=0  skip=0",
+            "1 failed, 2 passed in 0.5s",
+            "⎯⎯⎯⎯⎯",
+            "=== 1 failed in 0.10s ===",
+        ]
+        for term in boundaries {
+            let b = " FAIL  a.test.ts > suite > case\nAssertionError: boom\n  1 failed request was retried\n  Ran the test with retries enabled\n- expected\n+ actual\n  ❯ src/a.ts:10:3\n"
+            let l = "${prefix}${b}${term}\n"
+            let r = filter_bytes(std.bytes.of_str(l).view_of(), FilterOptions {
+                kind: .Vitest,
+                boundary: .ToolResult,
+                save_raw: true,
+                save_raw_dir: raw_dir.clone(),
+            })
+            let e = std.text.from_utf8_lossy((expand_failure("F1", r.raw_path) ?? []).view_of())
+            assert e == b
+            assert !e.contains(term)
+        }
+    }
+}

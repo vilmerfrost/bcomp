@@ -1090,6 +1090,37 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
         bad.push("cs4 vitest unindented context expand")
     }
 
+    // 5c. Diagnostic prose (`  1 failed request was retried`, `  Ran the test with retries enabled`)
+    //     must NOT prematurely terminate `expand F1` before subsequent diffs & stack frames, while
+    //     real runner summaries (`Ran 5 tests in 0.12s`, `1 failed, 2 passed in 0.5s`, `Tests  1 failed`) do.
+    let p_dir = std.path.join(work, "cs4_prose_term_raw")
+    let p_blk1 = " FAIL  src/retry.test.ts > retries > request\nAssertionError: mismatch\n  1 failed request was retried\n- expected: 200\n+ actual: 503\n  ❯ src/retry.ts:42:5\n"
+    let p_log1 = "${"PASS ok\n".repeat(20)}${p_blk1}1 failed, 2 passed in 0.5s\n"
+    let pres1 = bcomp.filter.filter_bytes(std.bytes.of_str(p_log1).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: p_dir.clone(),
+    })
+    let pexp1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", pres1.raw_path) ?? []).view_of())
+    if pexp1 != p_blk1 || !pexp1.contains("- expected: 200\n+ actual: 503\n") || !pexp1.contains("src/retry.ts:42:5")
+        || pexp1.contains("1 failed, 2 passed in 0.5s") {
+        bad.push("cs4 numeric prose expand F1")
+    }
+    let p_blk2 = "FAIL: test_retries (tests.test_retry.RetryTest)\nAssertionError: count\n  Ran the test with retries enabled\n- expected: 3\n+ actual: 1\n  File \"src/retry.py\", line 29, in run\n"
+    let p_log2 = "${"PASS ok\n".repeat(20)}${p_blk2}Ran 5 tests in 0.12s\nFAILED (failures=1)\n"
+    let pres2 = bcomp.filter.filter_bytes(std.bytes.of_str(p_log2).view_of(), bcomp.filter.FilterOptions {
+        kind: .Test,
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: p_dir,
+    })
+    let pexp2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", pres2.raw_path) ?? []).view_of())
+    if pexp2 != p_blk2 || !pexp2.contains("- expected: 3\n+ actual: 1\n") || !pexp2.contains("src/retry.py")
+        || pexp2.contains("Ran 5 tests in 0.12s") || pexp2.contains("FAILED (failures=1)") {
+        bad.push("cs4 ran-test prose expand F1")
+    }
+
     // 6. Live CLI checks for Stress #4 repros + new conflicting flags (`exit 2`)
     let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
     let self_leaf = std.path.file_name(self_bin) ?? ""
