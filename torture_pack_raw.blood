@@ -360,7 +360,7 @@ priv fn check_pack_tight_budget_symbol_priority(work: str, mut bad: Vec<str>)
     }
 }
 
-priv fn check_multiline_and_generic_kv_redaction(work: str, mut bad: Vec<str>)
+priv fn check_multiline_and_generic_kv_redaction(work: str, mut bad: Vec<str>, full_16m: bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
 {
     let ml_canary = "FAKE-CANARY-12345"
@@ -399,7 +399,7 @@ priv fn check_multiline_and_generic_kv_redaction(work: str, mut bad: Vec<str>)
     let line2 = "    \"$ml_chunk_canary\"):\n"
     let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
     let pad_target = 262144u64 - line1.len()
-    let big = std.bytes.Bytes.with_capacity(17000000)
+    let big = std.bytes.Bytes.with_capacity(if full_16m { 17000000 } else { 1400000 })
     while big.len() + pad_row.len() <= pad_target {
         big.push_str(pad_row)
     }
@@ -410,7 +410,8 @@ priv fn check_multiline_and_generic_kv_redaction(work: str, mut bad: Vec<str>)
     }
     big.push_str(line1)
     big.push_str(line2)
-    for _ in 0u64..265000u64 { big.push_str(pad_row) }
+    let pad_rows: u64 = if full_16m { 265000u64 } else { 16000u64 }
+    for _ in 0u64..pad_rows { big.push_str(pad_row) }
     big.push_str("FAIL: test_ml_16m\nAssertionError: $ml_in$ml_empty")
     for _ in 0u64..64u64 { big.push_str(pad_row) }
     big.push_str("def tail_receipt(token: str =\n    \"$ml_tail_canary\"):\n")
@@ -1748,11 +1749,11 @@ priv fn check_cold_stress_8_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
-priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
+priv fn check_cold_stress_9_ansi_redaction(work: str, mut bad: Vec<str>, full_16m: bool)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
 {
     // 1. ANSI-colored & split-ANSI secrets redact cleanly across ci/filter/run/raw/expand
-    //    both at byte 0 and after 16 MiB of clean lines, with exact `.log.idx` offsets.
+    //    both at byte 0 and after 16 MiB (or 1 MiB in debug unit tests) of clean lines, with exact `.log.idx` offsets.
     let c_ansi = "CANARY_ANSI_912354"
     let c_split = "CANARY_SPLIT_912354"
     let secret_tail = " FAIL  group.test.js > example > sample\r\nAssertionError: expected red to be green\r\n\x1b[31mAPI_KEY=${c_ansi}\x1b[0m\r\n\x1b[31mAPI_KEY\x1b[0m=\x1b[32m${c_split}\x1b[0m\r\n      Tests  1 failed (1)\r\n"
@@ -1770,12 +1771,13 @@ priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
         bad.push("cs9 ansi secret byte0 ci/raw/expand")
     }
 
-    // 1b. After 16 MiB of clean lines across `ci`, `filter`, and `run`
-    let big16 = std.bytes.Bytes.with_capacity(16842752u64)
+    // 1b. After 16 MiB (release torture) / 1 MiB (debug unit test, crossing 256 KiB chunks) across `ci`, `filter`, and `run`
+    let chunks_64k: u64 = if full_16m { 256u64 } else { 16u64 }
+    let big16 = std.bytes.Bytes.with_capacity(chunks_64k * 65536u64 + 65536u64)
     let pad = "       ✓ clean_suite_line_0123456789abcdefghijklmnopqrstuvwxyz0123456789 1ms\n"
     let chunk64 = std.bytes.Bytes.with_capacity(65536u64)
     while chunk64.len() < 65536u64 { chunk64.push_str(pad) }
-    for _ in 0u64..256u64 { big16.push_bytes(chunk64.view_of()) }
+    for _ in 0u64..chunks_64k { big16.push_bytes(chunk64.view_of()) }
     big16.push_str(secret_tail)
 
     let d_ci16 = std.path.join(work, "cs9_ansi_ci16")
@@ -1831,9 +1833,13 @@ priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
     } else {
         bad.push("cs9 write big16 fixture")
     }
+}
 
-    // 2. Exact-title anchoring for Vitest & Jest `-t` reruns (`basket > total` vs `basket > total with tax`,
-    //    nested `renders (empty)` / `saves [a+b]?`, and top-level `total`).
+priv fn check_cold_stress_9_anchoring_pure(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process }
+{
+    // Exact-title anchoring for Vitest & Jest `-t` reruns (`basket > total` vs `basket > total with tax`,
+    // nested `renders (empty)` / `saves [a+b]?`, and top-level `total`).
     let d_anch_v = std.path.join(work, "cs9_anch_v")
     let anch_v_log = " FAIL  order.test.js > basket > total\nAssertionError: expected 1 to be 2\n ❯ order.test.js:2:33\n FAIL  order.test.js > basket > total with tax\nAssertionError: expected 3 to be 4\n ❯ order.test.js:3:42\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n"
     let ci_av = bcomp.filter.ci_report(std.bytes.of_str(anch_v_log).view_of(), true, d_anch_v) ?? ""
@@ -1851,15 +1857,16 @@ priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
     {
         bad.push("cs9 anchored jest rerun")
     }
+}
 
-    // Live-verify exact 1-test selection in real `vitest` and real `jest` when installed locally.
-    let js_live = std.path.join(work, "cs9_js_live")
+priv fn check_cold_stress_9_live_vitest(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let js_live = std.path.join(work, "cs9_vitest_live")
     let _ = try { std.sys.Fs.make_dir_all(js_live)?; true } catch { std.sys.IoError { .. } => false }
     let _ = try { std.sys.write_text(std.path.join(js_live, "package.json"), "{}\n")?; true } catch { std.sys.IoError { .. } => false }
     let vit_live_js = std.path.join(js_live, "order.vitest.test.js")
     let vit_live_src = "import { describe, test, expect } from 'vitest';\ndescribe('basket', () => {\n  test('total', () => expect(1).toBe(2));\n  test('total with tax', () => expect(3).toBe(4));\n});\ndescribe('Card', () => {\n  describe('details', () => {\n    test('renders (empty)', () => expect(1).toBe(2));\n  });\n  describe('preview', () => {\n    test('saves [a+b]?', () => expect(1).toBe(2));\n  });\n});\ntest('total', () => expect(5).toBe(6));\n"
-    let jest_live_js = std.path.join(js_live, "order.jest.test.js")
-    let jest_live_src = "describe('basket', () => {\n  test('total', () => expect(1).toBe(2));\n  test('total with tax', () => expect(3).toBe(4));\n});\ndescribe('Card', () => {\n  describe('details', () => {\n    test('renders (empty)', () => expect(1).toBe(2));\n  });\n  describe('preview', () => {\n    test('saves [a+b]?', () => expect(1).toBe(2));\n  });\n});\ntest('total', () => expect(5).toBe(6));\n"
     if (try { std.sys.write_text(vit_live_js, vit_live_src)?; true } catch { std.sys.IoError { .. } => false }) {
         let vprobe = std.sys.command("/bin/sh")
         vprobe.args = ["-c", r#"VIT=$(command -v vitest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/vitest 2>/dev/null | head -n 1); [ -n "$VIT" ] && [ -x "$VIT" ] && printf '%s' "$VIT""#]
@@ -1890,6 +1897,16 @@ priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
             }
         }
     }
+}
+
+priv fn check_cold_stress_9_live_jest(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Process }
+{
+    let js_live = std.path.join(work, "cs9_jest_live")
+    let _ = try { std.sys.Fs.make_dir_all(js_live)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(std.path.join(js_live, "package.json"), "{}\n")?; true } catch { std.sys.IoError { .. } => false }
+    let jest_live_js = std.path.join(js_live, "order.jest.test.js")
+    let jest_live_src = "describe('basket', () => {\n  test('total', () => expect(1).toBe(2));\n  test('total with tax', () => expect(3).toBe(4));\n});\ndescribe('Card', () => {\n  describe('details', () => {\n    test('renders (empty)', () => expect(1).toBe(2));\n  });\n  describe('preview', () => {\n    test('saves [a+b]?', () => expect(1).toBe(2));\n  });\n});\ntest('total', () => expect(5).toBe(6));\n"
     if (try { std.sys.write_text(jest_live_js, jest_live_src)?; true } catch { std.sys.IoError { .. } => false }) {
         let jprobe = std.sys.command("/bin/sh")
         jprobe.args = ["-c", r#"JST=$(command -v jest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/jest 2>/dev/null | head -n 1); [ -n "$JST" ] && [ -x "$JST" ] && printf '%s' "$JST""#]
@@ -1923,6 +1940,134 @@ priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_10_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    // 1. Short noisy Jest failure (`console.log` 2000B + 2 failing tests) under `--force-compress --save-raw-dir`:
+    //    MUST persist & index capture even when neither stream shrank so `raw latest` and `expand F1`/`F2` exit 0.
+    let cap_dir = std.path.join(work, "cs10_captures")
+    let noise = "x".repeat(2000)
+    let jest_sim = "printf '  console.log\\n    noisy stdout %s\\n\\n      at Object.log (cart.test.js:1:9)\\n' '$noise'; printf 'FAIL ./cart.test.js\\n  ✕ total (1 ms)\\n  ✕ total with tax\\n\\n  ● total\\n\\n    ONLY_BASE\\n\\n      at Object.Error (cart.test.js:2:29)\\n\\n  ● total with tax\\n\\n    ONLY_TAX\\n\\n      at Object.Error (cart.test.js:3:38)\\n\\nTest Suites: 1 failed, 1 total\\nTests:       2 failed, 2 total\\n' >&2; exit 1"
+    let sres = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: cap_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", jest_sim],
+        force_compress: true,
+        pulse_secs: 0,
+    }, false)
+    let raw_txt = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", cap_dir, true) ?? []).view_of())
+    let exp1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", cap_dir, true) ?? []).view_of())
+    let exp2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", cap_dir, true) ?? []).view_of())
+    if sres.exit_code != 1 || sres.raw_path.is_empty()
+        || !raw_txt.contains("noisy stdout ") || !raw_txt.contains("ONLY_BASE") || !raw_txt.contains("ONLY_TAX")
+        || !exp1.contains("ONLY_BASE") || exp1.contains("ONLY_TAX")
+        || !exp2.contains("ONLY_TAX") || exp2.contains("ONLY_BASE")
+        || bcomp.filter.expand_failure_opts("F3", "", cap_dir, true).is_some()
+    {
+        bad.push("cs10 short noisy jest save-raw-dir/raw/expand")
+    }
+
+    // 2. Duplicate boolean flags MUST be rejected with exit 2 naming the repeated flag.
+    let dup_arg_cases: Vec<(Vec<str>, str)> = [
+        (["run", "--force-compress", "--force-compress", "--", "true"], "--force-compress given more than once"),
+        (["run", "--raw", "--raw", "--", "true"], "--raw given more than once"),
+        (["filter", "--json", "--json"], "--json given more than once"),
+    ]
+    for (args, want) in dup_arg_cases {
+        match bcomp.check_args(args) {
+            .Ok(_) => bad.push("cs10 accepted duplicate flag $want"),
+            .Err(msg) => if !msg.contains(want) { bad.push("cs10 wrong dup msg: $msg") },
+        }
+    }
+
+    // 3. Live CLI verification (real `jest` when installed + real `bcomp` exit 2 on duplicate booleans)
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let dup_cases: Vec<(str, str, str)> = [
+            ("run dup --force-compress", "\"$$1\" run --force-compress --force-compress -- true", "--force-compress"),
+            ("run dup --raw", "\"$$1\" run --raw --raw -- true", "--raw"),
+            ("filter dup --json", "printf 'example\\n' | \"$$1\" filter --json --json", "--json"),
+        ]
+        for (label, script, want_flag) in dup_cases {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 2 || !po.stderr.contains(want_flag) {
+                    bad.push("cs10 cli $label code=$code err='${po.stderr}'")
+                }
+            } else {
+                bad.push("cs10 cli $label spawn failed")
+            }
+        }
+
+        let jprobe = std.sys.command("/bin/sh")
+        jprobe.args = ["-c", r#"JST=$(command -v jest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/jest 2>/dev/null | head -n 1); [ -n "$JST" ] && [ -x "$JST" ] && printf '%s' "$JST""#]
+        jprobe.timeout_ns = 5000000000
+        if (try std.sys.Process.run_status(jprobe)) is .Ok(jp)
+            && bcomp.filter.exit_status_to_code(jp.status) == 0 && !jp.stdout.trim().is_empty()
+        {
+            let jest_bin = jp.stdout.trim()
+            let jdir = std.path.join(work, "cs10_live_jest")
+            let jcap = std.path.join(jdir, "captures")
+            let _ = try { std.sys.Fs.make_dir_all(jdir)?; true } catch { std.sys.IoError { .. } => false }
+            let _ = try { std.sys.write_text(std.path.join(jdir, "package.json"), "{}\n")?; true } catch { std.sys.IoError { .. } => false }
+            let cart_js = std.path.join(jdir, "cart.test.js")
+            let cart_src = "console.log('noisy stdout ' + 'x'.repeat(2000))\ntest('total', () => { throw Error('ONLY_BASE') })\ntest('total with tax', () => { throw Error('ONLY_TAX') })\n"
+            if (try { std.sys.write_text(cart_js, cart_src)?; true } catch { std.sys.IoError { .. } => false }) {
+                let rcmd = std.sys.command("/bin/sh")
+                rcmd.args = ["-c", "NO_COLOR=1 \"$$1\" run --force-compress --save-raw-dir \"$$2\" -- \"$$3\" --runInBand cart.test.js", "_", self_bin.clone(), jcap.clone(), jest_bin]
+                rcmd.cwd = jdir.clone()
+                rcmd.timeout_ns = 20000000000
+                if (try std.sys.Process.run_status(rcmd)) is .Ok(ro) {
+                    let rcode = bcomp.filter.exit_status_to_code(ro.status)
+                    if rcode != 1 { bad.push("cs10 live jest run code=$rcode") }
+                } else {
+                    bad.push("cs10 live jest run spawn failed")
+                }
+
+                let raw_cmd = std.sys.command(self_bin)
+                raw_cmd.args = ["raw", "latest", "--raw-dir", jcap.clone()]
+                raw_cmd.timeout_ns = 10000000000
+                if (try std.sys.Process.run_status(raw_cmd)) is .Ok(rwo) {
+                    let rwcode = bcomp.filter.exit_status_to_code(rwo.status)
+                    if rwcode != 0 || !rwo.stdout.contains("noisy stdout ") || !rwo.stdout.contains("ONLY_BASE") || !rwo.stdout.contains("ONLY_TAX") {
+                        bad.push("cs10 live jest raw latest code=$rwcode")
+                    }
+                } else {
+                    bad.push("cs10 live jest raw latest spawn failed")
+                }
+
+                let f1_cmd = std.sys.command(self_bin)
+                f1_cmd.args = ["expand", "F1", "--raw-dir", jcap.clone()]
+                f1_cmd.timeout_ns = 10000000000
+                if (try std.sys.Process.run_status(f1_cmd)) is .Ok(f1o) {
+                    let f1code = bcomp.filter.exit_status_to_code(f1o.status)
+                    if f1code != 0 || !f1o.stdout.contains("● total\n") || !f1o.stdout.contains("ONLY_BASE") || f1o.stdout.contains("● total with tax") {
+                        bad.push("cs10 live jest expand F1 code=$f1code")
+                    }
+                } else {
+                    bad.push("cs10 live jest expand F1 spawn failed")
+                }
+
+                let f2_cmd = std.sys.command(self_bin)
+                f2_cmd.args = ["expand", "F2", "--raw-dir", jcap.clone()]
+                f2_cmd.timeout_ns = 10000000000
+                if (try std.sys.Process.run_status(f2_cmd)) is .Ok(f2o) {
+                    let f2code = bcomp.filter.exit_status_to_code(f2o.status)
+                    if f2code != 0 || !f2o.stdout.contains("● total with tax") || !f2o.stdout.contains("ONLY_TAX") || f2o.stdout.contains("● total\n") {
+                        bad.push("cs10 live jest expand F2 code=$f2code")
+                    }
+                } else {
+                    bad.push("cs10 live jest expand F2 spawn failed")
+                }
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1933,7 +2078,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_pack_secret_redaction(work, mut bad)
     check_pack_tight_budget_symbol_priority(work, mut bad)
     check_run_typed_param_redaction(work, mut bad)
-    check_multiline_and_generic_kv_redaction(work, mut bad)
+    check_multiline_and_generic_kv_redaction(work, mut bad, true)
     check_utf8_comments_and_concat_redaction(work, mut bad)
     check_cold_stress_3_regressions(work, mut bad)
     check_qa6_yaml_env_and_64k_regressions(work, mut bad)
@@ -1943,7 +2088,11 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_7_regressions(work, mut bad)
     check_qa7_regressions(work, mut bad)
     check_cold_stress_8_regressions(work, mut bad)
-    check_cold_stress_9_regressions(work, mut bad)
+    check_cold_stress_9_ansi_redaction(work, mut bad, true)
+    check_cold_stress_9_anchoring_pure(work, mut bad)
+    check_cold_stress_9_live_vitest(work, mut bad)
+    check_cold_stress_9_live_jest(work, mut bad)
+    check_cold_stress_10_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
@@ -1951,15 +2100,96 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
         name: "pack_secret_redaction_and_raw_stdio",
         passed: bad.is_empty(),
         detail: if bad.is_empty() {
-            "shared single/multiline typed-param & generic KV redaction across pack/filter/run/raw/expand/16MiB, deep task-symbol priority under budget 512, and run --raw/--verbatim byte-faithful stdio"
+            "shared single/multiline typed-param & generic KV redaction across pack/filter/run/raw/expand/16MiB, deep task-symbol priority under budget 512, save-raw-dir capture & duplicate-bool rejection, and run --raw/--verbatim byte-faithful stdio"
         } else { std.text.join(bad, ", ") },
     }
 }
 
 test "torture 30 pack secret redaction and raw stdio fidelity passes" {
     provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
-        let r = run_torture_30_pack_secret_redaction_and_raw_stdio()
-        if !r.passed { dbg(r.detail) }
-        assert r.passed
+        let work = make_work_dir("t30u-core")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_pack_secret_redaction(work, mut bad)
+        check_pack_tight_budget_symbol_priority(work, mut bad)
+        check_run_typed_param_redaction(work, mut bad)
+        check_multiline_and_generic_kv_redaction(work, mut bad, false)
+        check_utf8_comments_and_concat_redaction(work, mut bad)
+        check_cold_stress_3_regressions(work, mut bad)
+        check_qa6_yaml_env_and_64k_regressions(work, mut bad)
+        check_cold_stress_4_regressions(work, mut bad)
+        check_cold_stress_5_regressions(work, mut bad)
+        check_cold_stress_6_regressions(work, mut bad)
+        check_raw_stdin_and_binary_fidelity(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 7 and qa7 unittest/pytest/vitest regressions pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let work = make_work_dir("t30u-cs7")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_7_regressions(work, mut bad)
+        check_qa7_regressions(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 8 pytest/jest/vitest regressions pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let work = make_work_dir("t30u-cs8")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_8_regressions(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 9 ansi redaction and exact rerun anchoring pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let work = make_work_dir("t30u-cs9-core")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_9_ansi_redaction(work, mut bad, false)
+        check_cold_stress_9_anchoring_pure(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 9 live vitest exact rerun passes" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let work = make_work_dir("t30u-cs9-vitest")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_9_live_vitest(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 9 live jest exact rerun passes" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let work = make_work_dir("t30u-cs9-jest")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_9_live_jest(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 10 save-raw-dir capture and duplicate boolean flags pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let work = make_work_dir("t30u-cs10")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_10_regressions(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
     }
 }

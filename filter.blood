@@ -6002,6 +6002,8 @@ pub fn run_wrapped_command_captured(
     let out_final: Vec<u8> = Vec.new()
     let err_final: Vec<u8> = Vec.new()
     let saved_raw_path: str = ""
+    let explicit_save = !opts.save_raw_dir.is_empty()
+    let force_fail_save = exit_code != 0u8 && opts.force_compress
     if !raw_stdout.is_empty() && !raw_stderr.is_empty() {
         let fopts_out = FilterOptions {
             kind: opts.kind,
@@ -6039,13 +6041,18 @@ pub fn run_wrapped_command_captured(
         let out_project_json = !opts.project.is_empty() && out_res.kind is .Json
         let want_save_out = out_res.compressed && !out_project_json
         let want_save_err = err_res.compressed
-        if want_save_out || want_save_err {
+        let must_save_capture = !out_project_json && (explicit_save || force_fail_save || exit_code != 0u8)
+        if want_save_out || want_save_err || must_save_capture {
             let combined_kind = if !(opts.kind is .Auto) {
                 opts.kind
             } else if want_save_out && !(out_res.kind is .Generic) {
                 out_res.kind
             } else if want_save_err && !(err_res.kind is .Generic) {
                 err_res.kind
+            } else if !(err_res.kind is .Generic) {
+                err_res.kind
+            } else if !(out_res.kind is .Generic) {
+                out_res.kind
             } else if want_save_out {
                 out_res.kind
             } else {
@@ -6111,8 +6118,14 @@ pub fn run_wrapped_command_captured(
             run_tag: opts.session.clone(),
         }
         let filtered_out = filter_bytes(raw_stdout.view_of(), fopts_out)
+        let out_project_json = !opts.project.is_empty() && filtered_out.kind is .Json
+        let out_kind = filtered_out.kind
         saved_raw_path = filtered_out.raw_path.clone()
         out_final = filtered_out.output
+        if saved_raw_path.is_empty() && !out_project_json && (explicit_save || force_fail_save || exit_code != 0u8) {
+            let out_failures = FailureScan {}
+            saved_raw_path = save_raw_output_tagged(raw_stdout.view_of(), opts.save_raw_dir, out_kind, opts.session, mut out_failures)
+        }
     } else if !raw_stderr.is_empty() {
         let fopts_err = FilterOptions {
             kind: opts.kind,
@@ -6130,8 +6143,13 @@ pub fn run_wrapped_command_captured(
             run_tag: opts.session.clone(),
         }
         let filtered_err = filter_bytes(raw_stderr.view_of(), fopts_err)
+        let err_kind = filtered_err.kind
         saved_raw_path = filtered_err.raw_path.clone()
         err_final = filtered_err.output
+        if saved_raw_path.is_empty() && (explicit_save || force_fail_save || exit_code != 0u8) {
+            let err_failures = FailureScan {}
+            saved_raw_path = save_raw_output_tagged(raw_stderr.view_of(), opts.save_raw_dir, err_kind, opts.session, mut err_failures)
+        }
     } else if !opts.session.is_empty() {
         clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
     }

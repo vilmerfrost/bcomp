@@ -2853,3 +2853,58 @@ test "vitest and jest reruns anchor exact test titles without prefix-matching si
         assert rj.failures[2].rerun == "jest ./order.test.js -t '^total$'"
     }
 }
+
+test "run saves and indexes captures on explicit save-raw-dir or failing force-compress even without shrinking" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs10-save-raw-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Short noisy Jest failure (both stdout & stderr fail to shrink): MUST persist & index F1/F2!
+        let cap_dir = tmp.join("captures")?
+        let noise = "x".repeat(2000)
+        let script = "printf '  console.log\\n    noisy stdout %s\\n\\n      at Object.log (cart.test.js:1:9)\\n' '$noise'; printf 'FAIL ./cart.test.js\\n  ✕ total (1 ms)\\n  ✕ total with tax\\n\\n  ● total\\n\\n    ONLY_BASE\\n\\n      at Object.Error (cart.test.js:2:29)\\n\\n  ● total with tax\\n\\n    ONLY_TAX\\n\\n      at Object.Error (cart.test.js:3:38)\\n\\nTest Suites: 1 failed, 1 total\\nTests:       2 failed, 2 total\\n' >&2; exit 1"
+        let res = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", script.clone()],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        assert res.exit_code == 1
+        assert !res.raw_path.is_empty()
+        let raw_txt = std.text.from_utf8_lossy((read_raw_capture("latest", cap_dir, true) ?? []).view_of())
+        let exp1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", cap_dir, true) ?? []).view_of())
+        let exp2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", cap_dir, true) ?? []).view_of())
+        assert raw_txt.contains("noisy stdout ") && raw_txt.contains("ONLY_BASE") && raw_txt.contains("ONLY_TAX")
+        assert exp1.contains("ONLY_BASE") && !exp1.contains("ONLY_TAX")
+        assert exp2.contains("ONLY_TAX") && !exp2.contains("ONLY_BASE")
+        assert expand_failure_opts("F3", "", cap_dir, true).is_none()
+
+        // 2. Single-stream (stderr only) short failing Jest output also saves & indexes!
+        let err_dir = tmp.join("err_only")?
+        let err_script = "printf 'FAIL ./cart.test.js\\n  ● total\\n    ONLY_BASE\\n  ● total with tax\\n    ONLY_TAX\\nTests: 2 failed, 2 total\\n' >&2; exit 1"
+        let res_err = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: err_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", err_script],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        assert res_err.exit_code == 1 && !res_err.raw_path.is_empty()
+        let e_raw = std.text.from_utf8_lossy((read_raw_capture("latest", err_dir, true) ?? []).view_of())
+        let e_f1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", err_dir, true) ?? []).view_of())
+        assert e_raw.contains("ONLY_BASE") && e_f1.contains("ONLY_BASE") && !e_f1.contains("ONLY_TAX")
+
+        // 3. Explicit --raw / verbatim NEVER writes to --save-raw-dir.
+        let verb_dir = tmp.join("verbatim")?
+        let res_v = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: verb_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", script],
+            verbatim: true,
+            pulse_secs: 0,
+        }, false)
+        assert res_v.exit_code == 1 && res_v.bypassed && res_v.raw_path.is_empty()
+        assert read_raw_capture("latest", verb_dir, true).is_none()
+    }
+}

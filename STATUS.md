@@ -2,7 +2,7 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status:** `163/163` unit tests (`blood test`), `30/30` torture checks, `0` `blood lint` findings, `0` `bsynth` hazards (`PACK_CACHE_VERSION = 9`). The 30 torture checks cover test comparisons, concurrent repeats, CPU profiles, failure priority, indexed CI logs, capture, redaction (including multiline `=` env assignments, Bicep typed defaults, Markdown headings, YAML block-scalar content-indent termination, and quoted `$ENV_VAR`/`${ENV_VAR}` placeholders), diagnostic retention, session changes, slice budgets, Vitest DOM trimming & JSX diff ordering, CLI flag conflicts, pack binary cache invalidation, raw stdio fidelity, hooks and MCP.
+- **Status:** `171/171` unit tests (`blood test`), `30/30` torture checks, `0` `blood lint` findings, `0` `bsynth` hazards (`PACK_CACHE_VERSION = 9`). The 30 torture checks cover test comparisons, concurrent repeats, CPU profiles, failure priority, indexed CI logs, capture, redaction (including multiline `=` env assignments, Bicep typed defaults, Markdown headings, YAML block-scalar content-indent termination, and quoted `$ENV_VAR`/`${ENV_VAR}` placeholders), diagnostic retention, session changes, slice budgets, Vitest DOM trimming & JSX diff ordering, CLI flag conflicts & duplicate-boolean rejection, unconditional `--save-raw-dir` capture persistence, pack binary cache invalidation, raw stdio fidelity, hooks and MCP.
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
@@ -62,7 +62,7 @@
 
   The first `pack` reads files in parallel. It uses more CPU time (277 → 403 ms) and about 7 MiB more memory for that. Cache files are still replaced in one step with mode `0600`, but no longer flushed to disk: after a power loss a damaged cache file reads as empty and is built again.
 - **Readable failures:** library frames fold into one counted line, `... (N lines omitted)` stands for three lines or more, and the raw log path is the last line.
-- **Clear calls:** `--help` on every command exits `0` and starts with an example. Unknown flags, repeated value flags and missing paths exit `2` and name the problem.
+- **Clear calls:** `--help` on every command exits `0` and starts with an example. Unknown flags, repeated non-repeatable flags and missing paths exit `2` and name the problem.
 
 ---
 

@@ -419,6 +419,8 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         let arg = specs[at].1.clone()
         if arg.is_empty() {
             if inline is .Some(_) { return .Err("$sub: $a takes no value. $hint") }
+            if seen.contains(a) { return .Err("$sub: $a given more than once. $hint") }
+            seen.push(a.clone())
             own_flags.push((a.clone(), ""))
             out.push(a)
             continue
@@ -556,6 +558,30 @@ test "contradictory flag pairs are rejected in either order while child flags re
     assert check_args(["run", "--raw", "--", "tool", "--force-compress", "--no-strip-ansi", "--project", "id"]).is_ok()
     assert check_args(["run", "--boundary", "pipeline", "--", "tool", "--force-compress"]).is_ok()
     assert check_args(["run", "--strip-ansi", "--", "tool", "--no-strip-ansi"]).is_ok()
+}
+
+test "duplicate boolean flags are rejected while child flags and hook stay untouched" {
+    assert refused(["run", "--force-compress", "--force-compress", "--", "true"], "--force-compress given more than once")
+    assert refused(["run", "--raw", "--raw", "--", "true"], "--raw given more than once")
+    assert refused(["run", "--verbatim", "--verbatim", "--", "true"], "--verbatim given more than once")
+    assert refused(["run", "--exact-context", "--exact-context", "--", "true"], "--exact-context given more than once")
+    assert refused(["run", "--strip-ansi", "--strip-ansi", "--", "true"], "--strip-ansi given more than once")
+    assert refused(["run", "--no-strip-ansi", "--no-strip-ansi", "--", "true"], "--no-strip-ansi given more than once")
+    assert refused(["filter", "--json", "--json"], "--json given more than once")
+    assert refused(["filter", "--raw", "--raw"], "--raw given more than once")
+    assert refused(["ci", "--json", "--json"], "--json given more than once")
+    assert refused(["pack", "--json", "--json"], "--json given more than once")
+    assert refused(["pack", "--slices", "--slices"], "--slices given more than once")
+    assert refused(["raw", "latest", "--strip-ansi", "--strip-ansi"], "--strip-ansi given more than once")
+    assert refused(["expand", "F1", "--no-strip-ansi", "--no-strip-ansi"], "--no-strip-ansi given more than once")
+    assert refused(["read-check", "--force", "--force"], "--force given more than once")
+    assert refused(["compare", "a.xml", "b.xml", "--strict-slowdown", "--strict-slowdown"], "--strict-slowdown given more than once")
+    assert refused(["flake", "--runs", "2", "--until-fail", "--until-fail", "--", "true"], "--until-fail given more than once")
+    assert refused(["summarize", "--json", "--json"], "--json given more than once")
+    assert refused(["torture-check", "--all", "--all"], "--all given more than once")
+    // Child flags after `--` and fail-open `hook` remain unaffected
+    assert check_args(["run", "--", "tool", "--force-compress", "--force-compress", "--raw", "--raw"]).is_ok()
+    assert check_args(["hook", "--json", "--json"]).is_ok()
 }
 
 test "hook help exit-code footer matches its always-exit-0 contract" {
