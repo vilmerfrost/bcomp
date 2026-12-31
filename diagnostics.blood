@@ -15,6 +15,20 @@ fn begins(t: [u8], prefix: str) -> bool {
 }
 
 @inline
+fn ends_ascii(t: [u8], suffix: str) -> bool {
+    t.len() >= suffix.len() && slice_starts_with_ascii(t, t.len() - suffix.len(), t.len(), suffix)
+}
+
+priv fn has_colon_digit_bytes(t: [u8]) -> bool {
+    let n = t.len()
+    if n < 2 { return false }
+    for i in 0u64..(n - 1) {
+        if t[i] == 58u8 && is_ascii_digit(t[i + 1]) { return true }
+    }
+    false
+}
+
+@inline
 fn fold_at(t: [u8], i: u64, lower: str) -> bool {
     if lower.len() > t.len() - i { return false }
     for j in 0u64..lower.len() {
@@ -28,6 +42,7 @@ fn passed_row(t: [u8]) -> bool {
     match t[0] {
         80 => begins(t, "PASS:") || begins(t, "PASS ") || begins(t, "PASSED"),
         111 => begins(t, "ok "),
+        116 => begins(t, "test ") && t.len() >= 12 && ends_ascii(t, " ... ok"),
         226 => begins(t, "✓") || begins(t, "✔"),
         45 => begins(t, "--- PASS:"),
         _ => false,
@@ -243,7 +258,7 @@ fn compact_runner(raw: [u8], kind: FilterKind, limit: u64, cmd: str) -> str {
         if raw.len() > LARGE_LOG_FAST_BYTES && !failed && !critical && lines.len() >= limit
             && raw.len() - end > 4096 && !summary_candidate(t) && !begins(t, "File ") && !begins(t, "at ")
             && !begins(t, "❯ ") && !begins(t, "+ ") && !begins(t, "- ") && !begins(t, "> ") && !begins(t, "E ")
-            && std.bytes.find_byte(t, 0, t.len(), 58) == t.len()
+            && !has_colon_digit_bytes(t)
             && find_subslice_ascii(t, 0, t.len(), "Warning").is_none() {
             omitted += 1
             continue

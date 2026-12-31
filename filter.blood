@@ -428,6 +428,16 @@ pub fn fmt_pct_tenths(saved_x10: u64) -> str {
 // ANSI escape stripping & carriage-return (\r) progress bar resolution
 // ============================================================================
 
+priv fn needs_strip_ansi_or_cr(raw: [u8]) -> bool {
+    for i in 0u64..raw.len() {
+        let b = raw[i]
+        if b == 27u8 || b == 13u8 || b == 127u8 || (b < 32u8 && b != 9u8 && b != 10u8) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn strip_ansi_and_cr(raw: [u8]) -> std.bytes.Bytes {
     let n = raw.len()
     let out = std.bytes.Bytes.with_capacity(n)
@@ -550,6 +560,17 @@ pub fn strip_ansi_and_cr(raw: [u8]) -> std.bytes.Bytes {
 
 priv fn bytes_to_lossy_str(data: [u8]) -> str {
     std.text.from_utf8_lossy(data)
+}
+
+priv fn split_lines_bytes(data: [u8]) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let start = pos
+        let end = std.bytes.next_line(data, mut pos)
+        lines.push(bytes_to_lossy_str(data[start..end]))
+    }
+    lines
 }
 
 priv fn split_lines_fast(text: str) -> Vec<str> {
@@ -4291,14 +4312,30 @@ priv fn find_subslice_ascii(raw: [u8], from: u64, limit: u64, needle: str) -> Op
 
 pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    let _ = redact_range(raw, 0, raw.len(), mut out)
+    let _ = redact_range_inner(raw, 0, raw.len(), mut out, false)
     std.bytes.Bytes.into_vec(move out)
+}
+
+/// Redact `raw` only when at least one secret is present; returns `.None` with zero
+/// full-buffer copy when `raw` is already clean.
+priv fn redact_if_needed(raw: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    let _ = redact_range_inner(raw, 0, raw.len(), mut out, true)
+    if out.is_empty() && !raw.is_empty() {
+        .None
+    } else {
+        .Some(std.bytes.Bytes.into_vec(move out))
+    }
 }
 
 /// Append the redacted form of `raw[from..stop]` to `out` and return where to resume. A secret that
 /// starts before `stop` is always consumed whole, so the result can pass `stop`, and callers can
 /// redact a large log in chunks without a second full-size buffer.
 priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) -> u64 {
+    redact_range_inner(raw, from, stop, mut out, false)
+}
+
+priv fn redact_range_inner(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes, skip_unchanged: bool) -> u64 {
     let n = raw.len()
     let i = from
     // `raw[run..i]` is unchanged text that is not in `out` yet.
@@ -4623,7 +4660,9 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
         i = i + 1
     }
 
-    out.push_bytes(raw[run..i])
+    if !(skip_unchanged && run == from && out.is_empty()) {
+        out.push_bytes(raw[run..i])
+    }
     i
 }
 
@@ -4942,11 +4981,31 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         if !(kind is .Git || kind is .Search || (kind is .Build &&
             (str_contains_ci(eff_cmd_hint, "ruff") || str_contains_ci(eff_cmd_hint, "eslint")))) {
             let inner_comp = if kind is .Test || kind is .Vitest {
-                let all = redact_secrets(strip_ansi_and_cr(body_slice).view_of())
-                compact_runner(all.view_of(), kind, max_lines, eff_cmd_hint)
+                if needs_strip_ansi_or_cr(body_slice) {
+                    let stripped = strip_ansi_and_cr(body_slice)
+                    match redact_if_needed(stripped.view_of()) {
+                        .Some(safe) => compact_runner(safe.view_of(), kind, max_lines, eff_cmd_hint),
+                        .None => compact_runner(stripped.view_of(), kind, max_lines, eff_cmd_hint),
+                    }
+                } else {
+                    match redact_if_needed(body_slice) {
+                        .Some(safe) => compact_runner(safe.view_of(), kind, max_lines, eff_cmd_hint),
+                        .None => compact_runner(body_slice, kind, max_lines, eff_cmd_hint),
+                    }
+                }
             } else if domain_active(kind, eff_cmd_hint) {
-                let all = redact_secrets(strip_ansi_and_cr(body_slice).view_of())
-                compress_domain(kind, split_lines_fast(bytes_to_lossy_str(all.view_of())), max_lines)
+                if needs_strip_ansi_or_cr(body_slice) {
+                    let stripped = strip_ansi_and_cr(body_slice)
+                    match redact_if_needed(stripped.view_of()) {
+                        .Some(safe) => compress_domain_bytes(kind, safe.view_of(), max_lines),
+                        .None => compress_domain_bytes(kind, stripped.view_of(), max_lines),
+                    }
+                } else {
+                    match redact_if_needed(body_slice) {
+                        .Some(safe) => compress_domain_bytes(kind, safe.view_of(), max_lines),
+                        .None => compress_domain_bytes(kind, body_slice, max_lines),
+                    }
+                }
             } else { compress_large_streaming(body_slice, kind, max_lines) }
             let compressed_str = if env.unwrapped {
                 prepend_codex_header(env.status_header, move inner_comp)
@@ -5064,6 +5123,18 @@ priv fn save_raw_output_tagged(
     run_tag: str,
     mut failures: FailureScan,
 ) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    let empty: Vec<u8> = []
+    save_streams_raw_output_tagged(raw, empty.view_of(), save_dir, kind, run_tag, mut failures)
+}
+
+priv fn save_streams_raw_output_tagged(
+    primary: [u8],
+    secondary: [u8],
+    save_dir: str,
+    kind: FilterKind,
+    run_tag: str,
+    mut failures: FailureScan,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let dir = resolve_raw_dir(save_dir)
     let mk_ok = try {
         std.sys.Fs.make_dir_all(dir)?
@@ -5089,23 +5160,60 @@ priv fn save_raw_output_tagged(
         let write_ok = try {
             // Redact and write in bounded chunks: a 32 MiB log needs no second 32 MiB buffer.
             let chunk = std.bytes.Bytes.with_capacity(RAW_LOG_CHUNK_BYTES + 4096)
+            let last_byte: u8 = 10u8
+            let wrote_any = false
             let pos: u64 = 0
-            while pos < raw.len() {
+            while pos < primary.len() {
                 chunk.clear()
-                let stop = std.num.min(pos + RAW_LOG_CHUNK_BYTES, raw.len())
+                let stop = std.num.min(pos + RAW_LOG_CHUNK_BYTES, primary.len())
                 // Finish the last row before indexing. A multiline secret may
                 // consume more bytes than requested, so resume at its true end.
-                while stop < raw.len() && raw[stop - 1] != 10 {
-                    let _ = std.bytes.next_line(raw, mut stop)
+                while stop < primary.len() && primary[stop - 1] != 10 {
+                    let _ = std.bytes.next_line(primary, mut stop)
                 }
-                pos = redact_range(raw, pos, stop, mut chunk)
-                while pos < raw.len() && raw[pos - 1] != 10 {
+                pos = redact_range(primary, pos, stop, mut chunk)
+                while pos < primary.len() && primary[pos - 1] != 10 {
                     stop = pos
-                    let _ = std.bytes.next_line(raw, mut stop)
-                    pos = redact_range(raw, pos, stop, mut chunk)
+                    let _ = std.bytes.next_line(primary, mut stop)
+                    pos = redact_range(primary, pos, stop, mut chunk)
+                }
+                if !chunk.is_empty() {
+                    last_byte = chunk.view_of()[chunk.len() - 1]
+                    wrote_any = true
                 }
                 scan_failures(mut failures, chunk.view_of())
                 af.write_all(chunk.view_of())?
+            }
+            if !secondary.is_empty() {
+                if wrote_any {
+                    if last_byte != 10u8 {
+                        let nl: Vec<u8> = [10u8]
+                        af.write_all(nl.view_of())?
+                        failures.offset += 1
+                    }
+                    finish_suite(mut failures)
+                    failures.current = .None
+                    failures.capture = false
+                    failures.suite = ""
+                    failures.dom_diff = DiffHunkState {}
+                    failures.dom_ctx = DomContextState {}
+                }
+                let pos2: u64 = 0
+                while pos2 < secondary.len() {
+                    chunk.clear()
+                    let stop = std.num.min(pos2 + RAW_LOG_CHUNK_BYTES, secondary.len())
+                    while stop < secondary.len() && secondary[stop - 1] != 10 {
+                        let _ = std.bytes.next_line(secondary, mut stop)
+                    }
+                    pos2 = redact_range(secondary, pos2, stop, mut chunk)
+                    while pos2 < secondary.len() && secondary[pos2 - 1] != 10 {
+                        stop = pos2
+                        let _ = std.bytes.next_line(secondary, mut stop)
+                        pos2 = redact_range(secondary, pos2, stop, mut chunk)
+                    }
+                    scan_failures(mut failures, chunk.view_of())
+                    af.write_all(chunk.view_of())?
+                }
             }
             true
         } catch {
@@ -5130,12 +5238,51 @@ priv fn save_raw_output_tagged(
         } catch {
             std.sys.IoError { .. } => false
         }
-        finish_suite(mut failures)
+        finalize_failure_scan(mut failures)
         if (!failures.rows.is_empty() || !failures.dom_ranges.is_empty()) && !write_index(full, failures) { return "" }
         full
     } else {
         ""
     }
+}
+
+priv fn finalize_stream_output(
+    move res: FilterResult,
+    raw_path: str,
+    failures: FailureScan,
+    emit_ids: bool,
+    is_project_json: bool,
+    drained: u64,
+    omitted: u64,
+) -> Vec<u8> {
+    if !res.compressed {
+        if omitted > 0 {
+            let out_buf = std.bytes.Bytes.with_capacity(res.output.len() + 128)
+            out_buf.push_bytes(res.output.view_of())
+            if out_buf.len() > 0 && out_buf.view_of()[out_buf.len() - 1] != 10u8 {
+                out_buf.push_byte(10u8)
+            }
+            out_buf.push_str("[bcomp: capture-capped: drained ")
+            out_buf.push_str(fmt_u64_commas(drained))
+            out_buf.push_str("B (omitted ")
+            out_buf.push_str(fmt_u64_commas(omitted))
+            out_buf.push_str("B)]\n")
+            return std.bytes.Bytes.into_vec(move out_buf)
+        }
+        return res.output
+    }
+    if is_project_json {
+        return res.output
+    }
+    let out_buf = std.bytes.Bytes.with_capacity(res.output.len() + 128)
+    out_buf.push_bytes(res.output.view_of())
+    if out_buf.len() > 0 && out_buf.view_of()[out_buf.len() - 1] != 10u8 {
+        out_buf.push_byte(10u8)
+    }
+    if emit_ids && !raw_path.is_empty() { append_ids(mut out_buf, failures) }
+    let footer = format_footer(res.raw_tokens, res.out_tokens, raw_path, drained, omitted)
+    out_buf.push_str(footer)
+    std.bytes.Bytes.into_vec(move out_buf)
 }
 
 pub fn filter_bytes(
@@ -5740,18 +5887,15 @@ pub fn run_wrapped_command_captured(
         if session_delta(std.sys.temp_dir(), opts.session, raw_stdout.view_of(), raw_stderr.view_of(), exit_code) is .Some((out, err)) {
             // Keep both streams in one redacted raw log for `demo`, and refresh (or clear) `demo_err`
             // so retry runs never leave stale stderr captures from an earlier run.
+            // Save `demo_err` first so `raw latest` resolves to the combined `demo` capture.
             let err_tag = stderr_session_tag(opts.session)
             clear_tag_captures(opts.save_raw_dir, err_tag)
-            let raw = std.bytes.Bytes.new()
-            raw.push_bytes(raw_stdout.view_of())
-            if !raw_stdout.is_empty() && !raw_stderr.is_empty() && raw_stdout[raw_stdout.len() - 1] != 10u8 { raw.push_byte(10u8) }
-            raw.push_bytes(raw_stderr.view_of())
-            let failures = FailureScan {}
-            let path = save_raw_output_tagged(raw.view_of(), opts.save_raw_dir, opts.kind, opts.session, mut failures)
             if !raw_stderr.is_empty() {
                 let err_failures = FailureScan {}
                 let _ = save_raw_output_tagged(raw_stderr.view_of(), opts.save_raw_dir, opts.kind, err_tag, mut err_failures)
             }
+            let failures = FailureScan {}
+            let path = save_streams_raw_output_tagged(raw_stdout.view_of(), raw_stderr.view_of(), opts.save_raw_dir, opts.kind, opts.session, mut failures)
             let delta = std.bytes.Bytes.new()
             delta.push_bytes(out.view_of())
             if !path.is_empty() { append_ids(mut delta, failures); delta.push_str("[bcomp raw: $path]\n") }
@@ -5765,13 +5909,105 @@ pub fn run_wrapped_command_captured(
     }
     let hint = build_cmd_hint(opts.program, opts.args)
     let out_final: Vec<u8> = Vec.new()
+    let err_final: Vec<u8> = Vec.new()
     let saved_raw_path: str = ""
-    if !raw_stdout.is_empty() {
+    if !raw_stdout.is_empty() && !raw_stderr.is_empty() {
         let fopts_out = FilterOptions {
             kind: opts.kind,
             max_lines: opts.max_lines,
             save_raw_dir: opts.save_raw_dir.clone(),
             cmd_hint: hint.clone(),
+            save_raw: false,
+            boundary: FilterBoundary.ToolResult,
+            stdout_is_tty: stdout_is_tty,
+            verbatim: opts.verbatim,
+            capture_drained_bytes: out_drained,
+            capture_omitted_bytes: out_omitted,
+            project: opts.project.clone(),
+            strip_ansi: opts.strip_ansi,
+            force_compress: opts.force_compress,
+            run_tag: opts.session.clone(),
+        }
+        let fopts_err = FilterOptions {
+            kind: opts.kind,
+            max_lines: opts.max_lines,
+            save_raw_dir: opts.save_raw_dir.clone(),
+            cmd_hint: move hint,
+            save_raw: false,
+            boundary: FilterBoundary.ToolResult,
+            stdout_is_tty: stdout_is_tty,
+            verbatim: opts.verbatim,
+            capture_drained_bytes: err_drained,
+            capture_omitted_bytes: err_omitted,
+            strip_ansi: opts.strip_ansi,
+            force_compress: opts.force_compress,
+            run_tag: opts.session.clone(),
+        }
+        let out_res = filter_in_memory(raw_stdout.view_of(), fopts_out)
+        let err_res = filter_in_memory(raw_stderr.view_of(), fopts_err)
+        let out_project_json = !opts.project.is_empty() && out_res.kind is .Json
+        let want_save_out = out_res.compressed && !out_project_json
+        let want_save_err = err_res.compressed
+        if want_save_out || want_save_err {
+            let combined_kind = if !(opts.kind is .Auto) {
+                opts.kind
+            } else if want_save_out && !(out_res.kind is .Generic) {
+                out_res.kind
+            } else if want_save_err && !(err_res.kind is .Generic) {
+                err_res.kind
+            } else if want_save_out {
+                out_res.kind
+            } else {
+                err_res.kind
+            }
+            if !opts.session.is_empty() && want_save_err {
+                let err_tag = stderr_session_tag(opts.session)
+                clear_tag_captures(opts.save_raw_dir, err_tag)
+                let err_failures = FailureScan {}
+                let err_path = save_raw_output_tagged(raw_stderr.view_of(), opts.save_raw_dir, err_res.kind, err_tag, mut err_failures)
+                let combined_failures = FailureScan {}
+                let combined_path = save_streams_raw_output_tagged(
+                    raw_stdout.view_of(),
+                    raw_stderr.view_of(),
+                    opts.save_raw_dir,
+                    combined_kind,
+                    opts.session,
+                    mut combined_failures,
+                )
+                saved_raw_path = combined_path.clone()
+                out_final = finalize_stream_output(move out_res, combined_path, combined_failures, true, out_project_json, out_drained, out_omitted)
+                err_final = finalize_stream_output(move err_res, err_path, err_failures, true, false, err_drained, err_omitted)
+            } else {
+                if !opts.session.is_empty() {
+                    clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
+                }
+                let combined_failures = FailureScan {}
+                let combined_path = save_streams_raw_output_tagged(
+                    raw_stdout.view_of(),
+                    raw_stderr.view_of(),
+                    opts.save_raw_dir,
+                    combined_kind,
+                    opts.session,
+                    mut combined_failures,
+                )
+                saved_raw_path = combined_path.clone()
+                out_final = finalize_stream_output(move out_res, combined_path, combined_failures, true, out_project_json, out_drained, out_omitted)
+                err_final = finalize_stream_output(move err_res, combined_path, combined_failures, !want_save_out, false, err_drained, err_omitted)
+            }
+        } else {
+            let empty_fail = FailureScan {}
+            out_final = finalize_stream_output(move out_res, "", empty_fail, false, out_project_json, out_drained, out_omitted)
+            err_final = finalize_stream_output(move err_res, "", empty_fail, false, false, err_drained, err_omitted)
+        }
+    } else if !raw_stdout.is_empty() {
+        if !opts.session.is_empty() {
+            clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
+        }
+        let fopts_out = FilterOptions {
+            kind: opts.kind,
+            max_lines: opts.max_lines,
+            save_raw_dir: opts.save_raw_dir.clone(),
+            cmd_hint: move hint,
             save_raw: true,
             boundary: FilterBoundary.ToolResult,
             stdout_is_tty: stdout_is_tty,
@@ -5786,18 +6022,7 @@ pub fn run_wrapped_command_captured(
         let filtered_out = filter_bytes(raw_stdout.view_of(), fopts_out)
         saved_raw_path = filtered_out.raw_path.clone()
         out_final = filtered_out.output
-    }
-
-    let err_final: Vec<u8> = Vec.new()
-    if !raw_stderr.is_empty() {
-        let err_run_tag = if !opts.session.is_empty() && !saved_raw_path.is_empty() {
-            stderr_session_tag(opts.session)
-        } else {
-            opts.session.clone()
-        }
-        if !opts.session.is_empty() && !saved_raw_path.is_empty() {
-            clear_tag_captures(opts.save_raw_dir, err_run_tag)
-        }
+    } else if !raw_stderr.is_empty() {
         let fopts_err = FilterOptions {
             kind: opts.kind,
             max_lines: opts.max_lines,
@@ -5811,12 +6036,10 @@ pub fn run_wrapped_command_captured(
             capture_omitted_bytes: err_omitted,
             strip_ansi: opts.strip_ansi,
             force_compress: opts.force_compress,
-            run_tag: move err_run_tag,
+            run_tag: opts.session.clone(),
         }
         let filtered_err = filter_bytes(raw_stderr.view_of(), fopts_err)
-        if saved_raw_path.is_empty() && !filtered_err.raw_path.is_empty() {
-            saved_raw_path = filtered_err.raw_path.clone()
-        }
+        saved_raw_path = filtered_err.raw_path.clone()
         err_final = filtered_err.output
     } else if !opts.session.is_empty() {
         clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))

@@ -142,6 +142,173 @@ priv fn flush_domain_gap(mut omitted: Fold, mut rows: Vec<(str, bool)>) {
     rows.push((marker.to_str() ?? "", false))
 }
 
+priv fn compress_typescript_bytes(raw: [u8], max_lines: u64) -> str {
+    let groups: Vec<DiagnosticGroup> = []
+    let positions: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    let out = ""
+    let ordinary = 0u64
+    let omitted = new_fold()
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let start = pos
+        let end_line = std.bytes.next_line(raw, mut pos)
+        let raw_line = raw[start..end_line]
+        let tr = trimmed_bytes(raw_line)
+        if find_subslice_ascii(raw_line, 0, raw_line.len(), "error TS").is_none() {
+            if begins(raw_line, "info: compiling ") && !critical_bytes(tr) { continue }
+            if !tr.is_empty() {
+                if ordinary < max_lines || critical_bytes(tr) {
+                    out.push("${bytes_to_lossy_str(raw_line)}\n")
+                    ordinary += 1
+                } else if omitted.count < 2 {
+                    fold_line(mut omitted, bytes_to_lossy_str(raw_line))
+                } else {
+                    omitted.count += 1
+                }
+            }
+            continue
+        }
+        let line = bytes_to_lossy_str(raw_line)
+        let ts_pos = line.find("error TS") ?? line.len()
+        if ts_pos == line.len() {
+            out.push("$line\n")
+            continue
+        }
+        let code_start = ts_pos + 6u64
+        let code_end = code_start + 2u64
+        while code_end < line.len() && line.byte(code_end) >= 48u8 && line.byte(code_end) <= 57u8 { code_end = code_end + 1 }
+        if code_end == code_start + 2u64 || code_end >= line.len() || line.byte(code_end) != 58u8 {
+            out.push("$line\n")
+            continue
+        }
+        let code = line[code_start..code_end].clone()
+        let location = line[0u64..ts_pos].trim()
+        let message = line[ts_pos..line.len()].clone()
+        while pos < raw.len() {
+            let peek_pos = pos
+            let peek_end = std.bytes.next_line(raw, mut peek_pos)
+            let next_raw = raw[pos..peek_end]
+            if find_subslice_ascii(next_raw, 0, next_raw.len(), "error TS").is_some() { break }
+            let next_line = bytes_to_lossy_str(next_raw)
+            if !next_line.starts_with(" ") && !next_line.starts_with("\t") && !is_diagnostic_continuation(next_line) { break }
+            if !next_line.trim().is_empty() { message.push("\n$next_line") }
+            pos = peek_pos
+        }
+        if !positions.contains(code) {
+            positions.insert(code.clone(), groups.len())
+            groups.push(DiagnosticGroup { code: code.clone(), count: 0, locations: [], messages: [] })
+        }
+        let j = positions.get(code) ?? 0u64
+        groups[j].count = groups[j].count + 1
+        groups[j].locations.push(location.clone())
+        if seen.insert(message.clone()) {
+            groups[j].messages.push("$location $message")
+        }
+    }
+    let tail = std.bytes.Bytes.new()
+    fold_end(mut omitted, mut tail, "", "lines omitted")
+    out.push(tail.to_str() ?? "")
+    for g in groups {
+        out.push("${g.code} ×${g.count} ${std.text.join(g.locations, " ")}\n${std.text.join(g.messages, "\n")}\n")
+    }
+    out
+}
+
+priv fn compress_domain_bytes(k: FilterKind, raw_bytes: [u8], max_lines: u64) -> str {
+    if k is .Tsc { return compress_typescript_bytes(raw_bytes, max_lines) }
+    if k is .Lint || k is .Affected || k is .Vitest {
+        return compress_domain(k, split_lines_bytes(raw_bytes), max_lines)
+    }
+    let rows: Vec<(str, bool)> = []
+    let ordinary = 0u64
+    let omitted = new_fold()
+    let test_output = k is .Blood || k is .Test
+    let count = 0u64
+    let last_job = ""
+    let last_step = ""
+    let failing = false
+    let diff_hunk = DiffHunkState {}
+    let pos: u64 = 0
+    while pos < raw_bytes.len() {
+        let start = pos
+        let end_line = std.bytes.next_line(raw_bytes, mut pos)
+        let raw = bytes_to_lossy_str(raw_bytes[start..end_line])
+        let (job_name, step, line) = if k is .Ci { ci_payload(raw) } else { ("", "", raw.clone()) }
+        if job_name != last_job || step != last_step {
+            flush_domain_gap(mut omitted, mut rows)
+            diff_hunk = DiffHunkState {}
+        }
+        if job_name != last_job {
+            last_job = job_name.clone()
+            last_step = ""
+            failing = false
+            if !job_name.is_empty() { rows.push(("[job: $job_name]", false)) }
+        }
+        if step != last_step {
+            last_step = step.clone()
+            failing = false
+            if !step.is_empty() { rows.push((step.clone(), false)) }
+        }
+        let in_hunk_line = test_output && step_unified_diff_hunk(line, mut diff_hunk)
+        let t = line.trim()
+        let lo = if k is .Ci || k is .Docker { to_ascii_lower_str(t) } else { "" }
+        let critical = is_critical_error_line(t)
+            || ((k is .Ci || k is .Docker) && !passed_row(t) && (lo.contains("sqlstate") || lo.contains("crash")))
+            || (k is .Blood && is_blood_advice_or_diag(line))
+        if critical { failing = true }
+        let noise = if in_hunk_line {
+            false
+        } else if k is .Ci {
+            let job = to_ascii_lower_str(step)
+            !failing && (job.starts_with("set up job") || job.contains("checkout") || job.starts_with("setup ")
+                || lo.starts_with("##[debug]") || lo.starts_with("##[command]") || lo.starts_with("remote: "))
+        } else if k is .Docker {
+            docker_noise(lo)
+        } else {
+            t.starts_with("✓ ") || t.starts_with("✔ ") || t.starts_with("PASS ") || t.ends_with(" ... ok")
+                || (t.starts_with("ok ") && !t.starts_with("ok listed=") && !t.starts_with("ok: ")
+                    || t.starts_with("[pass] ") || t.starts_with("Compiling ") || t.starts_with("Checking ") || t.starts_with("checked "))
+        }
+        if noise && !critical && !(failing && test_output && raw.starts_with("    ")) {
+            count = count + 1
+            if count < 3 { rows.push((line, true)) }
+        } else {
+            let must_keep = in_hunk_line || critical || is_summary_line(t) || is_diagnostic_continuation(line)
+                || (k is .Blood && is_blood_advice_or_diag(line))
+                || (test_output && (is_failure_section_start(t) || is_silent_test_regression_line(line)
+                    || (failing && (line.starts_with("    ") || test_detail(t)))))
+                || (k is .Docker && (lo.contains("healthcheck") || lo.contains("get /health") || lo.contains("unhealthy")))
+            if !must_keep && ordinary >= max_lines {
+                if omitted.count < 2 {
+                    fold_line(mut omitted, line)
+                } else {
+                    omitted.count += 1
+                }
+            } else {
+                if !must_keep { ordinary += 1 }
+                flush_domain_gap(mut omitted, mut rows)
+                rows.push((line, false))
+            }
+        }
+    }
+    flush_domain_gap(mut omitted, mut rows)
+    let kept: Vec<str> = []
+    for (line, noise) in rows {
+        if !noise || count < 3 {
+            kept.push(line.clone())
+        }
+    }
+    let out = ""
+    for line in kept {
+        out.push(line)
+        if !line.ends_with("\n") { out.push("\n") }
+    }
+    if count < 3 { return out }
+    let label = if k is .Docker || k is .Ci { "setup/ready" } else { "passing" }
+    "[${filter_kind_name(k)}: collapsed $count $label]\n$out"
+}
+
 priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
     if k is .Tsc { return compress_typescript(lines, max_lines) }
     if k is .Lint { return compress_lint(lines, max_lines) }

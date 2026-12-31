@@ -37,7 +37,7 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 30 adversarial checks (`157/157` unit tests via `blood test`) on these promises.
+`./bcomp torture-check --all` runs 30 adversarial checks (`161/161` unit tests via `blood test`) on these promises.
 
 ## Compare reports, reproduce failures and find hotspots
 
@@ -78,7 +78,7 @@ bcomp expand F2 --raw-log /tmp/bcomp-raw/bcomp-ci-123-456-789.log
 
 `ci` strips GitHub Actions prefixes and skips setup chatter. Each entry in the JSON `failures` array has an `id`, `name`, `assertion`, first project `frame`, `diff` lines and suggested `rerun`. Missing details are empty. Review reruns before using them. The command displays suggestions and never executes them.
 
-`ci` saves a scrubbed capture. Compressed `run` and `filter` output also lists IDs and prints a `run: <id>` tag in the footer when a capture was saved. IDs start at `F1` in first-seen order within each log, and folded Vitest/Jest DOM dumps receive `D1`, `D2`, … handles. Repeated test names share one ID. `expand` defaults to the latest indexed log in the temporary `bcomp-raw` directory and strips ANSI escape sequences by default (`--no-strip-ansi` keeps them) while preserving CRLF line endings. Use `F1@<run>` (auto run ID or `--session` ID) or `bcomp raw <run>` to inspect a specific run without typing the full path. For a custom directory pass `--raw-dir PATH`, or pass `--raw-log FILE` for an exact path. Missing IDs and stale indexes exit with code 2.
+`ci` saves a scrubbed capture. Compressed `run` and `filter` output also lists IDs and prints a `run: <id>` tag in the footer when a capture was saved. IDs start at `F1` in first-seen order within each log, and folded Vitest/Jest DOM dumps receive `D1`, `D2`, … handles. Repeated progress/summary references to the same failure share one ID, while distinct failure sections (such as same-named tests in different files or suites) and separate call/teardown phases receive distinct IDs (`F1`, `F2`, …) in ascending appearance order. `expand` defaults to the latest indexed log in the temporary `bcomp-raw` directory and strips ANSI escape sequences by default (`--no-strip-ansi` keeps them) while preserving CRLF line endings. Use `F1@<run>` (auto run ID or `--session` ID) or `bcomp raw <run>` to inspect a specific run without typing the full path. For a custom directory pass `--raw-dir PATH`, or pass `--raw-log FILE` for an exact path. Missing IDs and stale indexes exit with code 2.
 
 For Vitest, `expand` prints the detailed `FAIL` section for a test listed earlier with `×`. It stops before the `Tests` totals. Use `F` followed by a positive ASCII decimal number without a sign or leading zeros. The capture name must match `bcomp-*.log`. Paths containing a `..` component and symbolic links in place of the log or its index exit with code 2.
 

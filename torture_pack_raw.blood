@@ -1643,6 +1643,111 @@ priv fn check_qa7_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_8_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    // 1. Parameterized pytest node IDs emit native `pytest '<node_id>'`; plain node IDs keep `btest pytest`.
+    let pp_dir = std.path.join(work, "cs8_pytest_param")
+    let pp_log = "___ test_choice[zero] ___\nE   AssertionError: assert 'zero' == 'ok'\ntest_a.py:4: AssertionError\n___ test_choice[one (1)] ___\nE   AssertionError: assert 'one (1)' == 'ok'\ntest_a.py:4: AssertionError\n___ test_plain ___\nE   AssertionError: assert 1 == 2\ntest_a.py:7: AssertionError\nFAILED test_a.py::test_choice[zero] - AssertionError: assert 'zero' == 'ok'\nFAILED test_a.py::test_choice[one (1)] - AssertionError: assert 'one (1)' == 'ok'\nFAILED test_a.py::test_plain - AssertionError: assert 1 == 2\n"
+    let ci_pp = bcomp.filter.ci_report(std.bytes.of_str(pp_log).view_of(), true, pp_dir) ?? ""
+    if !ci_pp.contains("\"rerun\":\"pytest 'test_a.py::test_choice[zero]'\"")
+        || !ci_pp.contains("\"rerun\":\"pytest 'test_a.py::test_choice[one (1)]'\"")
+        || !ci_pp.contains("\"rerun\":\"btest pytest test_a.py::test_plain\"")
+        || ci_pp.contains("btest pytest 'test_a.py::test_choice")
+    {
+        bad.push("cs8 parameterized pytest rerun")
+    }
+
+    // Live-verify parameterized `pytest '<node_id>'` reruns against real `pytest` when installed.
+    let p_live = std.path.join(work, "cs8_pytest_live")
+    let _ = try { std.sys.Fs.make_dir_all(p_live)?; true } catch { std.sys.IoError { .. } => false }
+    let p_file = std.path.join(p_live, "test_a.py")
+    let p_src = "import pytest\n@pytest.mark.parametrize('x', ['zero', 'one (1)', 'ok'])\ndef test_choice(x):\n    assert x == 'ok'\n"
+    if (try { std.sys.write_text(p_file, p_src)?; true } catch { std.sys.IoError { .. } => false }) {
+        let probe = std.sys.command("/bin/sh")
+        probe.args = ["-c", "BTEST_OFF=1 pytest --version >/dev/null 2>&1"]
+        probe.timeout_ns = 5000000000
+        if (try std.sys.Process.run_status(probe)) is .Ok(po) && bcomp.filter.exit_status_to_code(po.status) == 0 {
+            for nid in ["test_a.py::test_choice[zero]", "test_a.py::test_choice[one (1)]"] {
+                let rcmd = std.sys.command("/bin/sh")
+                rcmd.args = ["-c", "BTEST_OFF=1 pytest \"$$1\"", "_", nid.clone()]
+                rcmd.cwd = p_live.clone()
+                rcmd.timeout_ns = 15000000000
+                if (try std.sys.Process.run_status(rcmd)) is .Ok(ro) {
+                    let code = bcomp.filter.exit_status_to_code(ro.status)
+                    if code != 1 || !ro.stdout.contains("1 failed") {
+                        bad.push("cs8 live pytest $nid code=$code")
+                    }
+                } else {
+                    bad.push("cs8 live pytest $nid spawn failed")
+                }
+            }
+        }
+    }
+
+    // 2. Split-stream Jest capture (`bcomp run --force-compress --kind vitest --max-lines 4 --save-raw-dir ...`):
+    //    120 stdout console.log progress lines + 3 stderr Jest failures persist together and index F1..F3.
+    let js_dir = std.path.join(work, "cs8_split_jest")
+    let out_tok = "FAKE_CS8_OUT_TOKEN_1111"
+    let err_tok = "FAKE_CS8_ERR_TOKEN_2222"
+    let split_script = "i=0; while [ $$i -lt 120 ]; do printf '  console.log\\n    progress_row_%d API_KEY=%s\\n\\n' $$i '$out_tok'; i=$$((i+1)); done; printf ' FAIL  noisy.test.js\\n  ● alpha fails\\n    Expected: 2\\n    Received: 1\\n    TOKEN=%s\\n  ● beta fails\\n    Expected: 4\\n    Received: 3\\n  ● gamma fails\\n    Expected: 6\\n    Received: 5\\nTest Suites: 1 failed, 1 total\\nTests:       3 failed, 3 total\\n' '$err_tok' >&2; exit 1"
+    let sres = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        kind: .Vitest,
+        max_lines: 4,
+        save_raw_dir: js_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", split_script],
+        force_compress: true,
+        pulse_secs: 0,
+    }, false)
+    let jraw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", js_dir, true) ?? []).view_of())
+    let je1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", js_dir, true) ?? []).view_of())
+    let je2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", js_dir, true) ?? []).view_of())
+    let je3 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F3", "", js_dir, true) ?? []).view_of())
+    if sres.exit_code != 1 || sres.raw_path.is_empty()
+        || !jraw.contains("progress_row_0") || !jraw.contains("alpha fails") || !jraw.contains("gamma fails")
+        || jraw.contains(out_tok) || jraw.contains(err_tok)
+        || !je1.contains("alpha fails") || !je2.contains("beta fails") || !je3.contains("gamma fails")
+        || bcomp.filter.expand_failure_opts("F4", "", js_dir, true).is_some()
+    {
+        bad.push("cs8 split-stream jest capture/expand")
+    }
+
+    // 3. Nested Vitest duplicate leaf names keep deterministic ascending byte-order F1, F2, F3 across ci/filter/run/expand.
+    let pass_buf = std.bytes.Bytes.new()
+    for i in 0u64..30u64 { pass_buf.push_str("       ✓ ok_$i 1ms\n") }
+    let pass_str = pass_buf.to_str() ?? ""
+    let v3_log = " ❯ card.test.js (33 tests | 3 failed) 9ms\n   ❯ Card (33)\n${pass_str}     ❯ details (1)\n       × renders (empty) 2ms\n     ❯ preview (2)\n       × renders (empty) 1ms\n       × saves [a+b]? 1ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  card.test.js > Card > details > renders (empty)\nAssertionError: expected 'details' to be 'ok'\n ❯ card.test.js:4:5\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯\n\n FAIL  card.test.js > Card > preview > renders (empty)\nAssertionError: expected 'preview' to be 'ok'\n ❯ card.test.js:8:5\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯\n\n FAIL  card.test.js > Card > preview > saves [a+b]?\nAssertionError: expected 'save' to be 'ok'\n ❯ card.test.js:11:5\n\n Test Files  1 failed (1)\n      Tests  3 failed | 30 passed (33)\n"
+    let v_ci_dir = std.path.join(work, "cs8_vit_ci")
+    let v_ci = bcomp.filter.ci_report(std.bytes.of_str(v3_log).view_of(), true, v_ci_dir) ?? ""
+    let v_f_dir = std.path.join(work, "cs8_vit_filt")
+    let v_f = bcomp.filter.filter_bytes(std.bytes.of_str(v3_log).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        save_raw_dir: v_f_dir.clone(),
+        save_raw: true,
+        boundary: .ToolResult,
+        force_compress: true,
+    })
+    let v_ft = std.text.from_utf8_lossy(v_f.output.view_of())
+    let vc1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", v_ci_dir, true) ?? []).view_of())
+    let vc2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", v_ci_dir, true) ?? []).view_of())
+    let vc3 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F3", "", v_ci_dir, true) ?? []).view_of())
+    let vf1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", v_f_dir, true) ?? []).view_of())
+    let vf2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", v_f_dir, true) ?? []).view_of())
+    let vf3 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F3", "", v_f_dir, true) ?? []).view_of())
+    if !v_ci.contains("\"id\":\"F1\",\"name\":\"card.test.js > Card > details > renders (empty)\"")
+        || !v_ci.contains("\"id\":\"F2\",\"name\":\"card.test.js > Card > preview > renders (empty)\"")
+        || !v_ci.contains("\"id\":\"F3\",\"name\":\"card.test.js > Card > preview > saves [a+b]?\"")
+        || !v_ft.contains("[F1] card.test.js > Card > details > renders (empty)")
+        || !v_ft.contains("[F2] card.test.js > Card > preview > renders (empty)")
+        || !v_ft.contains("[F3] card.test.js > Card > preview > saves [a+b]?")
+        || !vc1.contains("details > renders (empty)") || !vc2.contains("preview > renders (empty)") || !vc3.contains("preview > saves [a+b]?")
+        || !vf1.contains("details > renders (empty)") || !vf2.contains("preview > renders (empty)") || !vf3.contains("preview > saves [a+b]?")
+    {
+        bad.push("cs8 vitest ascending byte-order F1/F2/F3")
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1662,6 +1767,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_6_regressions(work, mut bad)
     check_cold_stress_7_regressions(work, mut bad)
     check_qa7_regressions(work, mut bad)
+    check_cold_stress_8_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

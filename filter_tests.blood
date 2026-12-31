@@ -2130,7 +2130,7 @@ test "pytest duplicate functions and class methods across files reconcile in ord
         assert rep_cls.failures[1].diff.len() == 2
         assert rep_cls.failures[1].rerun == "btest pytest b.py::TestA::test_x"
         assert rep_cls.failures[2].name == "c.py::Outer::Inner::test_p[a.b]"
-        assert rep_cls.failures[2].rerun == "btest pytest 'c.py::Outer::Inner::test_p[a.b]'"
+        assert rep_cls.failures[2].rerun == "pytest 'c.py::Outer::Inner::test_p[a.b]'"
         let c1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", cls_dir, true) ?? []).view_of())
         let c2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", cls_dir, true) ?? []).view_of())
         let c3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", cls_dir, true) ?? []).view_of())
@@ -2181,7 +2181,7 @@ test "pytest single class method and setup error unify to one pytest failure wit
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(setup_err).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 1
         assert rep2.failures[0].name == "a.py::TestA::test_x[a.b]"
-        assert rep2.failures[0].rerun == "btest pytest 'a.py::TestA::test_x[a.b]'"
+        assert rep2.failures[0].rerun == "pytest 'a.py::TestA::test_x[a.b]'"
 
         // 3. Orphan `_____ TestA.test_x _____` without summary still carries pytest runner identity (never vitest)
         let orphan = "_____ TestA.test_x _____\nE   AssertionError: orphan\n"
@@ -2584,4 +2584,162 @@ test "pytest summary lines ending in ERROR or FAILED are never misparsed as prog
         assert rep2.failures[1].assertion == "RuntimeError: step FAILED"
         assert rep2.failures[1].rerun == "btest pytest message.py::test_other"
     }
+}
+
+test "parameterized pytest node ids emit native pytest rerun while plain node ids keep btest pytest" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs8-pytest-param-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let log = "FF.F                                                                     [100%]\n=================================== FAILURES ===================================\n______________________________ test_choice[zero] _______________________________\n>       assert x == \"ok\"\nE       AssertionError: assert 'zero' == 'ok'\ntest_a.py:4: AssertionError\n_____________________________ test_choice[one (1)] _____________________________\n>       assert x == \"ok\"\nE       AssertionError: assert 'one (1)' == 'ok'\ntest_a.py:4: AssertionError\n__________________________________ test_plain __________________________________\n>       assert 1 == 2\nE       AssertionError: assert 1 == 2\ntest_a.py:7: AssertionError\n=========================== short test summary info ============================\nFAILED test_a.py::test_choice[zero] - AssertionError: assert 'zero' == 'ok'\nFAILED test_a.py::test_choice[one (1)] - AssertionError: assert 'one (1)' == 'ok'\nFAILED test_a.py::test_plain - AssertionError: assert 1 == 2\n3 failed, 1 passed in 0.02s\n"
+        let d1 = tmp.join("d1")?
+        let rep = std.json.decode<CiReport>(ci_report(std.bytes.of_str(log).view_of(), true, d1) ?? "")?
+        assert rep.failures.len() == 3
+        assert rep.failures[0].id == "F1"
+        assert rep.failures[0].name == "test_a.py::test_choice[zero]"
+        assert rep.failures[0].rerun == "pytest 'test_a.py::test_choice[zero]'"
+        assert rep.failures[1].id == "F2"
+        assert rep.failures[1].name == "test_a.py::test_choice[one (1)]"
+        assert rep.failures[1].rerun == "pytest 'test_a.py::test_choice[one (1)]'"
+        assert rep.failures[2].id == "F3"
+        assert rep.failures[2].name == "test_a.py::test_plain"
+        assert rep.failures[2].rerun == "btest pytest test_a.py::test_plain"
+    }
+}
+
+test "run_wrapped_command_captured saves combined redacted stdout and stderr with unified failure index" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs8-split-stream-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let raw_dir = tmp.join("n-r")?
+        let out_sec = "FAKE_OUT_SECRET_99999"
+        let err_sec = "FAKE_ERR_SECRET_88888"
+        let script = "i=0; while [ $$i -lt 120 ]; do printf '  console.log\\n    progress_step_%d API_KEY=%s\\n\\n' $$i '$out_sec'; i=$$((i+1)); done; printf ' FAIL  noisy.test.js\\n  ● first failure\\n    expect(received).toBe(expected)\\n    Expected: 2\\n    Received: 1\\n    TOKEN=%s\\n  ● second failure\\n    Expected: \"blue\"\\n    Received: \"red\"\\n  ● third failure\\n    Expected: false\\n    Received: true\\nTest Suites: 1 failed, 1 total\\nTests:       3 failed, 3 total\\n' '$err_sec' >&2; exit 1"
+        let res = run_wrapped_command_captured(RunOptions {
+            kind: .Vitest,
+            max_lines: 4,
+            save_raw_dir: raw_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", script],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        assert res.exit_code == 1
+        assert !res.raw_path.is_empty()
+        let out_txt = std.text.from_utf8_lossy(res.stdout.view_of())
+        let err_txt = std.text.from_utf8_lossy(res.stderr.view_of())
+        // Clean stdout/stderr terminal separation preserved, secrets redacted on both streams.
+        assert out_txt.contains("[F1] noisy.test.js > first failure")
+        assert out_txt.contains("[F2] noisy.test.js > second failure")
+        assert out_txt.contains("[F3] noisy.test.js > third failure")
+        assert !out_txt.contains(out_sec) && !err_txt.contains(err_sec)
+        assert err_txt.contains("first failure") && err_txt.contains("TOKEN=[REDACTED]")
+        // `raw latest` contains BOTH redacted streams; `expand F1..F3` all succeed.
+        let latest = std.text.from_utf8_lossy((read_raw_capture("latest", raw_dir, true) ?? []).view_of())
+        assert latest.contains("progress_step_0") && latest.contains("progress_step_119")
+        assert latest.contains("first failure") && latest.contains("third failure")
+        assert !latest.contains(out_sec) && !latest.contains(err_sec)
+        assert latest.contains("API_KEY=[REDACTED]") && latest.contains("TOKEN=[REDACTED]")
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", raw_dir, true) ?? []).view_of())
+        let e2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", raw_dir, true) ?? []).view_of())
+        let e3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", raw_dir, true) ?? []).view_of())
+        assert e1.contains("first failure") && e1.contains("TOKEN=[REDACTED]") && !e1.contains(err_sec)
+        assert e2.contains("second failure")
+        assert e3.contains("third failure")
+        assert expand_failure_opts("F4", "", raw_dir, true).is_none()
+    }
+}
+
+test "vitest duplicate leaf names across nested describes keep ascending byte-order F1 F2 F3 across ci filter run and expand" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs8-vitest-order-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let filler = std.bytes.Bytes.new()
+        for i in 0u64..30u64 {
+            filler.push_str("       ✓ passes case $i 1ms\n")
+        }
+        let pass_block = filler.to_str() ?? ""
+        let vit_log = " ❯ card.test.js (33 tests | 3 failed) 12ms\n   ❯ Card (33)\n${pass_block}     ❯ details (1)\n       × renders (empty) 2ms\n     ❯ preview (2)\n       × renders (empty) 1ms\n       × saves [a+b]? 1ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 3 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  card.test.js > Card > details > renders (empty)\nAssertionError: expected 'details' to be 'ok'\n ❯ card.test.js:4:5\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯\n\n FAIL  card.test.js > Card > preview > renders (empty)\nAssertionError: expected 'preview' to be 'ok'\n ❯ card.test.js:8:5\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯\n\n FAIL  card.test.js > Card > preview > saves [a+b]?\nAssertionError: expected 'save' to be 'ok'\n ❯ card.test.js:11:5\n\n Test Files  1 failed (1)\n      Tests  3 failed | 30 passed (33)\n"
+
+        // 1. `ci --json`
+        let d_ci = tmp.join("ci")?
+        let rep = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vit_log).view_of(), true, d_ci) ?? "")?
+        assert rep.failures.len() == 3
+        assert rep.failures[0].id == "F1" && rep.failures[0].name == "card.test.js > Card > details > renders (empty)"
+        assert rep.failures[1].id == "F2" && rep.failures[1].name == "card.test.js > Card > preview > renders (empty)"
+        assert rep.failures[2].id == "F3" && rep.failures[2].name == "card.test.js > Card > preview > saves [a+b]?"
+        let ci_e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_ci, true) ?? []).view_of())
+        let ci_e2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d_ci, true) ?? []).view_of())
+        let ci_e3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", d_ci, true) ?? []).view_of())
+        assert ci_e1.contains("details > renders (empty)")
+        assert ci_e2.contains("preview > renders (empty)")
+        assert ci_e3.contains("preview > saves [a+b]?")
+
+        // 2. `filter`
+        let d_filt = tmp.join("filt")?
+        let fres = filter_bytes(std.bytes.of_str(vit_log).view_of(), FilterOptions {
+            kind: .Vitest,
+            save_raw_dir: d_filt.clone(),
+            save_raw: true,
+            boundary: .ToolResult,
+            force_compress: true,
+        })
+        let ft = out_str(fres)
+        assert ft.contains("[F1] card.test.js > Card > details > renders (empty)")
+        assert ft.contains("[F2] card.test.js > Card > preview > renders (empty)")
+        assert ft.contains("[F3] card.test.js > Card > preview > saves [a+b]?")
+        let fe1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_filt, true) ?? []).view_of())
+        let fe2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d_filt, true) ?? []).view_of())
+        let fe3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", d_filt, true) ?? []).view_of())
+        assert fe1.contains("details > renders (empty)")
+        assert fe2.contains("preview > renders (empty)")
+        assert fe3.contains("preview > saves [a+b]?")
+
+        // 3. `run` (split-stream: progress on stdout, FAIL blocks on stderr)
+        let d_run = tmp.join("run")?
+        let out_file = tmp.join("vit_out.txt")?
+        let err_file = tmp.join("vit_err.txt")?
+        let split_at = vit_log.find("⎯⎯⎯⎯⎯⎯⎯ Failed Tests") ?? 0u64
+        std.sys.write_text(out_file, vit_log[0..split_at])?
+        std.sys.write_text(err_file, vit_log[split_at..vit_log.len()])?
+        let rres = run_wrapped_command_captured(RunOptions {
+            kind: .Vitest,
+            save_raw_dir: d_run.clone(),
+            program: "/bin/sh",
+            args: ["-c", "cat \"$$1\"; cat \"$$2\" >&2; exit 1", "_", out_file, err_file],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        let rt = std.text.from_utf8_lossy(rres.stdout.view_of())
+        assert rt.contains("[F1] card.test.js > Card > details > renders (empty)")
+        assert rt.contains("[F2] card.test.js > Card > preview > renders (empty)")
+        assert rt.contains("[F3] card.test.js > Card > preview > saves [a+b]?")
+        let re1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_run, true) ?? []).view_of())
+        let re2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d_run, true) ?? []).view_of())
+        let re3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", d_run, true) ?? []).view_of())
+        assert re1.contains("details > renders (empty)")
+        assert re2.contains("preview > renders (empty)")
+        assert re3.contains("preview > saves [a+b]?")
+    }
+}
+
+test "redact_if_needed and compress_domain_bytes match full-copy baselines with exact redaction parity" {
+    let clean = std.bytes.of_str("step 1 ok\nstep 2 ok\nno secrets here\n")
+    assert redact_if_needed(clean.view_of()).is_none()
+    let secret = std.bytes.of_str("step 1 ok\nAPI_KEY=FAKE_CANARY_SECRET_777\nstep 2 ok\n")
+    assert redact_if_needed(secret.view_of()) == .Some(redact_secrets(secret.view_of()))
+
+    let tsc_in = "info: compiling a.ts\nplain 1\nplain 2\nplain 3\nplain 4\nplain 5\nsrc/a.ts(1,2): error TS2322: bad\n  detail line\nsrc/b.ts(3,4): error TS2322: bad\n  detail line\n"
+    assert compress_domain_bytes(.Tsc, std.bytes.of_str(tsc_in).view_of(), 2)
+        == compress_domain(.Tsc, split_lines_fast(tsc_in), 2)
+
+    let ci_in = "linux\tSet up job\t2026-01-02T03:04:05Z ##[debug]init\nlinux\tTest\t2026-01-02T03:04:06Z ok 1\nlinux\tTest\t2026-01-02T03:04:07Z ok 2\nlinux\tTest\t2026-01-02T03:04:08Z ok 3\nlinux\tTest\t2026-01-02T03:04:09Z ok 4\nlinux\tTest\t2026-01-02T03:04:10Z ##[error]boom\n"
+    assert compress_domain_bytes(.Ci, std.bytes.of_str(ci_in).view_of(), 1)
+        == compress_domain(.Ci, split_lines_fast(ci_in), 1)
+
+    let blood_in = "Compiling a\nCompiling b\nCompiling c\nCompiling d\nstep 1\nstep 2\nstep 3\nstep 4\nerror[E001]: bad\n  --> src/a.blood:1:1\n"
+    assert compress_domain_bytes(.Blood, std.bytes.of_str(blood_in).view_of(), 1)
+        == compress_domain(.Blood, split_lines_fast(blood_in), 1)
 }

@@ -253,11 +253,15 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         return "python3 -m unittest ${shell_arg(name)}"
     }
     if runner is .Pytest {
-        if name.contains(".py") || name.contains("::") { return "btest pytest ${shell_arg(name)}" }
+        if name.contains(".py") || name.contains("::") {
+            if name.contains("[") { return "pytest ${shell_arg(name)}" }
+            return "btest pytest ${shell_arg(name)}"
+        }
         let target = strip_pytest_error_prefix(name)
         return "btest pytest -k ${shell_arg(target)}"
     }
     if !(runner is .Jest) && !(runner is .Vitest) && (name.contains(".py") || name.contains("::")) {
+        if name.contains("[") { return "pytest ${shell_arg(name)}" }
         return "btest pytest ${shell_arg(name)}"
     }
     if name.starts_with("-") {
@@ -792,6 +796,92 @@ fn finish_suite(mut scan: FailureScan) {
         scan.pending_suite = .None
         start_failure(mut scan, suite, a, b, .Unknown)
     }
+}
+
+/// Reorder contiguous non-pytest failure runs into ascending byte-offset order so
+/// promoted Vitest/Jest progress rows (e.g. duplicate leaf test names across nested
+/// `describe` blocks) never swap `F1`, `F2`, `F3` relative to their raw appearance order.
+priv fn reorder_non_pytest_runs(mut scan: FailureScan) {
+    let n = scan.rows.len()
+    if n < 2 { return }
+    let order: Vec<u64> = Vec.with_capacity(n)
+    for i in 0u64..n { order.push(i) }
+    let changed = false
+    let run_start: u64 = 0
+    while run_start < n {
+        if scan.row_runner[run_start] is .Pytest {
+            run_start += 1
+            continue
+        }
+        let run_end = run_start + 1
+        while run_end < n && !(scan.row_runner[run_end] is .Pytest) {
+            run_end += 1
+        }
+        let i = run_start + 1
+        while i < run_end {
+            let key = order[i]
+            let key_start = scan.ranges[key].0
+            let key_end = scan.ranges[key].1
+            let j = i
+            while j > run_start {
+                let prev = order[j - 1]
+                let ps = scan.ranges[prev].0
+                let pe = scan.ranges[prev].1
+                if ps > key_start || (ps == key_start && pe > key_end) {
+                    order[j] = prev
+                    j -= 1
+                    changed = true
+                } else {
+                    break
+                }
+            }
+            order[j] = key
+            i += 1
+        }
+        run_start = run_end
+    }
+    if !changed { return }
+    let new_rows: Vec<IndexedFailure> = Vec.with_capacity(n)
+    let new_ranges: Vec<(u64, u64)> = Vec.with_capacity(n)
+    let new_prog: Vec<bool> = Vec.with_capacity(n)
+    let new_runner: Vec<RunnerKind> = Vec.with_capacity(n)
+    let new_skey: Vec<str> = Vec.with_capacity(n)
+    let new_serr: Vec<bool> = Vec.with_capacity(n)
+    let new_nkey: Vec<str> = Vec.with_capacity(n)
+    let new_nerr: Vec<bool> = Vec.with_capacity(n)
+    for pos in 0u64..n {
+        let k = order[pos]
+        let diff_copy: Vec<str> = Vec.with_capacity(scan.rows[k].diff.len())
+        for d in scan.rows[k].diff { diff_copy.push(d.clone()) }
+        new_rows.push(IndexedFailure {
+            id: "F${pos + 1}",
+            name: scan.rows[k].name.clone(),
+            assertion: scan.rows[k].assertion.clone(),
+            frame: scan.rows[k].frame.clone(),
+            diff: move diff_copy,
+            rerun: scan.rows[k].rerun.clone(),
+        })
+        new_ranges.push(scan.ranges[k])
+        new_prog.push(scan.progress_only[k])
+        new_runner.push(scan.row_runner[k])
+        new_skey.push(scan.pytest_section_key[k].clone())
+        new_serr.push(scan.pytest_section_error[k])
+        new_nkey.push(scan.pytest_needs_section[k].clone())
+        new_nerr.push(scan.pytest_needs_error[k])
+    }
+    scan.rows = move new_rows
+    scan.ranges = move new_ranges
+    scan.progress_only = move new_prog
+    scan.row_runner = move new_runner
+    scan.pytest_section_key = move new_skey
+    scan.pytest_section_error = move new_serr
+    scan.pytest_needs_section = move new_nkey
+    scan.pytest_needs_error = move new_nerr
+}
+
+fn finalize_failure_scan(mut scan: FailureScan) {
+    finish_suite(mut scan)
+    reorder_non_pytest_runs(mut scan)
 }
 
 fn is_verdict_word(word: str, first: bool) -> bool {
