@@ -2694,6 +2694,16 @@ priv fn compress_generic(lines: Vec<str>, max_lines: u64) -> str {
             }
         }
     }
+    // Never orphan line 2 of a multiline assignment/typed-default (`token: str =\n    "SECRET"` or `token: str\n    = "SECRET"`).
+    for k in 1..m {
+        if keep[k] && !keep[k - 1] {
+            let prev_t = trim_ascii_str(dedup[k - 1])
+            let cur_t = trim_ascii_str(dedup[k])
+            if prev_t.ends_with("=") || prev_t.ends_with(":") || cur_t.starts_with("=") {
+                keep[k - 1] = true
+            }
+        }
+    }
 
     let out = std.bytes.Bytes.new()
     let fold = new_fold()
@@ -3964,6 +3974,31 @@ priv fn same_counter_row(prev: [u8], row: [u8]) -> bool {
     true
 }
 
+priv fn prev_multiline_context_line(body: [u8], min_off: u64, line_start: u64) -> Option<(u64, u64)> {
+    if line_start <= min_off || line_start > body.len() { return .None }
+    if body[line_start - 1] != 10u8 { return .None }
+    let pe = if line_start >= min_off + 2 && body[line_start - 2] == 13u8 {
+        line_start - 2
+    } else {
+        line_start - 1
+    }
+    let ps = pe
+    while ps > min_off && body[ps - 1] != 10u8 {
+        ps = ps - 1
+    }
+    let tr = trimmed_bytes(body[ps..pe])
+    let cur_i = line_start
+    while cur_i < body.len() && (body[cur_i] == 32u8 || body[cur_i] == 9u8) {
+        cur_i = cur_i + 1
+    }
+    let cur_starts_eq = cur_i < body.len() && body[cur_i] == 61u8
+    if !tr.is_empty() && (tr[tr.len() - 1] == 61u8 || tr[tr.len() - 1] == 58u8 || cur_starts_eq) {
+        .Some((ps, pe))
+    } else {
+        .None
+    }
+}
+
 priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -> str {
     let n = body.len()
     let head_n = if max_lines >= 30 { 10u64 } else { max_lines / 3 }
@@ -4098,7 +4133,20 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
             continue
         }
         if have_emitted && ln > last_emitted_line + 1 {
-            emit_gap(mut out, body[last_end..mid_starts[i]], ln - last_emitted_line - 1)
+            match prev_multiline_context_line(body, last_end, mid_starts[i]) {
+                .Some((ps, pe)) => {
+                    let gap_lines = ln - last_emitted_line - 2
+                    if gap_lines > 0 {
+                        emit_gap(mut out, body[last_end..ps], gap_lines)
+                    }
+                    let prev_l = compact_long_generic_line(sanitize_single_line_bytes(body[ps..pe]))
+                    out.push_str(prev_l)
+                    out.push_byte(10u8)
+                },
+                .None => {
+                    emit_gap(mut out, body[last_end..mid_starts[i]], ln - last_emitted_line - 1)
+                },
+            }
         }
         last_end = mid_ends[i]
         out.push_str(mid_lines[i])
@@ -4111,7 +4159,21 @@ priv fn compress_large_streaming(body: [u8], kind: FilterKind, max_lines: u64) -
     if total_lines > head_lines.len() {
         let start_ln = if tail_first_line < head_lines.len() { head_lines.len() } else { tail_first_line }
         if have_emitted && start_ln > last_emitted_line + 1 {
-            emit_gap(mut out, body[last_end..tail_starts[start_ln & 15u64]], start_ln - last_emitted_line - 1)
+            let tail_start_byte = tail_starts[start_ln & 15u64]
+            match prev_multiline_context_line(body, last_end, tail_start_byte) {
+                .Some((ps, pe)) => {
+                    let gap_lines = start_ln - last_emitted_line - 2
+                    if gap_lines > 0 {
+                        emit_gap(mut out, body[last_end..ps], gap_lines)
+                    }
+                    let prev_l = compact_long_generic_line(sanitize_single_line_bytes(body[ps..pe]))
+                    out.push_str(prev_l)
+                    out.push_byte(10u8)
+                },
+                .None => {
+                    emit_gap(mut out, body[last_end..tail_start_byte], start_ln - last_emitted_line - 1)
+                },
+            }
         }
         let cur_ln = start_ln
         while cur_ln < total_lines {
@@ -4163,24 +4225,16 @@ priv fn first_ci_match(raw: [u8], pos: u64, n: u64, names: [str]) -> u64 {
 
 /// Length of the secret key name at `pos` (case-insensitive), or 0. The first byte picks the
 /// candidates, so ordinary text costs one branch. Longer names come before their own prefixes.
-priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64, include_kv: bool) -> u64 {
+priv fn match_kv_secret_key_len(raw: [u8], pos: u64, n: u64) -> u64 {
     let first = to_ascii_lower_byte(raw[pos])
-    // AWS credential names are specific enough for every kind. Broader
-    // names such as "secret:" also occur in paths and source excerpts.
-    let aws = match first {
-        97u8 => first_ci_match(raw, pos, n, ["aws_secret_access_key", "aws_session_token"]),
-        115u8 => first_ci_match(raw, pos, n, ["secret_access_key"]),
-        _ => 0u64,
-    }
-    if aws > 0 || !include_kv { return aws }
     match first {
         99u8 => first_ci_match(raw, pos, n, ["client_secret"]),
         116u8 => first_ci_match(raw, pos, n, ["token"]),
         119u8 => first_ci_match(raw, pos, n, ["webhook_secret"]),
-        115u8 => first_ci_match(raw, pos, n, ["signing_secret", "secret_key", "secret"]),
+        115u8 => first_ci_match(raw, pos, n, ["secret_access_key", "signing_secret", "secret_key", "secret"]),
         114u8 => first_ci_match(raw, pos, n, ["refresh_token"]),
         112u8 => first_ci_match(raw, pos, n, ["private_token", "private_key", "password", "passwd"]),
-        97u8 => first_ci_match(raw, pos, n, ["access_token", "api_secret", "app_secret", "auth_token", "api_key", "apikey", "authorization"]),
+        97u8 => first_ci_match(raw, pos, n, ["aws_secret_access_key", "aws_session_token", "access_token", "api_secret", "app_secret", "auth_token", "api_key", "apikey", "authorization"]),
         106u8 => first_ci_match(raw, pos, n, ["jwt_secret"]),
         120u8 => first_ci_match(raw, pos, n, ["x-api-key"]),
         105u8 => first_ci_match(raw, pos, n, ["id_token"]),
@@ -4223,23 +4277,15 @@ priv fn find_subslice_ascii(raw: [u8], from: u64, limit: u64, needle: str) -> Op
 }
 
 pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
-    redact_secrets_inner(raw, true)
-}
-
-pub fn redact_tokens(raw: [u8]) -> Vec<u8> {
-    redact_secrets_inner(raw, false)
-}
-
-priv fn redact_secrets_inner(raw: [u8], include_kv: bool) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(raw.len())
-    let _ = redact_range(raw, 0, raw.len(), include_kv, mut out)
+    let _ = redact_range(raw, 0, raw.len(), mut out)
     std.bytes.Bytes.into_vec(move out)
 }
 
 /// Append the redacted form of `raw[from..stop]` to `out` and return where to resume. A secret that
 /// starts before `stop` is always consumed whole, so the result can pass `stop`, and callers can
 /// redact a large log in chunks without a second full-size buffer.
-priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out: std.bytes.Bytes) -> u64 {
+priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) -> u64 {
     let n = raw.len()
     let i = from
     // `raw[run..i]` is unchanged text that is not in `out` yet.
@@ -4394,7 +4440,7 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
         //    and typed parameter defaults (`token: str = "SECRET"` -> `token: str = "[REDACTED]"`).
         let kv_boundary = prev_ok || raw[i - 1] == 95u8 // allow `FOO_API_KEY=...` after '_'
         if kv_boundary {
-            let klen = match_kv_secret_key_len(raw, i, n, true)
+            let klen = match_kv_secret_key_len(raw, i, n)
             if klen > 0 {
                 let after_key = i + klen
                 let p = after_key
@@ -4430,8 +4476,9 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, include_kv: bool, mut out:
                         .NotTypedParam => {},
                     }
                 }
-                let kv_active = !opt_qmark && (include_kv || match_kv_secret_key_len(raw, i, n, false) > 0)
-                if kv_active && p < n && (raw[p] == 61u8 || raw[p] == 58u8) { // '=' or ':'
+                let path_colon = !quoted_key && p < n && raw[p] == 58u8
+                    && i > 0 && (raw[i - 1] == 47u8 || raw[i - 1] == 92u8)
+                if !opt_qmark && !path_colon && p < n && (raw[p] == 61u8 || raw[p] == 58u8) { // '=' or ':'
                     let sep_end = p + 1
                     while sep_end < n && (raw[sep_end] == 32u8 || raw[sep_end] == 9u8) {
                         sep_end = sep_end + 1
@@ -4688,9 +4735,7 @@ priv fn finalize_non_verbatim(
     raw_len: u64,
     raw_tok: u64,
 ) -> FilterResult {
-    let safe = if kind is .Test || kind is .Vitest || kind is .Ci || kind is .Blood {
-        redact_secrets(bytes)
-    } else { redact_tokens(bytes) }
+    let safe = redact_secrets(bytes)
     let safe_len = safe.len()
     FilterResult {
         output: move safe,
@@ -4965,11 +5010,11 @@ priv fn save_raw_output_tagged(
                 while stop < raw.len() && raw[stop - 1] != 10 {
                     let _ = std.bytes.next_line(raw, mut stop)
                 }
-                pos = redact_range(raw, pos, stop, true, mut chunk)
+                pos = redact_range(raw, pos, stop, mut chunk)
                 while pos < raw.len() && raw[pos - 1] != 10 {
                     stop = pos
                     let _ = std.bytes.next_line(raw, mut stop)
-                    pos = redact_range(raw, pos, stop, true, mut chunk)
+                    pos = redact_range(raw, pos, stop, mut chunk)
                 }
                 scan_failures(mut failures, chunk.view_of())
                 af.write_all(chunk.view_of())?

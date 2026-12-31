@@ -14,6 +14,10 @@ priv fn tp_is_hws_byte(b: u8) -> bool {
     b == 32u8 || b == 9u8
 }
 
+priv fn tp_is_ws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+}
+
 priv fn tp_skip_hws(raw: [u8], start: u64) -> u64 {
     let i = start
     let n = raw.len()
@@ -21,6 +25,22 @@ priv fn tp_skip_hws(raw: [u8], start: u64) -> u64 {
         i = i + 1
     }
     i
+}
+
+priv fn tp_skip_ws(raw: [u8], start: u64) -> u64 {
+    let i = start
+    let n = raw.len()
+    while i < n && tp_is_ws_byte(raw[i]) {
+        i = i + 1
+    }
+    i
+}
+
+priv fn tp_has_newline(raw: [u8], start: u64, end: u64) -> bool {
+    for k in start..end {
+        if raw[k] == 10u8 || raw[k] == 13u8 { return true }
+    }
+    false
 }
 
 priv fn tp_is_ident_start_byte(b: u8) -> bool {
@@ -92,7 +112,7 @@ priv fn parse_type_suffix_bytes(raw: [u8], start: u64) -> u64 {
 priv fn parse_type_atom_bytes(raw: [u8], start: u64, depth: u64) -> Option<u64> {
     if depth > 6 { return .None }
     let n = raw.len()
-    let i = tp_skip_hws(raw, start)
+    let i = tp_skip_ws(raw, start)
     if i >= n { return .None }
 
     if raw[i] == 38u8 {
@@ -118,10 +138,10 @@ priv fn parse_type_atom_bytes(raw: [u8], start: u64, depth: u64) -> Option<u64> 
     if raw[i] == 91u8 {
         let p = i + 1
         let .Some(first_end) = parse_type_expr_bytes(raw, p, depth + 1) else { return .None }
-        p = tp_skip_hws(raw, first_end)
+        p = tp_skip_ws(raw, first_end)
         while p < n && raw[p] == 44u8 {
             let .Some(next_end) = parse_type_expr_bytes(raw, p + 1, depth + 1) else { return .None }
-            p = tp_skip_hws(raw, next_end)
+            p = tp_skip_ws(raw, next_end)
         }
         if p >= n || raw[p] != 93u8 { return .None }
         return .Some(parse_type_suffix_bytes(raw, p + 1))
@@ -130,7 +150,7 @@ priv fn parse_type_atom_bytes(raw: [u8], start: u64, depth: u64) -> Option<u64> 
     // Parenthesized type `(str | None)`
     if raw[i] == 40u8 {
         let .Some(inner_end) = parse_type_expr_bytes(raw, i + 1, depth + 1) else { return .None }
-        let p = tp_skip_hws(raw, inner_end)
+        let p = tp_skip_ws(raw, inner_end)
         if p >= n || raw[p] != 41u8 { return .None }
         return .Some(parse_type_suffix_bytes(raw, p + 1))
     }
@@ -163,10 +183,10 @@ priv fn parse_type_atom_bytes(raw: [u8], start: u64, depth: u64) -> Option<u64> 
         let close_b: u8 = if raw[i] == 91u8 { 93u8 } else { 62u8 }
         let p = i + 1
         let .Some(first_end) = parse_type_expr_bytes(raw, p, depth + 1) else { return .None }
-        p = tp_skip_hws(raw, first_end)
+        p = tp_skip_ws(raw, first_end)
         while p < n && raw[p] == 44u8 {
             let .Some(next_end) = parse_type_expr_bytes(raw, p + 1, depth + 1) else { return .None }
-            p = tp_skip_hws(raw, next_end)
+            p = tp_skip_ws(raw, next_end)
         }
         if p >= n || raw[p] != close_b { return .None }
         i = p + 1
@@ -179,11 +199,16 @@ priv fn parse_type_expr_bytes(raw: [u8], start: u64, depth: u64) -> Option<u64> 
     let .Some(end) = parse_type_atom_bytes(raw, start, depth) else { return .None }
     let n = raw.len()
     loop {
-        let next = tp_skip_hws(raw, end)
+        let next = tp_skip_ws(raw, end)
         if next < n && (raw[next] == 124u8 || raw[next] == 38u8) {
             if next + 1 < n && raw[next + 1] == raw[next] { break }
-            let .Some(rhs_end) = parse_type_atom_bytes(raw, next + 1, depth) else { return .None }
-            end = rhs_end
+            match parse_type_atom_bytes(raw, next + 1, depth) {
+                .Some(rhs_end) => { end = rhs_end },
+                .None => {
+                    if tp_has_newline(raw, end, next) { break }
+                    return .None
+                },
+            }
         } else {
             break
         }
@@ -191,18 +216,19 @@ priv fn parse_type_expr_bytes(raw: [u8], start: u64, depth: u64) -> Option<u64> 
     .Some(end)
 }
 
-priv fn scan_quoted_same_line_bytes(raw: [u8], start: u64) -> Option<u64> {
+priv fn scan_quoted_bytes(raw: [u8], start: u64, allow_triple_nl: bool) -> Option<u64> {
     let n = raw.len()
     if start >= n { return .None }
     let q = raw[start]
     if q != 34u8 && q != 39u8 && q != 96u8 { return .None }
     if q != 96u8 && start + 2 < n && raw[start + 1] == q && raw[start + 2] == q {
         let i = start + 3
-        while i + 2 < n {
+        let lim = std.num.min(n, start + 4096)
+        while i + 2 < lim {
             let ch = raw[i]
-            if ch == 10u8 || ch == 13u8 { return .None }
+            if !allow_triple_nl && (ch == 10u8 || ch == 13u8) { return .None }
             if ch == 92u8 {
-                if i + 1 >= n || raw[i + 1] == 10u8 || raw[i + 1] == 13u8 { return .None }
+                if i + 1 >= lim || (!allow_triple_nl && (raw[i + 1] == 10u8 || raw[i + 1] == 13u8)) { return .None }
                 i = i + 2
                 continue
             }
@@ -232,17 +258,18 @@ priv fn scan_quoted_same_line_bytes(raw: [u8], start: u64) -> Option<u64> {
 
 priv fn scan_default_expr_end_bytes(raw: [u8], start: u64) -> Option<u64> {
     let n = raw.len()
+    let lim = std.num.min(n, start + 4096)
     let i = start
     let paren: u64 = 0
     let bracket: u64 = 0
     let brace: u64 = 0
-    while i < n {
+    while i < lim {
         let ch = raw[i]
-        if ch == 10u8 || ch == 13u8 {
+        if (ch == 10u8 || ch == 13u8) && paren == 0 && bracket == 0 && brace == 0 {
             break
         }
         if ch == 34u8 || ch == 39u8 || ch == 96u8 {
-            let .Some(after_q) = scan_quoted_same_line_bytes(raw, i) else { return .None }
+            let .Some(after_q) = scan_quoted_bytes(raw, i, true) else { return .None }
             i = after_q
             continue
         }
@@ -266,7 +293,7 @@ priv fn scan_default_expr_end_bytes(raw: [u8], start: u64) -> Option<u64> {
         return .None
     }
     let end = i
-    while end > start && tp_is_hws_byte(raw[end - 1]) {
+    while end > start && tp_is_ws_byte(raw[end - 1]) {
         end = end - 1
     }
     if end <= start { .None } else { .Some(end) }
@@ -288,14 +315,51 @@ priv fn is_harmless_default(v: str) -> bool {
         || t == "Vec.new()" || t == "Map.new()" || t == "Set.new()"
 }
 
+priv fn is_secret_param_ident(ident: str) -> bool {
+    let probe = "${ident}=BCOMP_PROBE_SECRET_VALUE_987654"
+    bsafe.redact.redact(probe) != probe
+}
+
+priv fn fallback_redacted_default(default_str: str) -> str {
+    let t = default_str.trim()
+    if t.starts_with("\"\"\"") && t.ends_with("\"\"\"") && t.len() >= 6 {
+        return "\"\"\"[REDACTED]\"\"\""
+    }
+    if t.starts_with("'''") && t.ends_with("'''") && t.len() >= 6 {
+        return "'''[REDACTED]'''"
+    }
+    if t.starts_with("\"") && t.ends_with("\"") && t.len() >= 2 {
+        return "\"[REDACTED]\""
+    }
+    if t.starts_with("'") && t.ends_with("'") && t.len() >= 2 {
+        return "'[REDACTED]'"
+    }
+    if t.starts_with("`") && t.ends_with("`") && t.len() >= 2 {
+        return "`[REDACTED]`"
+    }
+    if t.starts_with("(") && t.ends_with(")") && t.len() >= 2 {
+        return "(\"[REDACTED]\")"
+    }
+    "[REDACTED]"
+}
+
 priv fn redact_typed_default(ident: str, default_str: str) -> str {
+    if default_str.contains("\n") || default_str.contains("\r") {
+        if is_secret_param_ident(ident) {
+            return fallback_redacted_default(default_str)
+        }
+        return bsafe.redact.redact(default_str)
+    }
     let prefix = "${ident}="
     let probe = "${prefix}${default_str}"
     let redacted = bsafe.redact.redact(probe)
+    if redacted == probe && is_secret_param_ident(ident) {
+        return fallback_redacted_default(default_str)
+    }
     if redacted.starts_with(prefix) {
         redacted[prefix.len()..redacted.len()].clone()
     } else {
-        "[REDACTED]"
+        fallback_redacted_default(default_str)
     }
 }
 
@@ -309,6 +373,7 @@ priv fn is_typed_param_terminator_bytes(raw: [u8], pos: u64) -> bool {
 }
 
 /// Classify a typed parameter `ident[?]: <KnownType>[ = <default>]` whose `:` is at `colon_pos`.
+/// Allows horizontal and vertical whitespace after `:` and around `=` for multiline defaults.
 pub fn classify_typed_param_at_colon(raw: [u8], key_start: u64, key_end: u64, colon_pos: u64) -> TypedParamAction {
     let n = raw.len()
     if colon_pos >= n || raw[colon_pos] != 58u8 { return .NotTypedParam }
@@ -316,12 +381,19 @@ pub fn classify_typed_param_at_colon(raw: [u8], key_start: u64, key_end: u64, co
     if colon_pos + 2 < n && raw[colon_pos + 1] == 47u8 && raw[colon_pos + 2] == 47u8 { return .NotTypedParam }
 
     let .Some(type_end) = parse_type_expr_bytes(raw, colon_pos + 1, 0) else { return .NotTypedParam }
-    let after_type = tp_skip_hws(raw, type_end)
-    if after_type < n && raw[after_type] == 61u8 {
-        if after_type + 1 < n && (raw[after_type + 1] == 61u8 || raw[after_type + 1] == 62u8) {
+    let after_hws = tp_skip_hws(raw, type_end)
+    let after_ws = tp_skip_ws(raw, type_end)
+    if after_ws < n && raw[after_ws] == 61u8 {
+        if after_ws + 1 < n && (raw[after_ws + 1] == 61u8 || raw[after_ws + 1] == 62u8) {
             return .NotTypedParam
         }
-        let val_start = tp_skip_hws(raw, after_type + 1)
+        let val_start = tp_skip_ws(raw, after_ws + 1)
+        if val_start + 1 < n && raw[val_start] == 92u8 && (raw[val_start + 1] == 10u8 || raw[val_start + 1] == 13u8) {
+            val_start = tp_skip_ws(raw, val_start + 1)
+        }
+        if val_start >= n || tp_starts_with_ascii(raw, val_start, "... (") {
+            return .PreserveUntil { end: after_ws + 1 }
+        }
         let .Some(val_end) = scan_default_expr_end_bytes(raw, val_start) else { return .NotTypedParam }
         let val_str = match try std.text.from_utf8_slice(raw[val_start..val_end]) {
             .Ok(v) => v,
@@ -337,7 +409,7 @@ pub fn classify_typed_param_at_colon(raw: [u8], key_start: u64, key_end: u64, co
         let safe_val = redact_typed_default(ident, val_str)
         return .RedactDefault { val_start, val_end, safe_val: move safe_val }
     }
-    if is_typed_param_terminator_bytes(raw, after_type) {
+    if is_typed_param_terminator_bytes(raw, after_hws) {
         return .PreserveUntil { end: type_end }
     }
     .NotTypedParam
@@ -412,7 +484,7 @@ pub fn redact_safe_text(s: str) -> str {
     while i < n {
         let ch = s.byte(i)
         if ch == 34u8 || ch == 96u8 {
-            if scan_quoted_same_line_bytes(s, i) is .Some(after_q) {
+            if scan_quoted_bytes(s, i, false) is .Some(after_q) {
                 shielded.push_str(s[i..after_q])
                 i = after_q
                 continue
@@ -427,7 +499,7 @@ pub fn redact_safe_text(s: str) -> str {
             continue
         }
         if ch == 39u8 && (i == 0 || !is_ident_byte(s.byte(i - 1))) {
-            if scan_quoted_same_line_bytes(s, i) is .Some(after_q) {
+            if scan_quoted_bytes(s, i, false) is .Some(after_q) {
                 shielded.push_str(s[i..after_q])
                 i = after_q
                 continue

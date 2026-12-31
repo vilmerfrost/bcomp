@@ -733,6 +733,16 @@ test "pack_preserves_typed_param_defaults_and_redacts_secret_defaults" {
     assert(got_sq == "def receipt(secret: Optional[str] = '[REDACTED]'):")
     assert(!got_sq.contains(canary))
 
+    // Multiline typed parameter defaults across lines preserve type annotations and empty defaults
+    let ml_eq = "def receipt(token: str =\n    \"$canary\"):\n"
+    assert(bcomp.pack.redact_pack_text(ml_eq) == "def receipt(token: str =\n    \"[REDACTED]\"):\n")
+    let ml_colon = "def receipt(token:\n    str = \"$canary\"):\n"
+    assert(bcomp.pack.redact_pack_text(ml_colon) == "def receipt(token:\n    str = \"[REDACTED]\"):\n")
+    let ml_union = "def receipt(token: str | None =\n    '$canary'):\n"
+    assert(bcomp.pack.redact_pack_text(ml_union) == "def receipt(token: str | None =\n    '[REDACTED]'):\n")
+    let ml_empty = "def ok(token: str =\n    \"\"):\n"
+    assert(bcomp.pack.redact_pack_text(ml_empty) == ml_empty)
+
     // Non-type secret values after colon must STILL be redacted
     assert(!bcomp.pack.redact_pack_text("token: $canary").contains(canary))
     assert(!bcomp.pack.redact_pack_text("token: Option<$canary>").contains(canary))

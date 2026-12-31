@@ -871,7 +871,7 @@ test "verbatim run and filter preserve invalid UTF-8 and NUL bytes untouched" {
     }
 }
 
-test "redact_secrets and redact_tokens preserve typed params and redact secret defaults" {
+test "redact_secrets preserves typed params and redacts secret defaults" {
     let canary = "FAKE-CANARY-12345"
     let sample_sig = "def receipt(token: str = \"$canary\"):\n"
     let want_redacted = "def receipt(token: str = \"[REDACTED]\"):\n"
@@ -881,21 +881,17 @@ test "redact_secrets and redact_tokens preserve typed params and redact secret d
     let ts_sig = "function auth(token?: string = \"$canary\"): void\n"
     let want_ts = "function auth(token?: string = \"[REDACTED]\"): void\n"
 
-    // Both redact_secrets and redact_tokens redact typed secret defaults while keeping types intact
+    // Redact typed secret defaults while keeping types intact
     let s1 = std.text.from_utf8_lossy(redact_secrets(sample_sig).view_of())
-    let s2 = std.text.from_utf8_lossy(redact_tokens(sample_sig).view_of())
     assert s1 == want_redacted && !s1.contains(canary)
-    assert s2 == want_redacted && !s2.contains(canary)
     // Idempotent on second pass
     assert std.text.from_utf8_lossy(redact_secrets(s1).view_of()) == want_redacted
 
     // Harmless defaults and bare type annotations stay verbatim
     assert std.text.from_utf8_lossy(redact_secrets(empty_sig).view_of()) == empty_sig
-    assert std.text.from_utf8_lossy(redact_tokens(empty_sig).view_of()) == empty_sig
     assert std.text.from_utf8_lossy(redact_secrets(bare_sig).view_of()) == bare_sig
     assert std.text.from_utf8_lossy(redact_secrets(opt_sig).view_of()) == opt_sig
     assert std.text.from_utf8_lossy(redact_secrets(ts_sig).view_of()) == want_ts
-    assert std.text.from_utf8_lossy(redact_tokens(ts_sig).view_of()) == want_ts
 
     // End-to-end saved 0600 raw log + raw + expand F1
     provide { std.sys.Host, std.sys.ProcSys } {
@@ -925,5 +921,158 @@ test "redact_secrets and redact_tokens preserve typed params and redact secret d
         assert !raw_txt.contains(canary) && raw_txt.contains("token: str = \"[REDACTED]\"")
         let exp_txt = std.text.from_utf8_lossy((expand_failure("F1", run.raw_path) ?? []).view_of())
         assert !exp_txt.contains(canary) && exp_txt.contains("token: str = \"[REDACTED]\"")
+    }
+}
+
+test "multiline typed defaults redact across lines and 16 MiB chunk boundaries" {
+    let canary = "FAKE-CANARY-12345"
+    let ml_eq = "def receipt(token: str =\n    \"$canary\"):\n"
+    let want_eq = "def receipt(token: str =\n    \"[REDACTED]\"):\n"
+    let ml_colon = "def receipt(token:\n    str = \"$canary\"):\n"
+    let want_colon = "def receipt(token:\n    str = \"[REDACTED]\"):\n"
+    let ml_union = "def receipt(token: str | None =\n    '$canary'):\n"
+    let want_union = "def receipt(token: str | None =\n    '[REDACTED]'):\n"
+    let ml_empty = "def ok(token: str =\n    \"\"):\n"
+    let ml_crlf = "def receipt(token: str =\r\n    \"$canary\"):\r\n"
+    let want_crlf = "def receipt(token: str =\r\n    \"[REDACTED]\"):\r\n"
+
+    assert std.text.from_utf8_lossy(redact_secrets(ml_eq).view_of()) == want_eq
+    assert std.text.from_utf8_lossy(redact_secrets(want_eq).view_of()) == want_eq
+    assert std.text.from_utf8_lossy(redact_secrets(ml_colon).view_of()) == want_colon
+    assert std.text.from_utf8_lossy(redact_secrets(ml_union).view_of()) == want_union
+    assert std.text.from_utf8_lossy(redact_secrets(ml_empty).view_of()) == ml_empty
+    assert std.text.from_utf8_lossy(redact_secrets(ml_crlf).view_of()) == want_crlf
+
+    // Also verify redact_safe_text (pack path) agrees on multiline forms
+    assert redact_safe_text(ml_eq) == want_eq
+    assert redact_safe_text(ml_colon) == want_colon
+    assert redact_safe_text(ml_union) == want_union
+    assert redact_safe_text(ml_empty) == ml_empty
+
+    // 16 MiB stream with multiline default straddling exact 256 KiB chunk boundary + tail + failure block
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-ml-16m-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let chunk_canary = "FAKE-CANARY-CHUNK-999"
+        let tail_canary = "FAKE-CANARY-TAIL-888"
+        let line1 = "def receipt(token: str =\n"
+        let line2 = "    \"$chunk_canary\"):\n"
+        let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+        let pad_target = 262144u64 - line1.len()
+        let buf = std.bytes.Bytes.with_capacity(17000000)
+        while buf.len() + pad_row.len() <= pad_target {
+            buf.push_str(pad_row)
+        }
+        let rem = pad_target - buf.len()
+        if rem > 0 {
+            for _ in 1u64..rem { buf.push_byte(120u8) }
+            buf.push_byte(10u8)
+        }
+        assert buf.len() + line1.len() == 262144u64
+        buf.push_str(line1)
+        buf.push_str(line2)
+        for _ in 0u64..265000u64 {
+            buf.push_str(pad_row)
+        }
+        buf.push_str("FAIL: test_ml_16m\nAssertionError: $ml_eq$ml_empty")
+        for _ in 0u64..64u64 {
+            buf.push_str(pad_row)
+        }
+        buf.push_str("def tail_receipt(token: str =\n    \"$tail_canary\"):\n")
+        for _ in 0u64..15u64 {
+            buf.push_str(pad_row)
+        }
+        assert buf.len() > 16777216u64
+
+        let res = filter_bytes(buf.view_of(), FilterOptions {
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let out_txt = std.text.from_utf8_lossy(res.output.view_of())
+        assert res.compressed && !res.raw_path.is_empty()
+        assert !out_txt.contains(canary) && !out_txt.contains(chunk_canary) && !out_txt.contains(tail_canary)
+        assert out_txt.contains("def tail_receipt(token: str =\n    \"[REDACTED]\"):")
+
+        let disk = std.sys.Fs.read_text(res.raw_path)?
+        assert !disk.contains(canary) && !disk.contains(chunk_canary) && !disk.contains(tail_canary)
+        assert disk.contains(want_eq) && disk.contains(ml_empty)
+        assert disk.contains("def tail_receipt(token: str =\n    \"[REDACTED]\"):")
+
+        let exp = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+        assert !exp.contains(canary) && exp.contains(want_eq)
+    }
+}
+
+test "generic YAML JSON and env key-value secrets redact across all filter kinds" {
+    let raw_secret = "FAKE-RAW-SECRET"
+    let db_secret = "FAKE-DB-SECRET"
+    let yaml_line = "token: $raw_secret\n"
+    let json_line = "{\"token\": \"$raw_secret\"}\n"
+    let env_line = "DB_PASSWORD=$db_secret\n"
+    let path_line = "rg: /restricted/secret: Permission denied (os error 13)\n"
+
+    // Path diagnostic colon stays intact while secret KV pairs redact across every FilterKind
+    assert std.text.from_utf8_lossy(redact_secrets(path_line).view_of()) == path_line
+
+    let kinds: Vec<FilterKind> = [.Auto, .Generic, .Json, .Build, .Git, .Search, .Snapshot, .Mcp,
+        .Tsc, .Docker, .Lint, .Affected, .Test, .Vitest, .Ci, .Blood]
+    for kind in kinds {
+        let r1 = filter_in_memory(yaml_line, FilterOptions { kind })
+        let o1 = std.text.from_utf8_lossy(r1.output.view_of())
+        assert o1 == "token: [REDACTED]\n" && !o1.contains(raw_secret)
+
+        let r2 = filter_in_memory(json_line, FilterOptions { kind })
+        let o2 = std.text.from_utf8_lossy(r2.output.view_of())
+        assert o2 == "{\"token\": \"[REDACTED]\"}\n" && !o2.contains(raw_secret)
+
+        let r3 = filter_in_memory(env_line, FilterOptions { kind })
+        let o3 = std.text.from_utf8_lossy(r3.output.view_of())
+        assert o3 == "DB_PASSWORD=[REDACTED]\n" && !o3.contains(db_secret)
+    }
+
+    // Verbatim / --raw stays byte-exact
+    let rv = filter_in_memory(yaml_line, FilterOptions { verbatim: true })
+    assert std.text.from_utf8_lossy(rv.output.view_of()) == yaml_line
+
+    // run --force-compress on JSON and generic multi-line run + saved 0600 raw log
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-kv-all-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let json_file = tmp.join("tok.json")?
+        std.sys.Fs.write(json_file, std.bytes.of_str(json_line))?
+        let rfc = run_wrapped_command_captured(RunOptions {
+            program: "/bin/cat",
+            args: [json_file],
+            force_compress: true,
+            save_raw_dir: raw_dir.clone(),
+            pulse_secs: 0,
+        }, false)
+        let rfc_out = std.text.from_utf8_lossy(rfc.stdout.view_of())
+        assert !rfc.bypassed && !rfc_out.contains(raw_secret) && rfc_out.contains("\"[REDACTED]\"")
+
+        let gen_buf = std.bytes.Bytes.new()
+        for i in 1u64..120u64 {
+            gen_buf.push_str("step $i ok processing item payload\n")
+        }
+        gen_buf.push_str("$yaml_line$json_line$env_line")
+        let gen_file = tmp.join("gen.log")?
+        std.sys.Fs.write(gen_file, std.bytes.Bytes.into_vec(move gen_buf))?
+        let rgen = run_wrapped_command_captured(RunOptions {
+            program: "/bin/cat",
+            args: [gen_file],
+            save_raw_dir: raw_dir.clone(),
+            pulse_secs: 0,
+        }, false)
+        let gen_out = std.text.from_utf8_lossy(rgen.stdout.view_of())
+        assert !rgen.raw_path.is_empty()
+        assert !gen_out.contains(raw_secret) && !gen_out.contains(db_secret)
+        assert gen_out.contains("token: [REDACTED]") && gen_out.contains("DB_PASSWORD=[REDACTED]")
+        let disk = std.sys.Fs.read_text(rgen.raw_path)?
+        assert !disk.contains(raw_secret) && !disk.contains(db_secret)
     }
 }

@@ -1336,14 +1336,16 @@ priv fn build_content_terms(symbols: Vec<SymbolOutline>, text: str) -> str {
             return out.to_str() ?? ""
         }
     }
-    // Scan non-import body lines so imported module names stay in the dependency graph
-    let lines = text.lines()
+    // Scan non-import body lines so imported module names stay in the dependency graph.
+    // Redact the full text before splitting lines so multiline typed defaults cannot leak into cached terms.
+    let safe_text = redact_pack_text(text)
+    let lines = safe_text.lines()
     for li in 0..lines.len() {
         let tr = lines[li].trim()
         if tr.is_empty() || tr.starts_with("import ") || tr.starts_with("from ") || tr.starts_with("#include ") {
             continue
         }
-        collect_terms_from_slice(redact_pack_text(tr), mut seen, mut out, max_bytes, max_terms)
+        collect_terms_from_slice(tr, mut seen, mut out, max_bytes, max_terms)
         if out.len() >= max_bytes || seen.len() >= max_terms {
             break
         }

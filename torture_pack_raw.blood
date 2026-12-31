@@ -40,7 +40,7 @@ priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
     let dsn_scheme = "postgres://"
 
     let md = "# receipt AWS_SESSION_TOKEN=$aws_canary\n## auth Bearer $b_canary password=$p_canary\n"
-    let py = "def connect_receipt(api_key=\"$api_canary\", dsn=\"${dsn_scheme}admin:$db_canary@db.example.com:5432/app\"):\n    return True\n\ndef verify_receipt(token: str, password: str) -> bool:\n    return len(token) > 0\n\ndef receipt(token: str = \"\", password: str = \"\"):\n    pass\n\ndef receipt_opt(api_key: str | None = None, secret: Optional[str] = None):\n    pass\n\ndef receipt_secret_default(token: str = \"$default_canary\"):\n    pass\n"
+    let py = "def connect_receipt(api_key=\"$api_canary\", dsn=\"${dsn_scheme}admin:$db_canary@db.example.com:5432/app\"):\n    return True\n\ndef verify_receipt(token: str, password: str) -> bool:\n    return len(token) > 0\n\ndef receipt(token: str = \"\", password: str = \"\"):\n    pass\n\ndef receipt_opt(api_key: str | None = None, secret: Optional[str] = None):\n    pass\n\ndef receipt_secret_default(token: str = \"$default_canary\"):\n    pass\n\ndef receipt_multiline_default(token: str =\n    \"$default_canary\"):\n    pass\n\ndef receipt_multiline_empty(token: str =\n    \"\"):\n    pass\n"
     let ts = "export const RECEIPT_GH = \"$gh_canary\"\nexport const RECEIPT_SK = \"$sk_canary\"\n"
 
     let _ = try { std.sys.write_text(std.path.join(repo, "notes.md"), md)?; true } catch { std.sys.IoError { .. } => false }
@@ -75,6 +75,12 @@ priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
     }
     if !res.capsule.contains("def receipt_secret_default(token: str = \"[REDACTED]\"):") {
         bad.push("pack failed to preserve type on redacted secret default")
+    }
+    if !res.capsule.contains("def receipt_multiline_default(token: str = \"[REDACTED]\"):") {
+        bad.push("pack failed to preserve type on multiline redacted secret default")
+    }
+    if !res.capsule.contains("def receipt_multiline_empty(token: str = \"\"):") {
+        bad.push("pack mangled multiline empty default")
     }
     if !json_out.contains("def receipt(token: str = \\\"\\\", password: str = \\\"\\\"):") {
         bad.push("pack json mangled typed empty defaults")
@@ -188,7 +194,7 @@ priv fn check_raw_stdin_and_binary_fidelity(work: str, mut bad: Vec<str>)
                 "printf 'hello\\n' | \"$$1\" run $mode -- wc -c"
             }
             let cmd = std.sys.command("/bin/sh")
-            cmd.args = ["-c", script, "_", self_bin.clone()]
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
             cmd.timeout_ns = 10000000000
             if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
                 let code = bcomp.filter.exit_status_to_code(po.status)
@@ -354,6 +360,151 @@ priv fn check_pack_tight_budget_symbol_priority(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_multiline_and_generic_kv_redaction(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let ml_canary = "FAKE-CANARY-12345"
+    let ml_chunk_canary = "FAKE-CANARY-CHUNK-BOUNDARY"
+    let ml_tail_canary = "FAKE-CANARY-TAIL-BOUNDARY"
+    let raw_secret = "FAKE-RAW-SECRET"
+
+    let ml_in = "def receipt(token: str =\n    \"$ml_canary\"):\n"
+    let ml_want = "def receipt(token: str =\n    \"[REDACTED]\"):\n"
+    let ml_empty = "def ok(token: str =\n    \"\"):\n"
+    let ml_colon = "def receipt(token:\n    str = \"$ml_canary\"):\n"
+    let ml_colon_want = "def receipt(token:\n    str = \"[REDACTED]\"):\n"
+    let ml_union = "def receipt(token: str | None =\n    '$ml_canary'):\n"
+    let ml_union_want = "def receipt(token: str | None =\n    '[REDACTED]'):\n"
+
+    // 1. In-process multiline typed defaults + 16 MiB stream crossing 256 KiB chunk boundary and tail boundary
+    let f_ml = bcomp.filter.filter_bytes(ml_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(f_ml.output.view_of()) != ml_want {
+        bad.push("filter_bytes multiline typed default mismatch")
+    }
+    let f_colon = bcomp.filter.filter_bytes(ml_colon, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(f_colon.output.view_of()) != ml_colon_want {
+        bad.push("filter_bytes multiline colon-nl typed default mismatch")
+    }
+    let f_union = bcomp.filter.filter_bytes(ml_union, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(f_union.output.view_of()) != ml_union_want {
+        bad.push("filter_bytes multiline union typed default mismatch")
+    }
+    let f_empty = bcomp.filter.filter_bytes(ml_empty, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(f_empty.output.view_of()) != ml_empty {
+        bad.push("filter_bytes multiline empty default altered")
+    }
+
+    let raw16_dir = std.path.join(work, "ml16_raw")
+    let line1 = "def receipt(token: str =\n"
+    let line2 = "    \"$ml_chunk_canary\"):\n"
+    let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+    let pad_target = 262144u64 - line1.len()
+    let big = std.bytes.Bytes.with_capacity(17000000)
+    while big.len() + pad_row.len() <= pad_target {
+        big.push_str(pad_row)
+    }
+    let rem = pad_target - big.len()
+    if rem > 0 {
+        for _ in 1u64..rem { big.push_byte(120u8) }
+        big.push_byte(10u8)
+    }
+    big.push_str(line1)
+    big.push_str(line2)
+    for _ in 0u64..265000u64 { big.push_str(pad_row) }
+    big.push_str("FAIL: test_ml_16m\nAssertionError: $ml_in$ml_empty")
+    for _ in 0u64..64u64 { big.push_str(pad_row) }
+    big.push_str("def tail_receipt(token: str =\n    \"$ml_tail_canary\"):\n")
+    for _ in 0u64..15u64 { big.push_str(pad_row) }
+
+    let r16 = bcomp.filter.filter_bytes(big.view_of(), bcomp.filter.FilterOptions {
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: raw16_dir.clone(),
+    })
+    let out16 = std.text.from_utf8_lossy(r16.output.view_of())
+    if !r16.compressed || r16.raw_path.is_empty()
+        || out16.contains(ml_canary) || out16.contains(ml_chunk_canary) || out16.contains(ml_tail_canary)
+        || !out16.contains("def tail_receipt(token: str =\n    \"[REDACTED]\"):")
+    {
+        bad.push("16 MiB multiline stream stdout leak or truncation")
+    } else {
+        let disk16 = std.sys.Fs.read_text(r16.raw_path) ?? ""
+        let raw16 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(r16.raw_path, raw16_dir, true) ?? []).view_of())
+        let exp16 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", r16.raw_path) ?? []).view_of())
+        if disk16.contains(ml_canary) || disk16.contains(ml_chunk_canary) || disk16.contains(ml_tail_canary)
+            || !disk16.contains(ml_want) || !disk16.contains(ml_empty)
+        {
+            bad.push("16 MiB saved 0600 raw log leaked multiline canary")
+        }
+        if raw16.contains(ml_canary) || raw16.contains(ml_chunk_canary) || !raw16.contains(ml_want) {
+            bad.push("16 MiB bcomp raw leaked multiline canary")
+        }
+        if exp16.contains(ml_canary) || !exp16.contains(ml_want) {
+            bad.push("16 MiB bcomp expand F1 leaked multiline canary")
+        }
+    }
+
+    // 2. Generic YAML/JSON key-value redaction across filter --boundary tool-result (no --kind),
+    //    run -- cat, run --force-compress -- cat, and saved 0600 logs
+    let yaml_in = "token: $raw_secret\n"
+    let json_in = "{\"token\": \"$raw_secret\"}\n"
+    let fy = bcomp.filter.filter_bytes(yaml_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fj = bcomp.filter.filter_bytes(json_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(fy.output.view_of()) != "token: [REDACTED]\n" {
+        bad.push("generic filter_bytes leaked YAML token")
+    }
+    if std.text.from_utf8_lossy(fj.output.view_of()) != "{\"token\": \"[REDACTED]\"}\n" {
+        bad.push("generic filter_bytes leaked JSON token")
+    }
+
+    let kv_raw_dir = std.path.join(work, "kv_raw")
+    let kv_buf = std.bytes.Bytes.new()
+    for i in 1u64..120u64 { kv_buf.push_str("step $i ok processing item payload\n") }
+    kv_buf.push_str("$yaml_in$json_in")
+    let kv_file = std.path.join(work, "kv_generic.log")
+    let _ = try { std.sys.Fs.write(kv_file, std.bytes.Bytes.into_vec(move kv_buf))?; true } catch { std.sys.IoError { .. } => false }
+    let rkv = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/cat",
+        args: [kv_file],
+        save_raw_dir: kv_raw_dir.clone(),
+        pulse_secs: 0,
+    }, false)
+    let rkv_out = std.text.from_utf8_lossy(rkv.stdout.view_of())
+    let rkv_disk = if rkv.raw_path.is_empty() { "" } else { std.sys.Fs.read_text(rkv.raw_path) ?? "" }
+    if rkv.exit_code != 0 || rkv.raw_path.is_empty() || rkv_out.contains(raw_secret) || rkv_disk.contains(raw_secret) {
+        bad.push("generic run or 0600 log leaked KV secret")
+    }
+
+    // 3. Live CLI checks matching exact QA repro commands
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let cli_cases: Vec<(str, str, str)> = [
+            ("run multiline default", "printf 'def receipt(token: str =\\n    \"FAKE-CANARY-12345\"):\\n' | \"$$1\" run -- cat", ml_want.clone()),
+            ("filter multiline default", "printf 'def receipt(token: str =\\n    \"FAKE-CANARY-12345\"):\\n' | \"$$1\" filter --boundary tool-result", ml_want.clone()),
+            ("run empty multiline default", "printf 'def ok(token: str =\\n    \"\"):\\n' | \"$$1\" run -- cat", ml_empty.clone()),
+            ("filter generic YAML", "printf 'token: FAKE-RAW-SECRET\\n' | \"$$1\" filter --boundary tool-result", "token: [REDACTED]\n"),
+            ("filter generic JSON", "printf '{\"token\": \"FAKE-RAW-SECRET\"}\\n' | \"$$1\" filter --boundary tool-result", "{\"token\": \"[REDACTED]\"}\n"),
+            ("run generic YAML", "printf 'token: FAKE-RAW-SECRET\\n' | \"$$1\" run -- cat", "token: [REDACTED]\n"),
+            ("run --force-compress YAML", "printf 'token: FAKE-RAW-SECRET\\n' | \"$$1\" run --force-compress -- cat", "token: [REDACTED]\n"),
+            ("run --force-compress JSON", "printf '{\"token\": \"FAKE-RAW-SECRET\"}\\n' | \"$$1\" run --force-compress -- cat", "{\"token\": \"[REDACTED]\"}\n"),
+        ]
+        for (label, script, want) in cli_cases {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout != want || po.stdout.contains(ml_canary) || po.stdout.contains(raw_secret) {
+                    bad.push("cli $label: code=$code out='${po.stdout}'")
+                }
+            } else {
+                bad.push("cli $label spawn failed")
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -364,6 +515,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_pack_secret_redaction(work, mut bad)
     check_pack_tight_budget_symbol_priority(work, mut bad)
     check_run_typed_param_redaction(work, mut bad)
+    check_multiline_and_generic_kv_redaction(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
@@ -371,7 +523,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
         name: "pack_secret_redaction_and_raw_stdio",
         passed: bad.is_empty(),
         detail: if bad.is_empty() {
-            "shared typed-param redaction across pack/run/raw/expand, deep task-symbol priority under budget 512, and run --raw/--verbatim byte-faithful stdio"
+            "shared single/multiline typed-param & generic KV redaction across pack/filter/run/raw/expand/16MiB, deep task-symbol priority under budget 512, and run --raw/--verbatim byte-faithful stdio"
         } else { std.text.join(bad, ", ") },
     }
 }
