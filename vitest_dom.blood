@@ -83,7 +83,7 @@ priv fn is_dom_hard_stop_bytes(t: [u8]) -> bool {
         || begins(t, "Test Suites") || begins(t, "Snapshots:") || begins(t, "Duration ")
         || begins(t, "Start at ") || begins(t, "❯ ") || begins(t, "at ") || begins(t, "File \"")
         || begins(t, "___") || begins(t, "===") || begins(t, "⎯")
-        || begins(t, "● ") || begins(t, "× ") || begins(t, "✗ ") || begins(t, "✖ ")
+        || begins(t, "● ") || begins(t, "× ") || begins(t, "✕ ") || begins(t, "✗ ") || begins(t, "✖ ")
         || begins(t, "- ") || begins(t, "+ ") || begins(t, "@@")
         || begins(t, "TestingLibraryElementError") || begins(t, "AssertionError")
         || begins(t, "TypeError:") || begins(t, "ReferenceError:") || begins(t, "RangeError:")
@@ -332,14 +332,81 @@ priv fn scan_dom_block(lines: Vec<str>, start: u64) -> (u64, u64) {
     (last_tag + 1, tag_lines)
 }
 
+@derive(Copy)
+priv struct DomContextState {
+    has_dom_context: bool = false,
+    in_jsx_source: bool = false,
+}
+
+priv fn is_explicit_dom_root_bytes(t: [u8]) -> bool {
+    is_testing_library_dom_header_bytes(t)
+        || fold_at(t, 0, "<body>") || fold_at(t, 0, "<body ") || fold_at(t, 0, "<body\t")
+        || fold_at(t, 0, "<body/>") || fold_at(t, 0, "<body />")
+        || fold_at(t, 0, "<html>") || fold_at(t, 0, "<html ") || fold_at(t, 0, "<html\t")
+        || fold_at(t, 0, "<!doctype")
+}
+
+priv fn is_dom_failure_context_bytes(t: [u8]) -> bool {
+    is_testing_library_dom_header_bytes(t)
+        || begins(t, "FAIL ") || begins(t, "FAIL\t") || begins(t, "FAIL:")
+        || begins(t, "● ") || begins(t, "× ") || begins(t, "✕ ") || begins(t, "✗ ") || begins(t, "✖ ")
+        || begins(t, "TestingLibraryElementError") || find_subslice_ascii(t, 0, t.len(), "TestingLibraryElementError:").is_some()
+        || begins(t, "AssertionError") || find_subslice_ascii(t, 0, t.len(), "AssertionError:").is_some()
+        || begins(t, "Unable to find ") || begins(t, "Found multiple elements")
+        || begins(t, "stdout | ") || begins(t, "stderr | ")
+        || begins(t, "TypeError:") || begins(t, "ReferenceError:") || begins(t, "DOMException:")
+}
+
+priv fn is_jsx_source_context_bytes(t: [u8]) -> bool {
+    begins(t, "export ") || begins(t, "import ") || begins(t, "function ") || begins(t, "async function ")
+        || begins(t, "default function ") || begins(t, "const ") || begins(t, "let ") || begins(t, "var ")
+        || begins(t, "class ") || begins(t, "interface ") || begins(t, "type ")
+        || begins(t, "return ") || begins(t, "return(") || begins(t, "return<")
+        || (t.len() >= 4 && ((t[t.len() - 4] == 61u8 && t[t.len() - 3] == 62u8 && t[t.len() - 2] == 32u8 && (t[t.len() - 1] == 40u8 || t[t.len() - 1] == 123u8))))
+}
+
+priv fn is_jsx_block_end_bytes(t: [u8]) -> bool {
+    (t.len() == 1 && (t[0] == 125u8 || t[0] == 41u8))
+        || (t.len() == 2 && (t[0] == 125u8 || t[0] == 41u8) && t[1] == 59u8)
+}
+
+priv fn update_dom_context(raw: [u8], mut ctx: DomContextState) {
+    let has_esc = std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len()
+    let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(raw) } else { [] }
+    let clean: [u8] = if has_esc { clean_vec.view_of() } else { raw }
+    let t = trimmed_bytes(clean)
+    if t.is_empty() { return }
+    if is_dom_failure_context_bytes(t) {
+        ctx.has_dom_context = true
+        ctx.in_jsx_source = false
+    } else if is_jsx_source_context_bytes(t) {
+        ctx.in_jsx_source = true
+    } else if is_jsx_block_end_bytes(t) {
+        ctx.in_jsx_source = false
+    }
+}
+
+priv fn can_start_dom_block(raw: [u8], ctx: DomContextState) -> bool {
+    let has_esc = std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len()
+    let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(raw) } else { [] }
+    let clean: [u8] = if has_esc { clean_vec.view_of() } else { raw }
+    let t = trimmed_bytes(clean)
+    if is_testing_library_dom_header_bytes(t) { return true }
+    if ctx.in_jsx_source { return false }
+    if is_explicit_dom_root_bytes(t) { return true }
+    ctx.has_dom_context
+}
+
 /// True if `lines` contains at least one foldable (>= 12 lines, >= 4 tags) HTML DOM dump.
 priv fn has_foldable_dom_dump(lines: Vec<str>) -> bool {
     let n = lines.len()
     let i: u64 = 0
     let diff = DiffHunkState {}
+    let ctx = DomContextState {}
     while i < n {
         let cls = classify_dom_line(lines[i], false, mut diff)
-        if !(cls is .Tag) {
+        if !(cls is .Tag) || !can_start_dom_block(lines[i], ctx) {
+            update_dom_context(lines[i], mut ctx)
             i += 1
             continue
         }
@@ -354,16 +421,19 @@ priv fn has_foldable_dom_dump(lines: Vec<str>) -> bool {
 
 /// Fold runs of `>= 12` HTML/DOM lines (`>= 4` tag lines, allowing indented attributes/text/blank lines
 /// inside) into a single crisp marker carrying both `--raw` and `expand: D<k>` hints.
-/// Small (`< 12` lines) HTML snippets and HTML context inside unified diff hunks are preserved verbatim.
+/// Small (`< 12` lines) HTML snippets, JSX source code, and HTML context inside unified diff hunks
+/// are preserved verbatim.
 priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let n = lines.len()
     let dom_idx: u64 = 0
     let i: u64 = 0
     let diff = DiffHunkState {}
+    let ctx = DomContextState {}
     while i < n {
         let cls = classify_dom_line(lines[i], false, mut diff)
-        if !(cls is .Tag) {
+        if !(cls is .Tag) || !can_start_dom_block(lines[i], ctx) {
+            update_dom_context(lines[i], mut ctx)
             out.push(lines[i].clone())
             i += 1
             continue
@@ -428,11 +498,11 @@ priv fn is_vitest_fail_block_heading(t: str) -> bool {
 
 priv fn is_vitest_failure_heading(t: str) -> bool {
     is_vitest_fail_block_heading(t)
-        || t.starts_with("× ") || t.starts_with("✗ ") || t.starts_with("✖ ")
+        || t.starts_with("× ") || t.starts_with("✕ ") || t.starts_with("✗ ") || t.starts_with("✖ ")
 }
 
 priv fn is_vitest_progress_line(t: str) -> bool {
-    t.starts_with("× ") || t.starts_with("✗ ") || t.starts_with("✖ ")
+    t.starts_with("× ") || t.starts_with("✕ ") || t.starts_with("✗ ") || t.starts_with("✖ ")
         || t.starts_with("✓ ") || t.starts_with("✔ ")
         || (t.starts_with("❯ ") && !has_js_source_loc(t))
 }
@@ -1235,4 +1305,54 @@ test "unified diff hunk boundary cases: Expected context, post-hunk indented DOM
     let p_h4 = out4.find(h4) ?? 999999u64
     let p_f4 = out4.find(" ❯ src/App.spec.ts:1:2") ?? 999999u64
     assert p_h4 < p_f4
+}
+
+test "jsx source code is never folded as rendered dom under kind vitest while real body dumps still fold" {
+    let jsx = "export function List() {\n return <div>\n"
+    for i in 1u64..17u64 {
+        jsx.push("  <button>Item $i</button>\n")
+    }
+    jsx.push("</div>\n}\n")
+
+    let res = filter_in_memory(std.bytes.of_str(jsx).view_of(), FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    assert !out.contains("[dom dump: folded")
+    assert out == jsx
+
+    let scan = FailureScan {}
+    scan_failures(mut scan, std.bytes.of_str(jsx).view_of())
+    finish_suite(mut scan)
+    assert scan.dom_ranges.is_empty()
+
+    // Arrow component JSX also stays unfolded
+    let arrow = "const Nav = () => (\n  <ul>\n"
+    for i in 1u64..17u64 { arrow.push("    <li>Link $i</li>\n") }
+    arrow.push("  </ul>\n);\n")
+    let ares = filter_in_memory(std.bytes.of_str(arrow).view_of(), FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: false,
+    })
+    assert !bytes_to_lossy_str(ares.output.view_of()).contains("[dom dump: folded")
+    assert bytes_to_lossy_str(ares.output.view_of()) == arrow
+
+    // Real 563-line and 1,128-line Testing-Library <body> dumps remain 100% folded
+    for rows in [560u64, 1125u64] {
+        let dom = " FAIL  src/Big.spec.ts > renders\nTestingLibraryElementError: Unable to find role=\"button\"\nIgnored nodes: comments, script, style\n<body>\n  <div>\n"
+        for i in 0u64..rows { dom.push("    <span>Row $i</span>\n") }
+        dom.push("  </div>\n</body>\n ❯ src/Big.spec.ts:12:4\n")
+        let dres = filter_in_memory(std.bytes.of_str(dom).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: false,
+        })
+        let dout = bytes_to_lossy_str(dres.output.view_of())
+        assert dout.contains("[dom dump: folded ")
+        assert dout.contains("expand: D1]")
+        assert !dout.contains("Row 200")
+    }
 }

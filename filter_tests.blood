@@ -1218,3 +1218,174 @@ test "utf8 placeholder safety comments after equals and adjacent multiline defau
         assert !exp3.contains(canary) && exp3.contains(want_paren_ml)
     }
 }
+
+test "multiline yaml block scalars and multiline json yaml secrets redact cleanly" {
+    let secret = "MOCKGREEN123"
+    let secret2 = "MOCKGREEN456"
+
+    // 1. All YAML block scalar header forms + multi-line + blank lines + indent/tag stops
+    let cases: Vec<(str, str)> = [
+        ("password: |-\n  $secret\n", "password: |-\n  [REDACTED]\n"),
+        ("password: |\n  $secret\n  $secret2\nuser: alice\n", "password: |\n  [REDACTED]\n  [REDACTED]\nuser: alice\n"),
+        ("password: |+\n  $secret\n\n  $secret2\nnext: ok\n", "password: |+\n  [REDACTED]\n\n  [REDACTED]\nnext: ok\n"),
+        ("password: >\n  $secret\n", "password: >\n  [REDACTED]\n"),
+        ("password: >-\n  $secret\n", "password: >-\n  [REDACTED]\n"),
+        ("password: >+\n  $secret\n", "password: >+\n  [REDACTED]\n"),
+        ("password: |2-\n    $secret\n", "password: |2-\n    [REDACTED]\n"),
+        ("password: |-2 # comment\n    $secret\n", "password: |-2 # comment\n    [REDACTED]\n"),
+        ("password: >2+ # café🔒\n    $secret\n", "password: >2+ # café🔒\n    [REDACTED]\n"),
+        ("<pre>\npassword: |-\n  $secret\n  </pre>\n", "<pre>\npassword: |-\n  [REDACTED]\n  </pre>\n"),
+        ("<pre>\npassword: |-\n  $secret</pre>\n", "<pre>\npassword: |-\n  [REDACTED]</pre>\n"),
+        ("{\"token\":\n  \"$secret\"}\n", "{\"token\":\n  \"[REDACTED]\"}\n"),
+        ("{\"token\": # note\n  '$secret'}\n", "{\"token\": # note\n  '[REDACTED]'}\n"),
+        ("password:\n  $secret\nother: ok\n", "password:\n  [REDACTED]\nother: ok\n"),
+        ("{\"token\":\n  \"\"}\n", "{\"token\":\n  \"\"}\n"),
+        ("{\"token\":\n  null}\n", "{\"token\":\n  null}\n"),
+        ("{\"token\":\n  true}\n", "{\"token\":\n  true}\n"),
+        ("{\"token\":\n  false}\n", "{\"token\":\n  false}\n"),
+        ("password:\n  null\n", "password:\n  null\n"),
+        ("secret:\n  enabled: true\n  days: 30\n", "secret:\n  enabled: true\n  days: 30\n"),
+    ]
+    for (inp, want) in cases {
+        let s_stream = std.text.from_utf8_lossy(redact_secrets(inp).view_of())
+        let s_pack = redact_safe_text(inp)
+        assert s_stream == want && !s_stream.contains(secret) && !s_stream.contains(secret2)
+        assert s_pack == want && !s_pack.contains(secret) && !s_pack.contains(secret2)
+        assert std.text.from_utf8_lossy(redact_secrets(s_stream).view_of()) == want
+        assert redact_safe_text(s_pack) == want
+    }
+
+    // 2. Vitest DOM <pre> dump + saved 0600 raw log + raw + expand F1/D1 + 256 KiB chunk boundaries
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs3-ml-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let dom_log = " FAIL  src/secret.test.ts > renders pre\nTestingLibraryElementError: Unable to find button\n<body>\n  <div>\n    <pre>\n      password: |-\n        $secret\n      {\"token\":\n        \"$secret2\"}\n    </pre>\n"
+        for i in 0u64..16u64 { dom_log.push("    <p>Row $i</p>\n") }
+        dom_log.push("  </div>\n</body>\n ❯ src/secret.test.ts:10:5\n")
+        let res = filter_bytes(std.bytes.of_str(dom_log).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let out_txt = std.text.from_utf8_lossy(res.output.view_of())
+        assert res.compressed && !res.raw_path.is_empty()
+        assert !out_txt.contains(secret) && !out_txt.contains(secret2)
+        let disk = std.sys.Fs.read_text(res.raw_path)?
+        let raw_txt = std.text.from_utf8_lossy((read_raw_capture(res.raw_path, raw_dir, true) ?? []).view_of())
+        let exp_f1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+        let exp_d1 = std.text.from_utf8_lossy((expand_failure("D1", res.raw_path) ?? []).view_of())
+        for surf in [disk, raw_txt, exp_f1, exp_d1] {
+            assert !surf.contains(secret) && !surf.contains(secret2)
+            assert surf.contains("      password: |-\n        [REDACTED]\n")
+            assert surf.contains("      {\"token\":\n        \"[REDACTED]\"}\n")
+            assert surf.contains("</pre>")
+        }
+
+        // Unindented <pre> inside Vitest DOM dump also redacts in disk, raw, and expand F1
+        let raw_dir_u = tmp.join("raw_unindented")?
+        let dom_u = " FAIL  src/secret_u.test.ts > renders unindented pre\nTestingLibraryElementError: Unable to find button\n<body>\n  <div>\n    <pre>\npassword: |-\n  $secret\n{\"token\":\n  \"$secret2\"}\n    </pre>\n"
+        for i in 0u64..16u64 { dom_u.push("    <p>Row $i</p>\n") }
+        dom_u.push("  </div>\n</body>\n ❯ src/secret_u.test.ts:10:5\n")
+        let res_u = filter_bytes(std.bytes.of_str(dom_u).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir_u.clone(),
+        })
+        let out_u = std.text.from_utf8_lossy(res_u.output.view_of())
+        assert res_u.compressed && !res_u.raw_path.is_empty()
+        assert !out_u.contains(secret) && !out_u.contains(secret2)
+        let disk_u = std.sys.Fs.read_text(res_u.raw_path)?
+        let raw_u = std.text.from_utf8_lossy((read_raw_capture(res_u.raw_path, raw_dir_u, true) ?? []).view_of())
+        let exp_u = std.text.from_utf8_lossy((expand_failure("F1", res_u.raw_path) ?? []).view_of())
+        for surf in [disk_u, raw_u, exp_u] {
+            assert !surf.contains(secret) && !surf.contains(secret2)
+            assert surf.contains("password: |-\n  [REDACTED]\n")
+            assert surf.contains("{\"token\":\n  \"[REDACTED]\"}\n")
+            assert surf.contains("</pre>")
+        }
+
+        // 256 KiB chunk boundary split right between header line and secret line
+        let raw_chunk_dir = tmp.join("chunk_raw")?
+        let hdr_yaml = "password: |-\n"
+        let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+        let buf = std.bytes.Bytes.with_capacity(600000)
+        let target1 = 262144u64 - hdr_yaml.len()
+        while buf.len() + pad_row.len() <= target1 { buf.push_str(pad_row) }
+        let rem1 = target1 - buf.len()
+        if rem1 > 0 {
+            for _ in 1u64..rem1 { buf.push_byte(120u8) }
+            buf.push_byte(10u8)
+        }
+        assert buf.len() + hdr_yaml.len() == 262144u64
+        buf.push_str(hdr_yaml)
+        buf.push_str("  $secret\n")
+
+        let hdr_json = "{\"token\":\n"
+        let target2 = 524288u64 - hdr_json.len()
+        while buf.len() + pad_row.len() <= target2 { buf.push_str(pad_row) }
+        let rem2 = target2 - buf.len()
+        if rem2 > 0 {
+            for _ in 1u64..rem2 { buf.push_byte(120u8) }
+            buf.push_byte(10u8)
+        }
+        assert buf.len() + hdr_json.len() == 524288u64
+        buf.push_str(hdr_json)
+        buf.push_str("  \"$secret2\"}\n")
+        for _ in 0u64..20u64 { buf.push_str(pad_row) }
+
+        let cres = filter_bytes(buf.view_of(), FilterOptions {
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_chunk_dir,
+        })
+        assert cres.compressed && !cres.raw_path.is_empty()
+        let cdisk = std.sys.Fs.read_text(cres.raw_path)?
+        assert !cdisk.contains(secret) && !cdisk.contains(secret2)
+        assert cdisk.contains("password: |-\n  [REDACTED]\n")
+        assert cdisk.contains("{\"token\":\n  \"[REDACTED]\"}\n")
+    }
+}
+
+test "vitest trailing duration deduplication collapses timed summary and detailed FAIL into one F1" {
+    assert strip_trailing_duration("a.test.js > one 3ms") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > one 120ms") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > one 1.5s") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > one 12.34ms") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > one 3 ms") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > one (3ms)") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > one (1.5 s)") == "a.test.js > one"
+    assert strip_trailing_duration("a.test.js > items") == "a.test.js > items"
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-vitest-dur-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let samples: Vec<str> = [
+            "PASS ok\nPASS ok\n × a.test.js > one 3ms\n FAIL  a.test.js > one\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n ✕ a.test.js > one (12.34 ms)\n FAIL  a.test.js > one\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n × one 1.5s\n FAIL  a.test.js > one\nAssertionError: expected 1 to be 2\n",
+        ]
+        let want_exp = " FAIL  a.test.js > one\nAssertionError: expected 1 to be 2\n"
+        for sample in samples {
+            let res = filter_bytes(std.bytes.of_str(sample).view_of(), FilterOptions {
+                kind: .Vitest,
+                boundary: .ToolResult,
+                save_raw: true,
+                save_raw_dir: raw_dir.clone(),
+            })
+            let out_txt = std.text.from_utf8_lossy(res.output.view_of())
+            assert res.compressed && !res.raw_path.is_empty()
+            assert out_txt.contains("[F1] a.test.js > one\n")
+            assert !out_txt.contains("[F2]")
+            assert !out_txt.contains("[F1] a.test.js > one 3ms")
+            let exp1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+            assert exp1 == want_exp
+            assert expand_failure("F2", res.raw_path).is_none()
+        }
+    }
+}

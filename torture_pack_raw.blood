@@ -634,6 +634,163 @@ priv fn check_utf8_comments_and_concat_redaction(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_3_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys }
+{
+    let s1 = "MOCKGREEN123"
+    let s2 = "MOCKGREEN456"
+
+    // 1. YAML `|-` block scalar + multiline JSON `{"token":\n  "MOCKGREEN123"}` across filter, run,
+    //    saved 0600 raw log, raw, expand F1/D1 (inside Vitest DOM <pre>), pack, and 256 KiB boundary
+    let yaml_in = "password: |-\n  $s1\n"
+    let yaml_want = "password: |-\n  [REDACTED]\n"
+    let json_in = "{\"token\":\n  \"$s1\"}\n"
+    let json_want = "{\"token\":\n  \"[REDACTED]\"}\n"
+    let json_empty = "{\"token\":\n  \"\"}\n"
+    let json_null = "{\"token\":\n  null}\n"
+
+    let fy = bcomp.filter.filter_bytes(yaml_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fj = bcomp.filter.filter_bytes(json_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fe = bcomp.filter.filter_bytes(json_empty, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fnl = bcomp.filter.filter_bytes(json_null, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(fy.output.view_of()) != yaml_want { bad.push("cs3 yaml block scalar filter") }
+    if std.text.from_utf8_lossy(fj.output.view_of()) != json_want { bad.push("cs3 multiline json filter") }
+    if std.text.from_utf8_lossy(fe.output.view_of()) != json_empty { bad.push("cs3 multiline json empty preserved") }
+    if std.text.from_utf8_lossy(fnl.output.view_of()) != json_null { bad.push("cs3 multiline json null preserved") }
+    if bcomp.pack.redact_pack_text(yaml_in) != yaml_want || bcomp.pack.redact_pack_text(json_in) != json_want {
+        bad.push("cs3 pack multiline yaml/json redaction")
+    }
+
+    // Saved Vitest DOM <pre> dump + raw + expand F1 + expand D1
+    let dom_dir = std.path.join(work, "cs3_dom_raw")
+    let dom_log = " FAIL  src/pre.test.ts > renders pre\nTestingLibraryElementError: Unable to find button\n<body>\n  <div>\n    <pre>\n${yaml_in}${json_in}    </pre>\n"
+    for i in 0u64..14u64 { dom_log.push("    <p>Item $i</p>\n") }
+    dom_log.push("  </div>\n</body>\n ❯ src/pre.test.ts:5:3\n")
+    let dres = bcomp.filter.filter_bytes(std.bytes.of_str(dom_log).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: dom_dir.clone(),
+    })
+    let dout = std.text.from_utf8_lossy(dres.output.view_of())
+    let ddisk = if dres.raw_path.is_empty() { "" } else { std.sys.Fs.read_text(dres.raw_path) ?? "" }
+    let draw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(dres.raw_path, dom_dir, true) ?? []).view_of())
+    let dexp = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", dres.raw_path) ?? []).view_of())
+    if dout.contains(s1) || ddisk.contains(s1) || draw.contains(s1) || dexp.contains(s1)
+        || !dexp.contains(yaml_want) || !dexp.contains(json_want) || !dexp.contains("</pre>")
+    {
+        bad.push("cs3 dom pre yaml/json redaction across raw/expand")
+    }
+
+    // 256 KiB chunk boundary for YAML `|-` and multiline JSON
+    let chk_dir = std.path.join(work, "cs3_chk_raw")
+    let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+    let cbuf = std.bytes.Bytes.with_capacity(600000)
+    let y_hdr = "password: |-\n"
+    let t1 = 262144u64 - y_hdr.len()
+    while cbuf.len() + pad_row.len() <= t1 { cbuf.push_str(pad_row) }
+    let r1 = t1 - cbuf.len()
+    if r1 > 0 { for _ in 1u64..r1 { cbuf.push_byte(120u8) }; cbuf.push_byte(10u8) }
+    cbuf.push_str(y_hdr)
+    cbuf.push_str("  $s1\n")
+    let j_hdr = "{\"token\":\n"
+    let t2 = 524288u64 - j_hdr.len()
+    while cbuf.len() + pad_row.len() <= t2 { cbuf.push_str(pad_row) }
+    let r2 = t2 - cbuf.len()
+    if r2 > 0 { for _ in 1u64..r2 { cbuf.push_byte(120u8) }; cbuf.push_byte(10u8) }
+    cbuf.push_str(j_hdr)
+    cbuf.push_str("  \"$s2\"}\n")
+    for _ in 0u64..15u64 { cbuf.push_str(pad_row) }
+    let cres = bcomp.filter.filter_bytes(cbuf.view_of(), bcomp.filter.FilterOptions {
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: chk_dir,
+    })
+    let cdisk = if cres.raw_path.is_empty() { "" } else { std.sys.Fs.read_text(cres.raw_path) ?? "" }
+    if cdisk.contains(s1) || cdisk.contains(s2) || !cdisk.contains(yaml_want) || !cdisk.contains("{\"token\":\n  \"[REDACTED]\"}\n") {
+        bad.push("cs3 256KiB chunk boundary yaml/json")
+    }
+
+    // 2. Vitest trailing duration dedup (`× a.test.js > one 3ms` vs `FAIL  a.test.js > one`)
+    let vdir = std.path.join(work, "cs3_vitest_raw")
+    let v_in = "PASS ok\nPASS ok\n × a.test.js > one 3ms\n FAIL  a.test.js > one\nAssertionError: expected 1 to be 2\n"
+    let vres = bcomp.filter.filter_bytes(std.bytes.of_str(v_in).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: vdir,
+    })
+    let vout = std.text.from_utf8_lossy(vres.output.view_of())
+    let vexp = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", vres.raw_path) ?? []).view_of())
+    if !vout.contains("[F1] a.test.js > one\n") || vout.contains("[F2]")
+        || vexp != " FAIL  a.test.js > one\nAssertionError: expected 1 to be 2\n"
+    {
+        bad.push("cs3 vitest 3ms single F1 dedup")
+    }
+
+    // 3. JSX source code must NOT fold as rendered DOM under `--kind vitest`
+    let jsx = "export function List() {\n return <div>\n"
+    for i in 1u64..17u64 { jsx.push("  <button>Item $i</button>\n") }
+    jsx.push("</div>\n}\n")
+    let jres = bcomp.filter.filter_bytes(std.bytes.of_str(jsx).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: false,
+    })
+    let jout = std.text.from_utf8_lossy(jres.output.view_of())
+    if jout.contains("[dom dump: folded") || jout != jsx {
+        bad.push("cs3 jsx non-fold under vitest")
+    }
+
+    // 4. Live CLI checks for all 4 exact Astra repros + contradictory CLI flag pairs (exit 2)
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let exact_cases: Vec<(str, str, str)> = [
+            ("cs3 yaml filter", "printf 'password: |-\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", yaml_want.clone()),
+            ("cs3 yaml run", "printf 'password: |-\\n  MOCKGREEN123\\n' | \"$$1\" run -- cat", yaml_want.clone()),
+            ("cs3 json run --force-compress", "printf '{\"token\":\\n  \"MOCKGREEN123\"}\\n' | \"$$1\" run --force-compress -- cat", json_want.clone()),
+        ]
+        for (label, script, want) in exact_cases {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout != want || po.stdout.contains(s1) {
+                    bad.push("cli $label: code=$code out='${po.stdout}'")
+                }
+            } else {
+                bad.push("cli $label spawn failed")
+            }
+        }
+
+        let conflict_cases: Vec<(str, Vec<str>, str)> = [
+            ("raw+force", ["run", "--raw", "--force-compress", "--", "echo", "ok"], "--force-compress"),
+            ("force+raw", ["run", "--force-compress", "--raw", "--", "echo", "ok"], "--raw"),
+            ("verbatim+force", ["run", "--verbatim", "--force-compress", "--", "echo", "ok"], "--verbatim"),
+            ("force+verbatim", ["run", "--force-compress", "--verbatim", "--", "echo", "ok"], "--force-compress"),
+            ("raw+verbatim", ["run", "--raw", "--verbatim", "--", "echo", "ok"], "--verbatim"),
+            ("verbatim+raw", ["filter", "--verbatim", "--raw"], "--raw"),
+            ("strip+nostrip", ["run", "--strip-ansi", "--no-strip-ansi", "--", "echo", "ok"], "--no-strip-ansi"),
+            ("nostrip+strip", ["filter", "--no-strip-ansi", "--strip-ansi"], "--strip-ansi"),
+        ]
+        for (label, argv, want_err) in conflict_cases {
+            let cmd = std.sys.command(self_bin)
+            cmd.args = argv.clone()
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 2 || !po.stderr.contains("conflicting flags") || !po.stderr.contains(want_err) {
+                    bad.push("cli conflict $label: code=$code err='${po.stderr}'")
+                }
+            } else {
+                bad.push("cli conflict $label spawn failed")
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -646,6 +803,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_run_typed_param_redaction(work, mut bad)
     check_multiline_and_generic_kv_redaction(work, mut bad)
     check_utf8_comments_and_concat_redaction(work, mut bad)
+    check_cold_stress_3_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

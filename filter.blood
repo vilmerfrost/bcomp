@@ -3974,6 +3974,19 @@ priv fn same_counter_row(prev: [u8], row: [u8]) -> bool {
     true
 }
 
+priv fn is_yaml_block_header_trimmed(tr: [u8]) -> bool {
+    let n = tr.len()
+    for k in 0u64..n {
+        if tr[k] == 58u8 {
+            let p = tp_skip_hws(tr, k + 1)
+            if p < n && (tr[p] == 124u8 || tr[p] == 62u8) {
+                return true
+            }
+        }
+    }
+    false
+}
+
 priv fn prev_multiline_context_line(body: [u8], min_off: u64, line_start: u64) -> Option<(u64, u64)> {
     if line_start <= min_off || line_start > body.len() { return .None }
     if body[line_start - 1] != 10u8 { return .None }
@@ -3992,7 +4005,7 @@ priv fn prev_multiline_context_line(body: [u8], min_off: u64, line_start: u64) -
         cur_i = cur_i + 1
     }
     let cur_starts_eq = cur_i < body.len() && body[cur_i] == 61u8
-    if !tr.is_empty() && (tr[tr.len() - 1] == 61u8 || tr[tr.len() - 1] == 58u8 || cur_starts_eq) {
+    if !tr.is_empty() && (tr[tr.len() - 1] == 61u8 || tr[tr.len() - 1] == 58u8 || cur_starts_eq || is_yaml_block_header_trimmed(tr)) {
         .Some((ps, pe))
     } else {
         .None
@@ -4479,6 +4492,11 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                 let path_colon = !quoted_key && p < n && raw[p] == 58u8
                     && i > 0 && (raw[i - 1] == 47u8 || raw[i - 1] == 92u8)
                 if !opt_qmark && !path_colon && p < n && (raw[p] == 61u8 || raw[p] == 58u8) { // '=' or ':'
+                    if try_redact_multiline_kv(raw, i, p, run, mut out) is .Some(next_pos) {
+                        i = next_pos
+                        run = i
+                        continue
+                    }
                     let sep_end = p + 1
                     while sep_end < n && (raw[sep_end] == 32u8 || raw[sep_end] == 9u8) {
                         sep_end = sep_end + 1

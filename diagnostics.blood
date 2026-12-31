@@ -50,7 +50,7 @@ fn critical_bytes(t: [u8]) -> bool {
     if n == 0 || passed_row(t) || skipped_row(t) { return false }
     if slice_eq_ascii(t, 0, n, "FAIL") || slice_eq_ascii(t, 0, n, "=======")
         || begins(t, "<<<<<<<") || begins(t, ">>>>>>>") || begins(t, "E   ") || begins(t, "E\t")
-        || begins(t, "● ") || begins(t, "✗ ") || begins(t, "× ") || begins(t, "✖ ")
+        || begins(t, "● ") || begins(t, "✗ ") || begins(t, "× ") || begins(t, "✕ ") || begins(t, "✖ ")
         || fold_at(t, 0, "fail ") || fold_at(t, 0, "fail\t") { return true }
 
     let location = false

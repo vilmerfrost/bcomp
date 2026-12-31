@@ -22,6 +22,7 @@ struct FailureScan {
     dom_tag_lines: u64 = 0,
     dom_pending_lines: u64 = 0,
     dom_diff: DiffHunkState = DiffHunkState {},
+    dom_ctx: DomContextState = DomContextState {},
     names: Map<str, u64> = Map.new(),
     offset: u64 = 0,
     current: Option<u64> = .None,
@@ -65,6 +66,53 @@ fn rerun_for(name: str, script: str) -> str {
     "vitest run -t ${shell_arg(name)}"
 }
 
+/// Strip trailing test duration annotations (` 3ms`, ` 120ms`, ` 1.5s`, ` 12.34ms`, ` 3 ms`,
+/// ` (3ms)`, ` (1.5 s)`, ` [3ms]`) so Vitest/Jest summary rows deduplicate against detailed FAIL blocks.
+fn strip_trailing_duration(s: str) -> str {
+    let t = s.trim()
+    if t.is_empty() { return "" }
+    let end = t.len()
+    let open_delim: u8 = 0u8
+    if t.byte(end - 1) == 41u8 {
+        open_delim = 40u8
+        end -= 1
+    } else if t.byte(end - 1) == 93u8 {
+        open_delim = 91u8
+        end -= 1
+    }
+    while end > 0 && is_ascii_space(t.byte(end - 1)) { end -= 1 }
+    if end < 2 { return t }
+    let is_ms = end >= 2 && t.byte(end - 2) == 109u8 && t.byte(end - 1) == 115u8
+    let is_s = !is_ms && t.byte(end - 1) == 115u8
+    if !is_ms && !is_s { return t }
+    let num_end = if is_ms { end - 2 } else { end - 1 }
+    while num_end > 0 && is_ascii_space(t.byte(num_end - 1)) { num_end -= 1 }
+    if num_end == 0 || !is_ascii_digit(t.byte(num_end - 1)) { return t }
+    let num_start = num_end
+    let saw_dot = false
+    while num_start > 0 {
+        let b = t.byte(num_start - 1)
+        if is_ascii_digit(b) {
+            num_start -= 1
+        } else if b == 46u8 && !saw_dot && num_start < num_end {
+            saw_dot = true
+            num_start -= 1
+        } else {
+            break
+        }
+    }
+    if num_start == num_end || !is_ascii_digit(t.byte(num_start)) { return t }
+    let cut = num_start
+    if open_delim != 0u8 {
+        while cut > 0 && is_ascii_space(t.byte(cut - 1)) { cut -= 1 }
+        if cut == 0 || t.byte(cut - 1) != open_delim { return t }
+        cut -= 1
+    }
+    if cut == 0 || !is_ascii_space(t.byte(cut - 1)) { return t }
+    let base = t[0..cut].trim()
+    if base.is_empty() { t } else { base }
+}
+
 fn failure_title(t: str) -> str {
     if t.starts_with("___") && t.ends_with("___") {
         let title = t.trim_matches("_ ")
@@ -72,13 +120,19 @@ fn failure_title(t: str) -> str {
         return title
     }
     if t.contains("::") && (t.ends_with(" FAILED") || t.contains(" FAILED [")) { return before(t, " FAILED") }
-    for prefix in ["--- FAIL:", "FAIL:", "FAIL ", "FAIL\t", "FAILED ", "ERROR tests/", "LIVE-FAIL ", "● ", "× ", "✗ ", "✖ ", "not ok "] {
+    for prefix in ["--- FAIL:", "FAIL:", "FAIL ", "FAIL\t", "FAILED ", "ERROR tests/", "LIVE-FAIL ", "● ", "× ", "✕ ", "✗ ", "✖ ", "not ok "] {
         if t.starts_with(prefix) {
             let name = t[prefix.len()..t.len()].trim()
             if prefix == "ERROR tests/" { return "tests/${before(name, " - ")}" }
             if prefix == "FAILED " {
                 if name.starts_with("(") { return "" }
                 return before(name, " - ")
+            }
+            if prefix == "× " || prefix == "✕ " || prefix == "✗ " || prefix == "✖ "
+                || prefix == "● " || prefix == "FAIL " || prefix == "FAIL\t"
+                || prefix == "FAIL:" || prefix == "--- FAIL:"
+            {
+                return strip_trailing_duration(name)
             }
             return name
         }
@@ -200,20 +254,25 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
             scan.current = .None
             return
         }
-        if (t.starts_with("● ") || t.starts_with("× ")) && !scan.suite.is_empty() {
+        if (t.starts_with("● ") || t.starts_with("× ") || t.starts_with("✕ ")) && !scan.suite.is_empty() {
             scan.pending_suite = .None
             name = "${scan.suite} > $name"
         } else {
             finish_suite(mut scan)
             scan.suite = ""
         }
-        if t.starts_with("FAIL ") && name.contains(" > ") {
-            let at = name.find(" > ") ?? 0u64
-            let title = name[at + 3..name.len()].trim()
-            // Vitest progress rows can contain the file or only the title.
+        if t.starts_with("FAIL ") {
+            // Vitest progress rows can contain the file or only the title, with optional duration.
             // Keep the first ID but capture the later diagnostic section.
-            let key = if scan.names.contains(name) { name.clone() } else { title }
-            if (try scan.names.get(key)) is .Ok(i) && scan.rows[i].name == key {
+            let key = if scan.names.contains(name) {
+                name.clone()
+            } else if name.contains(" > ") {
+                let at = name.find(" > ") ?? 0u64
+                name[at + 3..name.len()].trim()
+            } else {
+                ""
+            }
+            if !key.is_empty() && (try scan.names.get(key)) is .Ok(i) && scan.rows[i].name == key {
                 if key != name {
                     scan.rows[i].name = name.clone()
                     scan.rows[i].rerun = rerun_for(name, scan.script)
@@ -265,15 +324,19 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
         let dom_cls = classify_dom_line(raw, scan.dom_start.is_some(), mut scan.dom_diff)
         match dom_cls {
             .Tag => {
-                if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
-                scan.dom_end = scan.offset + at
-                scan.dom_lines += scan.dom_pending_lines + 1
-                scan.dom_tag_lines += 1
-                scan.dom_pending_lines = 0
-                if scan.current is .Some(ci) && scan.capture {
-                    scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
+                if scan.dom_start.is_none() && !can_start_dom_block(raw, scan.dom_ctx) {
+                    update_dom_context(raw, mut scan.dom_ctx)
+                } else {
+                    if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
+                    scan.dom_end = scan.offset + at
+                    scan.dom_lines += scan.dom_pending_lines + 1
+                    scan.dom_tag_lines += 1
+                    scan.dom_pending_lines = 0
+                    if scan.current is .Some(ci) && scan.capture {
+                        scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
+                    }
+                    continue
                 }
-                continue
             }
             .Inner => {
                 if scan.dom_start.is_some() && scan.dom_pending_lines < DOM_MAX_INNER_GAP {
@@ -281,6 +344,7 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
                     continue
                 }
                 finish_dom_range(mut scan)
+                update_dom_context(raw, mut scan.dom_ctx)
             }
             .Diff => {
                 if scan.dom_start.is_some() {
@@ -297,6 +361,7 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
                 if scan.dom_start.is_some() {
                     finish_dom_range(mut scan)
                 }
+                update_dom_context(raw, mut scan.dom_ctx)
             }
         }
         let t = trimmed_bytes(raw)

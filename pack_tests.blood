@@ -889,3 +889,45 @@ test "pack_handles_utf8_placeholders_comments_and_concat_defaults" {
         assert(sl.ok && sl.slices.len() == 4 && !bcomp.pack.format_json_result(sl).contains(canary))
     }
 }
+
+test "pack_redacts_multiline_yaml_block_scalars_and_multiline_json_secrets" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-cs3-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "ml_repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let s1 = "MOCKGREEN123"
+        let s2 = "MOCKGREEN456"
+        let s3 = "MOCKGREEN789"
+        let yaml = "# receipt secrets\npassword: |-\n  $s1\n  $s2\napi_key:\n  $s3\nempty_token:\n  null\n"
+        let json = "{\n  \"receipt\": true,\n  \"token\":\n    \"$s1\",\n  \"empty_secret\":\n    \"\"\n}\n"
+        std.sys.write_text(std.path.join(repo, "config.yaml"), yaml)?
+        std.sys.write_text(std.path.join(repo, "creds.json"), json)?
+
+        let r_yaml = bcomp.pack.redact_pack_text(yaml)
+        let r_json = bcomp.pack.redact_pack_text(json)
+        assert(!r_yaml.contains(s1) && !r_yaml.contains(s2) && !r_yaml.contains(s3))
+        assert(r_yaml.contains("password: |-\n  [REDACTED]\n  [REDACTED]\n"))
+        assert(r_yaml.contains("api_key:\n  [REDACTED]\n"))
+        assert(r_yaml.contains("empty_token:\n  null\n"))
+        assert(!r_json.contains(s1) && r_json.contains("\"token\":\n    \"[REDACTED]\""))
+        assert(r_json.contains("\"empty_secret\":\n    \"\""))
+
+        for pass_name in ["cold", "warm"] {
+            let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+                repo: repo.clone(),
+                task: "receipt password token",
+                budget: 4000,
+                cache_dir: cache_dir.clone(),
+                as_json: true,
+            })
+            let jout = bcomp.pack.format_json_result(res)
+            assert(res.ok && res.cache_status == pass_name)
+            assert(!res.capsule.contains(s1) && !res.capsule.contains(s2) && !res.capsule.contains(s3))
+            assert(!jout.contains(s1) && !jout.contains(s2) && !jout.contains(s3))
+        }
+    }
+}
