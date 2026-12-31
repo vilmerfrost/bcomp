@@ -984,12 +984,14 @@ test "pack_qa6_inline_multiline_64k_quoted_and_env_var_placeholders" {
         for _ in 0u64..65536u64 { pad_buf.push_byte(120u8) }
         let pad64k = pad_buf.to_str() ?? ""
 
-        let yaml = "# receipt qa6\ninline_ml:\n  password: first\n    $secret\nlong_quoted:\n  password:\n    \"first\n    ${pad64k}${secret}\"\nenv_ref:\n  password: $$ENV_VAR\n  token: $${API_TOKEN}\ndirty_env:\n  api_key: $$ENV_VAR $trail_sec\n  secret: prefix$$ENV_VAR\n"
-        std.sys.write_text(std.path.join(repo, "qa6.yaml"), yaml)?
+        let md = "# receipt qa6 password token\n\n```yaml\ninline_ml:\n  password: first\n    $secret\nbraced_ml:\n  password: $${ENV_VAR}\n    $secret\nnextline_braced:\n  token:\n    $${ENV_VAR}\n    $secret\nlong_quoted:\n  password:\n    \"first\n    ${pad64k}${secret}\"\nenv_ref:\n  password: $$ENV_VAR\n  token: $${API_TOKEN}\ndirty_env:\n  api_key: $$ENV_VAR $trail_sec\n  secret: prefix$$ENV_VAR\n```\n"
+        std.sys.write_text(std.path.join(repo, "notes.md"), md)?
 
-        let red = bcomp.pack.redact_pack_text(yaml)
-        assert(!red.contains(secret) && !red.contains(trail_sec))
-        assert(red.contains("  password: [REDACTED]\n    [REDACTED]\n"))
+        let red = bcomp.pack.redact_pack_text(md)
+        assert(!red.contains(secret) && !red.contains("mockgreen123") && !red.contains(trail_sec))
+        assert(red.contains("inline_ml:\n  password: [REDACTED]\n    [REDACTED]\n"))
+        assert(red.contains("braced_ml:\n  password: [REDACTED]\n    [REDACTED]\n"))
+        assert(red.contains("nextline_braced:\n  token:\n    [REDACTED]\n    [REDACTED]\n"))
         assert(red.contains("  password:\n    \"[REDACTED]\"\n"))
         assert(red.contains("  password: $$ENV_VAR\n"))
         assert(red.contains("  token: $${API_TOKEN}\n"))
@@ -1006,8 +1008,22 @@ test "pack_qa6_inline_multiline_64k_quoted_and_env_var_placeholders" {
             })
             let jout = bcomp.pack.format_json_result(res)
             assert(res.ok && res.cache_status == pass_name)
-            assert(!res.capsule.contains(secret) && !jout.contains(secret))
+            assert(res.indexed_files >= 1)
+            assert(res.capsule.contains("notes.md") && jout.contains("notes.md"))
+            assert(!res.capsule.contains(secret) && !res.capsule.contains("mockgreen123"))
+            assert(!jout.contains(secret) && !jout.contains("mockgreen123"))
             assert(!res.capsule.contains(trail_sec) && !jout.contains(trail_sec))
+        }
+
+        // Verify binary pack cache (.idx + .det) contains zero raw or lowercased secrets
+        let repos_cache_dir = std.path.join(cache_dir, "repos")
+        let cache_entries = std.sys.Fs.list(repos_cache_dir)?
+        assert(cache_entries.len() >= 2)
+        for i in 0..cache_entries.len() {
+            let entry_path = std.path.join(repos_cache_dir, cache_entries[i].name)
+            let raw_bytes = std.sys.Fs.read(entry_path)?
+            let lossy = std.text.from_utf8_lossy(raw_bytes.view_of())
+            assert(!lossy.contains(secret) && !lossy.contains("mockgreen123") && !lossy.contains(trail_sec))
         }
     }
 }

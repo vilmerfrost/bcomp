@@ -834,6 +834,16 @@ priv fn is_bare_env_var_ref(raw: [u8], start: u64, end: u64) -> bool {
     true
 }
 
+priv fn ends_with_unmatched_brace(raw: [u8], start: u64, end: u64) -> bool {
+    if end <= start || raw[end - 1] != 125u8 { return false }
+    let depth: u64 = 0
+    for k in start..(end - 1) {
+        if raw[k] == 123u8 { depth = depth + 1 }
+        else if raw[k] == 125u8 && depth > 0 { depth = depth - 1 }
+    }
+    depth == 0
+}
+
 priv fn rest_of_line_is_hws(raw: [u8], pos: u64) -> bool {
     let p = tp_skip_hws(raw, pos)
     p >= raw.len() || raw[p] == 10u8 || raw[p] == 13u8
@@ -1244,10 +1254,10 @@ priv fn try_redact_multiline_kv(
     let exact_env_ref = tag_opt.is_none() && is_bare_env_var_ref(raw, val_pos, line_trim_end)
     let exact_harmless = exact_env_ref || is_harmless_kv_literal(raw, val_pos, val_end)
     let lit_end = val_end
-    let had_flow_close = raw[val_end - 1] == 125u8 || raw[val_end - 1] == 41u8
+    let had_flow_close = ends_with_unmatched_brace(raw, val_pos, val_end) || raw[val_end - 1] == 41u8
         || (raw[val_end - 1] == 93u8 && raw[val_pos] != 91u8)
     if !exact_harmless {
-        while lit_end > val_pos && (raw[lit_end - 1] == 125u8 || raw[lit_end - 1] == 44u8
+        while lit_end > val_pos && (ends_with_unmatched_brace(raw, val_pos, lit_end) || raw[lit_end - 1] == 44u8
             || (raw[lit_end - 1] == 93u8 && raw[val_pos] != 91u8))
         {
             if raw[lit_end - 1] == 125u8 || raw[lit_end - 1] == 93u8 { had_flow_close = true }

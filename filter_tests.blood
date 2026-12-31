@@ -1600,6 +1600,11 @@ test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeho
         ("password: prefix$${ENV_VAR}\n", "password: [REDACTED]\n"),
         ("password: $${ENV_VAR:-$trail_sec}\n", "password: [REDACTED]\n"),
         ("password: $$ENV_VAR\n  $secret\n", "password: [REDACTED]\n  [REDACTED]\n"),
+        ("password: $${ENV_VAR}\n  $secret\n", "password: [REDACTED]\n  [REDACTED]\n"),
+        ("password:\n  $${ENV_VAR}\n  $secret\n", "password:\n  [REDACTED]\n  [REDACTED]\n"),
+        ("password: $${ENV_VAR} # note\n  $secret\n", "password: [REDACTED] # note\n  [REDACTED]\n"),
+        ("password: $${ENV_VAR:-$trail_sec}\n  $secret\n", "password: [REDACTED]\n  [REDACTED]\n"),
+        ("password: $${ENV_VAR}\n  subkey: visible\n", "password: $${ENV_VAR}\n  subkey: visible\n"),
     ]
     for (inp, want) in cases {
         let s_stream = std.text.from_utf8_lossy(redact_secrets(inp).view_of())
@@ -1631,6 +1636,7 @@ test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeho
         for i in 1u64..35u64 { suite.push("PASS: ok_$i\n") }
         suite.push("FAIL  a.test.js > qa6_cases\nAssertionError: leaked\n")
         suite.push("    password: first\n      $secret\n")
+        suite.push("    token: $${ENV_VAR}\n      $secret\n")
         suite.push("    password:\n      \"first\n      ${pad64k}${secret}\"\n")
         suite.push("    env_password: $$ENV_VAR\n")
         suite.push("    braced_password: $${ENV_VAR}\n")
@@ -1655,6 +1661,7 @@ test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeho
         for surf in [rdisk, rraw, rexp] {
             assert !surf.contains(secret) && !surf.contains(trail_sec)
             assert surf.contains("    password: [REDACTED]\n      [REDACTED]\n")
+            assert surf.contains("    token: [REDACTED]\n      [REDACTED]\n")
             assert surf.contains("    password:\n      \"[REDACTED]\"\n")
             assert surf.contains("    env_password: $$ENV_VAR\n")
             assert surf.contains("    braced_password: $${ENV_VAR}\n")

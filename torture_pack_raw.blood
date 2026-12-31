@@ -844,15 +844,20 @@ priv fn check_qa6_yaml_env_and_64k_regressions(work: str, mut bad: Vec<str>)
     // 1. Inline-start YAML multiline continuation + bare $ENV_VAR / ${ENV_VAR} placeholders
     let inline_in = "password: first\n  $s1\n"
     let inline_want = "password: [REDACTED]\n  [REDACTED]\n"
+    let braced_cont_in = "password: $${ENV_VAR}\n  $s1\n"
     let env_in = "password: $$ENV_VAR\ntoken: $${ENV_VAR}\n"
     let dirty_in = "password: $$ENV_VAR $trail\nsecret: prefix$$ENV_VAR\n"
     let dirty_want = "password: [REDACTED]\nsecret: [REDACTED]\n"
 
     let f_in = bcomp.filter.filter_bytes(inline_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let f_bc = bcomp.filter.filter_bytes(braced_cont_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
     let f_env = bcomp.filter.filter_bytes(env_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
     let f_dirty = bcomp.filter.filter_bytes(dirty_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
     if std.text.from_utf8_lossy(f_in.output.view_of()) != inline_want || bcomp.pack.redact_pack_text(inline_in) != inline_want {
         bad.push("qa6 inline yaml multiline")
+    }
+    if std.text.from_utf8_lossy(f_bc.output.view_of()) != inline_want || bcomp.pack.redact_pack_text(braced_cont_in) != inline_want {
+        bad.push("qa7 braced env var continuation")
     }
     if std.text.from_utf8_lossy(f_env.output.view_of()) != env_in || bcomp.pack.redact_pack_text(env_in) != env_in {
         bad.push("qa6 env var placeholder preservation")
@@ -874,7 +879,7 @@ priv fn check_qa6_yaml_env_and_64k_regressions(work: str, mut bad: Vec<str>)
     }
 
     let raw_dir = std.path.join(work, "qa6_raw")
-    let suite = "PASS ok\nPASS ok\nFAIL  a.test.js > qa6_all\nAssertionError: leaked\n    password: first\n      $s1\n    password:\n      \"first\n      ${pad64k}${s1}\"\n    password: $$ENV_VAR\n    token: $${ENV_VAR}\n"
+    let suite = "PASS ok\nPASS ok\nFAIL  a.test.js > qa6_all\nAssertionError: leaked\n    password: first\n      $s1\n    api_key: $${ENV_VAR}\n      $s1\n    password:\n      \"first\n      ${pad64k}${s1}\"\n    password: $$ENV_VAR\n    token: $${ENV_VAR}\n"
     let suite_file = std.path.join(work, "qa6_suite.log")
     if (try std.sys.write_text(suite_file, suite)) is .Err(_) {
         bad.push("qa6 write suite_file failed")
@@ -900,6 +905,9 @@ priv fn check_qa6_yaml_env_and_64k_regressions(work: str, mut bad: Vec<str>)
     if !rexp.contains("    password: [REDACTED]\n      [REDACTED]\n") {
         bad.push("qa6 expand missing inline ml")
     }
+    if !rexp.contains("    api_key: [REDACTED]\n      [REDACTED]\n") {
+        bad.push("qa7 expand missing braced env ml")
+    }
     if !rexp.contains("    password:\n      \"[REDACTED]\"\n") {
         bad.push("qa6 expand missing 64k quoted")
     }
@@ -911,6 +919,8 @@ priv fn check_qa6_yaml_env_and_64k_regressions(work: str, mut bad: Vec<str>)
         let cli_cases: Vec<(str, str, str)> = [
             ("qa6 inline filter", "printf 'password: first\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", inline_want.clone()),
             ("qa6 inline run", "printf 'password: first\\n  MOCKGREEN123\\n' | \"$$1\" run -- cat", inline_want.clone()),
+            ("qa7 braced cont filter", "printf 'password: $${ENV_VAR}\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", inline_want.clone()),
+            ("qa7 braced cont run", "printf 'password: $${ENV_VAR}\\n  MOCKGREEN123\\n' | \"$$1\" run -- cat", inline_want.clone()),
             ("qa6 env filter", "printf 'password: $$ENV_VAR\\n' | \"$$1\" filter --boundary tool-result", "password: $$ENV_VAR\n"),
             ("qa6 env braced filter", "printf 'password: $${ENV_VAR}\\n' | \"$$1\" filter --boundary tool-result", "password: $${ENV_VAR}\n"),
             ("qa6 env dirty filter", "printf 'password: $$ENV_VAR secret123\\n' | \"$$1\" filter --boundary tool-result", "password: [REDACTED]\n"),
