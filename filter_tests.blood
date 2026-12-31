@@ -1705,3 +1705,142 @@ test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeho
         assert cdisk.contains("password:\n  \"[REDACTED]\"\n")
     }
 }
+
+test "cold stress 4 multiline env, bicep, markdown headings, yaml block indent, and quoted json env placeholders" {
+    let tail = "exampleTail"
+    let bicep = "demoBicep"
+    let heading = "demoHeading"
+
+    // 1. Multiline quoted `=` env assignments with backslash escapes + single-line $ENV_VAR preservation
+    let ml_env = "PASSWORD=\"first\n$tail\"\nAPI_KEY='line1\n$tail'\nexport SECRET=\"line1\\\"\n$tail\"\nPASSWORD=\"first\\\\\"\nSAFE_NEXT=ok\nPASSWORD=\"$$ENV_VAR\"\nAPI_KEY='$${ENV_VAR}'\nPASSWORD=\"$$ENV_VAR\n$tail\"\n"
+    let ml_want = "PASSWORD=\"[REDACTED]\"\nAPI_KEY='[REDACTED]'\nexport SECRET=\"[REDACTED]\"\nPASSWORD=\"[REDACTED]\"\nSAFE_NEXT=ok\nPASSWORD=\"$$ENV_VAR\"\nAPI_KEY='$${ENV_VAR}'\nPASSWORD=\"[REDACTED]\"\n"
+    assert std.text.from_utf8_lossy(redact_secrets(ml_env).view_of()) == ml_want
+    assert redact_safe_text(ml_env) == ml_want
+
+    // 2. Bicep typed defaults + Markdown heading secrets (preserve harmless & non-secret defaults)
+    let bicep_in = "param password string = '$bicep'\nparam api_key string = \"$bicep\"\nvar token string = '$bicep'\nparam db_password string = '$bicep'\nparam adminPassword string = '$bicep'\nparam location string = 'eastus'\nparam password string = ''\n"
+    let bicep_want = "param password string = '[REDACTED]'\nparam api_key string = \"[REDACTED]\"\nvar token string = '[REDACTED]'\nparam db_password string = '[REDACTED]'\nparam adminPassword string = '[REDACTED]'\nparam location string = 'eastus'\nparam password string = ''\n"
+    assert std.text.from_utf8_lossy(redact_secrets(bicep_in).view_of()) == bicep_want
+    assert redact_safe_text(bicep_in) == bicep_want
+
+    let md_in = "## param password string = '$heading'\n## password: $heading\n# secret = $heading\n## password: $heading extra\n"
+    let md_want = "## param password string = '[REDACTED]'\n## password: [REDACTED]\n# secret = [REDACTED]\n## password: [REDACTED]\n"
+    assert std.text.from_utf8_lossy(redact_secrets(md_in).view_of()) == md_want
+    assert redact_safe_text(md_in) == md_want
+
+    // 3. YAML `|` / `>` block scalar content-indent termination (auto & explicit |2)
+    let yaml_auto = "password: |\n    secret1\n    secret2\n  AssertionError: lost\n Tests  1 failed\n"
+    let yaml_auto_want = "password: |\n    [REDACTED]\n    [REDACTED]\n  AssertionError: lost\n Tests  1 failed\n"
+    assert std.text.from_utf8_lossy(redact_secrets(yaml_auto).view_of()) == yaml_auto_want
+    assert redact_safe_text(yaml_auto) == yaml_auto_want
+
+    let yaml_ind = "  password: |\n    secret1\n  AssertionError: lost\n Tests  1 failed\n"
+    let yaml_ind_want = "  password: |\n    [REDACTED]\n  AssertionError: lost\n Tests  1 failed\n"
+    assert std.text.from_utf8_lossy(redact_secrets(yaml_ind).view_of()) == yaml_ind_want
+    assert redact_safe_text(yaml_ind) == yaml_ind_want
+
+    let yaml_expl = "password: |2\n    secret1\n  secret2\n AssertionError: kept\n"
+    let yaml_expl_want = "password: |2\n    [REDACTED]\n  [REDACTED]\n AssertionError: kept\n"
+    assert std.text.from_utf8_lossy(redact_secrets(yaml_expl).view_of()) == yaml_expl_want
+    assert redact_safe_text(yaml_expl) == yaml_expl_want
+
+    let yaml_fold = "password: >-\n      folded1\n      folded2\n    AssertionError: kept\n"
+    let yaml_fold_want = "password: >-\n      [REDACTED]\n      [REDACTED]\n    AssertionError: kept\n"
+    assert std.text.from_utf8_lossy(redact_secrets(yaml_fold).view_of()) == yaml_fold_want
+    assert redact_safe_text(yaml_fold) == yaml_fold_want
+
+    // 4. Quoted JSON environment-variable placeholders preserved; mixed/multiline still redacted
+    let json_ok = "{\"token\":\"$$ENV_VAR\",\"password\":\"$${ENV_VAR}\"}\n{'token':'$$ENV_VAR','password':'$${ENV_VAR}'}\n"
+    assert std.text.from_utf8_lossy(redact_secrets(json_ok).view_of()) == json_ok
+    assert redact_safe_text(json_ok) == json_ok
+
+    let json_bad = "{\"token\":\"$${ENV_VAR} REAL_SECRET\",\"password\":\"$$ENV_VAR\nREAL_SECRET\"}\n"
+    let json_bad_want = "{\"token\":\"[REDACTED]\",\"password\":\"[REDACTED]\"}\n"
+    assert std.text.from_utf8_lossy(redact_secrets(json_bad).view_of()) == json_bad_want
+    assert redact_safe_text(json_bad) == json_bad_want
+
+    // 5. 256 KiB chunk boundary for `PASSWORD="first\nexampleTail"` across saved 0600 raw log & raw/expand
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs4-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let chk_dir = tmp.join("chk_raw")?
+        let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+        let cbuf = std.bytes.Bytes.with_capacity(320000)
+        let env_head = "PASSWORD=\"first\n"
+        let target = 262144u64 - env_head.len()
+        while cbuf.len() + pad_row.len() <= target { cbuf.push_str(pad_row) }
+        let rem = target - cbuf.len()
+        if rem > 0 { for _ in 1u64..rem { cbuf.push_byte(120u8) }; cbuf.push_byte(10u8) }
+        assert cbuf.len() + env_head.len() == 262144u64
+        cbuf.push_str(env_head)
+        cbuf.push_str("$tail\"\n")
+        for _ in 0u64..20u64 { cbuf.push_str(pad_row) }
+
+        let cres = filter_bytes(cbuf.view_of(), FilterOptions {
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: chk_dir.clone(),
+        })
+        assert cres.compressed && !cres.raw_path.is_empty()
+        let cdisk = std.sys.Fs.read_text(cres.raw_path)?
+        let craw = std.text.from_utf8_lossy((read_raw_capture(cres.raw_path, chk_dir, true) ?? []).view_of())
+        assert !cdisk.contains(tail) && !craw.contains(tail)
+        assert cdisk.contains("PASSWORD=\"[REDACTED]\"\n")
+    }
+}
+
+test "cold stress 4 vitest multi-segment identity, grouped durations, expand trailing context, and contiguous jsx diff" {
+    // (a) & (b) Grouped duration parsing (`1,200ms`, `12,345ms`, `(1,200ms)`) & invalid comma rejection
+    assert strip_trailing_duration("SuiteA > fails 1,200ms") == "SuiteA > fails"
+    assert strip_trailing_duration("SuiteB > fails 12,345ms") == "SuiteB > fails"
+    assert strip_trailing_duration("SuiteC > fails (1,234.5ms)") == "SuiteC > fails"
+    assert strip_trailing_duration("SuiteD > bad 1,2ms") == "SuiteD > bad 1,2ms"
+    assert parse_test_duration_ms(" ✓ slow test 1,200ms") == .Some(1200u64)
+    assert parse_test_duration_ms(" ✓ slower test 12,345ms") == .Some(12345u64)
+    assert parse_test_duration_ms(" ✓ paren (1,200 ms)") == .Some(1200u64)
+    assert parse_test_duration_ms(" ✓ bad 1,2ms").is_none()
+
+    // (a)+(b)+(c)+(d) End-to-end Vitest multi-segment identity, expand F1 trailing context, and contiguous JSX diff
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs4-vitest-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let log = "PASS ok\nPASS ok\n × SuiteA > fails 1,200ms\n × SuiteB > fails 12,345ms\n × deep leaf 1,200ms\n"
+        log.push(" FAIL  src/page.spec.tsx > SuiteA > fails\nTestingLibraryElementError: Unable to find button\n")
+        log.push("const page = (\n  <div>\n-   <button>Save</button>\n+   <button>Cancel</button>\n  </div>\n)\n context\n")
+        log.push(" ❯ node_modules/vitest/a.js:1:1\n ❯ node_modules/vitest/b.js:1:1\n ❯ node_modules/vitest/c.js:1:1\n")
+        log.push(" ❯ src/page.spec.tsx:12:5\n  context_tail\n")
+        log.push(" FAIL  src/page.spec.tsx > SuiteB > fails\nAssertionError: second failure\n")
+        log.push(" FAIL  src/pay.spec.ts > checkout > card > deep leaf\nAssertionError: deep expired\n")
+        log.push("Tests  3 failed\n")
+
+        let res = filter_bytes(std.bytes.of_str(log).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let out = std.text.from_utf8_lossy(res.output.view_of())
+        assert !res.raw_path.is_empty()
+        assert out.contains("[F1] src/page.spec.tsx > SuiteA > fails\n")
+        assert out.contains("[F2] src/page.spec.tsx > SuiteB > fails\n")
+        assert out.contains("[F3] src/pay.spec.ts > checkout > card > deep leaf\n")
+        assert !out.contains("[F4]")
+
+        // Contiguous JSX diff block preserved in original line order before user frame & folded lib frames
+        let jsx_block = "const page = (\n  <div>\n-   <button>Save</button>\n+   <button>Cancel</button>\n  </div>\n)"
+        assert out.contains(jsx_block)
+        let p_jsx = out.find(jsx_block) ?? 999999u64
+        let p_usr = out.find("src/page.spec.tsx:12:5") ?? 999999u64
+        let p_lib = out.find("... (3 library frames)") ?? 999999u64
+        assert p_jsx < p_usr && p_usr < p_lib
+
+        // `expand F1` retains trailing context cleanly
+        let exp1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+        assert exp1.contains(jsx_block)
+        assert exp1.contains(" context\n")
+        assert exp1.contains("  context_tail\n")
+        assert !exp1.contains("second failure")
+    }
+}

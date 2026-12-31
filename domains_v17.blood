@@ -15,12 +15,19 @@ namespace bcomp.filter
 // Vitest / Jest Timing Parser & Slowest-Test Preservation
 // ============================================================================
 
-/// Parse trailing Vitest/Jest duration (`1420ms`, `(850 ms)`, `1.25s`, `(2.3 s)`) into milliseconds.
+/// Parse trailing Vitest/Jest duration (`1420ms`, `1,200ms`, `12,345ms`, `(850 ms)`, `1.25s`, `(2.3 s)`) into milliseconds.
 pub fn parse_test_duration_ms(line: str) -> Option<u64> {
     let t = line.trim()
     if t.is_empty() { return .None }
     let end = t.len()
-    if t.byte(end - 1) == 41u8 { end -= 1 } // trailing ')'
+    let open_delim: u8 = 0u8
+    if t.byte(end - 1) == 41u8 {
+        open_delim = 40u8
+        end -= 1
+    } else if t.byte(end - 1) == 93u8 {
+        open_delim = 91u8
+        end -= 1
+    }
     while end > 0 && is_ascii_space(t.byte(end - 1)) { end -= 1 }
     if end < 2 { return .None }
     let is_ms = end >= 2 && t.byte(end - 2) == 109u8 && t.byte(end - 1) == 115u8
@@ -31,25 +38,48 @@ pub fn parse_test_duration_ms(line: str) -> Option<u64> {
     if num_end == 0 || !is_ascii_digit(t.byte(num_end - 1)) { return .None }
     let num_start = num_end
     let dot_pos = num_end
+    let saw_comma = false
+    let group_digits: u64 = 0
     while num_start > 0 {
         let b = t.byte(num_start - 1)
         if is_ascii_digit(b) {
             num_start -= 1
-        } else if b == 46u8 && dot_pos == num_end {
+            group_digits += 1
+        } else if b == 46u8 && dot_pos == num_end && !saw_comma {
             dot_pos = num_start - 1
+            group_digits = 0
+            num_start -= 1
+        } else if b == 44u8 && group_digits == 3 {
+            saw_comma = true
+            group_digits = 0
             num_start -= 1
         } else {
             break
         }
     }
-    if num_start == num_end { return .None }
+    if num_start == num_end || !is_ascii_digit(t.byte(num_start)) || (saw_comma && (group_digits == 0 || group_digits > 3)) {
+        return .None
+    }
     // Ensure a separator before the number (` `, `(`, `[`, `\t`)
-    if num_start > 0 {
-        let prev = t.byte(num_start - 1)
+    let cut = num_start
+    if open_delim != 0u8 {
+        while cut > 0 && is_ascii_space(t.byte(cut - 1)) { cut -= 1 }
+        if cut == 0 || t.byte(cut - 1) != open_delim { return .None }
+        cut -= 1
+    }
+    if cut > 0 {
+        let prev = t.byte(cut - 1)
         if prev != 32u8 && prev != 40u8 && prev != 91u8 && prev != 9u8 { return .None }
     }
     let whole_end = if dot_pos < num_end { dot_pos } else { num_end }
-    let whole = std.num.parse_u64(t[num_start..whole_end]) ?? 0u64
+    let whole: u64 = 0
+    for k in num_start..whole_end {
+        let b = t.byte(k)
+        if b == 44u8 { continue }
+        let d = (b - 48u8).to_u64()
+        if whole > (std.u64.MAX - d) / 10u64 { return .None }
+        whole = whole * 10u64 + d
+    }
     let frac_ms: u64 = 0
     if dot_pos < num_end && dot_pos + 1 < num_end {
         let frac_s = t[(dot_pos + 1)..num_end]

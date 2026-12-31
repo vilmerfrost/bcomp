@@ -1027,3 +1027,96 @@ test "pack_qa6_inline_multiline_64k_quoted_and_env_var_placeholders" {
         }
     }
 }
+
+test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-cs4-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "cs4_repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let s_bicep = "demoBicep"
+        let s_var = "secretBicepVar"
+        let s_head = "demoHeading"
+        let s_tail = "exampleTail"
+
+        let bicep_src = "param password string = '$s_bicep'\nparam api_key string = \"$s_bicep\"\nvar token string = '$s_var'\nparam location string = 'eastus'\n"
+        let md_src = "## param password string = '$s_head'\n## password: $s_head\n# secret = $s_head\n\nPASSWORD=\"first\n$s_tail\"\n{\"token\":\"$$ENV_VAR\",\"password\":\"$${ENV_VAR}\"}\n"
+        std.sys.write_text(std.path.join(repo, "main.bicep"), bicep_src)?
+        std.sys.write_text(std.path.join(repo, "README.md"), md_src)?
+
+        let forbidden_list: Vec<str> = [s_bicep, "demobicep", s_var, "secretbicepvar", s_head, "demoheading", s_tail, "exampletail"]
+        for pass_name in ["cold", "warm"] {
+            let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+                repo: repo.clone(),
+                task: "password token",
+                budget: 4000,
+                cache_dir: cache_dir.clone(),
+                as_json: true,
+            })
+            let jout = bcomp.pack.format_json_result(res)
+            assert(res.ok && res.cache_status == pass_name)
+            assert(res.capsule.contains("param password string = '[REDACTED]'"))
+            assert(res.capsule.contains("var token string = '[REDACTED]'"))
+            assert(res.capsule.contains("## param password string = '[REDACTED]'"))
+            assert(res.capsule.contains("param location string = 'eastus'"))
+            for forbidden in forbidden_list {
+                assert(!res.capsule.contains(forbidden) && !jout.contains(forbidden))
+            }
+        }
+
+        // Verify binary pack cache (.idx + .det) uses version 9 and holds ZERO plaintext secret markers
+        let repos_cache_dir = std.path.join(cache_dir, "repos")
+        let cache_entries = std.sys.Fs.list(repos_cache_dir)?
+        assert(cache_entries.len() >= 2)
+        let idx_path = ""
+        let det_path = ""
+        for i in 0..cache_entries.len() {
+            let entry_path = std.path.join(repos_cache_dir, cache_entries[i].name)
+            if cache_entries[i].name.ends_with(".idx") { idx_path = entry_path.clone() }
+            if cache_entries[i].name.ends_with(".det") { det_path = entry_path.clone() }
+            let raw_bytes = std.sys.Fs.read(entry_path)?
+            let lossy = std.text.from_utf8_lossy(raw_bytes.view_of())
+            for forbidden in forbidden_list {
+                assert(!lossy.contains(forbidden))
+            }
+        }
+        assert(!idx_path.is_empty() && !det_path.is_empty())
+
+        // Simulate a legacy v8 binary cache containing a leaked plaintext secret: upgrade to v9 MUST invalidate it!
+        let old_idx = std.sys.Fs.read(idx_path)?
+        assert(old_idx.len() >= 8 && old_idx[4] == 9u8 && old_idx[5] == 0u8)
+        old_idx[4] = 8u8 // downgrade header version from 9 to 8
+        std.sys.Fs.write_atomic(idx_path, old_idx.view_of())?
+        let old_det = std.sys.Fs.read(det_path)?
+        let polluted = std.bytes.Bytes.with_capacity(old_det.len() + 32)
+        polluted.push_bytes(old_det.view_of())
+        polluted.push_str("OLD_V8_PLAINTEXT_SECRET")
+        std.sys.Fs.write_atomic(det_path, polluted.view_of())?
+
+        let upgraded = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "password token",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(upgraded.ok && upgraded.cache_status == "cold")
+        assert(!upgraded.capsule.contains("OLD_V8_PLAINTEXT_SECRET"))
+        let fresh_idx = std.sys.Fs.read(idx_path)?
+        let fresh_det = std.sys.Fs.read(det_path)?
+        assert(fresh_idx[4] == 9u8)
+        assert(!std.text.from_utf8_lossy(fresh_det.view_of()).contains("OLD_V8_PLAINTEXT_SECRET"))
+
+        let warm_after = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo,
+            task: "password token",
+            budget: 4000,
+            cache_dir: cache_dir,
+            as_json: true,
+        })
+        assert(warm_after.ok && warm_after.cache_status == "warm")
+    }
+}

@@ -137,6 +137,7 @@ priv fn is_known_type_word(w: str) -> bool {
         || w == "NonNullable" || w == "Nullable"
         || w == "Box" || w == "Arc" || w == "Rc" || w == "Cow"
         || w == "Slice" || w == "Span" || w == "View"
+        || w == "secureString" || w == "secureObject" || w == "array"
 }
 
 priv fn parse_type_suffix_bytes(raw: [u8], start: u64) -> u64 {
@@ -417,6 +418,13 @@ priv fn scan_default_expr_end_bytes(raw: [u8], start: u64) -> Option<u64> {
 
 priv fn is_harmless_default(v: str) -> bool {
     let t = v.trim()
+    if t.len() >= 4
+        && ((t.byte(0) == 34u8 && t.byte(t.len() - 1) == 34u8)
+            || (t.byte(0) == 39u8 && t.byte(t.len() - 1) == 39u8))
+        && is_bare_env_var_ref(t, 1, t.len() - 1)
+    {
+        return true
+    }
     t == "\"\"" || t == "''" || t == "``" || t == "\"\"\"\"\"\"" || t == "''''''"
         || t == "b\"\"" || t == "b''" || t == "r\"\"" || t == "r''"
         || t == "u\"\"" || t == "u''" || t == "f\"\"" || t == "f''"
@@ -530,6 +538,93 @@ pub fn classify_typed_param_at_colon(raw: [u8], key_start: u64, key_end: u64, co
     .NotTypedParam
 }
 
+priv fn preceded_by_decl_keyword(raw: [u8], key_start: u64) -> bool {
+    let id_start = key_start
+    while id_start > 0 && is_ident_byte(raw[id_start - 1]) {
+        id_start = id_start - 1
+    }
+    let p = id_start
+    while p > 0 && tp_is_hws_byte(raw[p - 1]) {
+        p = p - 1
+    }
+    if p == id_start || p == 0 { return false }
+    let kw_end = p
+    while p > 0 && is_ident_byte(raw[p - 1]) {
+        p = p - 1
+    }
+    if p == kw_end { return false }
+    if p > 0 && (raw[p - 1] == 46u8 || raw[p - 1] == 58u8) { return false }
+    let klen = kw_end - p
+    (klen == 5 && slice_starts_with_ascii(raw, p, kw_end, "param"))
+        || (klen == 3 && (slice_starts_with_ascii(raw, p, kw_end, "var")
+            || slice_starts_with_ascii(raw, p, kw_end, "let")))
+        || (klen == 5 && slice_starts_with_ascii(raw, p, kw_end, "const"))
+        || (klen == 6 && slice_starts_with_ascii(raw, p, kw_end, "output"))
+}
+
+priv fn ident_contains_secret_word(raw: [u8], start: u64, end: u64) -> bool {
+    let pos = start
+    while pos < end {
+        if is_secret_start_byte(raw[pos]) {
+            let klen = match_kv_secret_key_len(raw, pos, end)
+            if klen > 0 && pos + klen == end {
+                return true
+            }
+        }
+        pos = pos + 1
+    }
+    false
+}
+
+/// Classify a space-separated typed declaration such as Bicep/Go
+/// `param password string = 'demoBicep'` or `var token string = 'secret'`
+/// (including inside Markdown headings like `## param password string = 'demoHeading'`).
+pub fn classify_space_typed_param(raw: [u8], key_start: u64, key_end: u64) -> TypedParamAction {
+    let n = raw.len()
+    let full_start = key_start
+    while full_start > 0 && is_ident_byte(raw[full_start - 1]) {
+        full_start = full_start - 1
+    }
+    if !preceded_by_decl_keyword(raw, full_start) { return .NotTypedParam }
+    let ws_end = tp_skip_hws(raw, key_end)
+    if ws_end <= key_end || ws_end >= n { return .NotTypedParam }
+
+    let .Some(type_end) = parse_type_expr_bytes(raw, ws_end, 0) else { return .NotTypedParam }
+    let after_hws = tp_skip_hws(raw, type_end)
+    let after_ws = skip_ws_comments_and_cont_bytes(raw, type_end)
+    if after_ws < n && raw[after_ws] == 61u8 {
+        if after_ws + 1 < n && (raw[after_ws + 1] == 61u8 || raw[after_ws + 1] == 62u8) {
+            return .NotTypedParam
+        }
+        let val_start = skip_ws_comments_and_cont_bytes(raw, after_ws + 1)
+        if val_start >= n || tp_starts_with_ascii(raw, val_start, "... (") {
+            return .PreserveUntil { end: after_ws + 1 }
+        }
+        let .Some(val_end) = scan_default_expr_end_bytes(raw, val_start) else { return .NotTypedParam }
+        let val_str = match try std.text.from_utf8_slice(raw[val_start..val_end]) {
+            .Ok(v) => v,
+            .Err(_) => return .RedactDefault { val_start, val_end, safe_val: "[REDACTED]" },
+        }
+        if is_harmless_default(val_str) {
+            return .PreserveUntil { end: val_end }
+        }
+        let ident = match try std.text.from_utf8_slice(raw[full_start..key_end]) {
+            .Ok(id) => id,
+            .Err(_) => "secret",
+        }
+        let safe_val = if ident_contains_secret_word(raw, full_start, key_end) {
+            fallback_redacted_default(val_str)
+        } else {
+            redact_typed_default(ident, val_str)
+        }
+        return .RedactDefault { val_start, val_end, safe_val: move safe_val }
+    }
+    if is_typed_param_terminator_bytes(raw, after_hws) {
+        return .PreserveUntil { end: type_end }
+    }
+    .NotTypedParam
+}
+
 priv fn match_typed_param_bytes(raw: [u8], id_start: u64) -> Option<(u64, str)> {
     let n = raw.len()
     if id_start >= n || !tp_is_ident_start_byte(raw[id_start]) { return .None }
@@ -544,11 +639,20 @@ priv fn match_typed_param_bytes(raw: [u8], id_start: u64) -> Option<(u64, str)> 
         id_end = id_end + 1
     }
     let p = id_end
+    let has_qmark = false
     if p < n && raw[p] == 63u8 {
+        has_qmark = true
         p = p + 1
     }
     p = tp_skip_hws(raw, p)
-    match classify_typed_param_at_colon(raw, id_start, id_end, p) {
+    let action = if p < n && raw[p] == 58u8 {
+        classify_typed_param_at_colon(raw, id_start, id_end, p)
+    } else if !has_qmark && p > id_end {
+        classify_space_typed_param(raw, id_start, id_end)
+    } else {
+        TypedParamAction.NotTypedParam
+    }
+    match action {
         .NotTypedParam => .None,
         .PreserveUntil { end } => {
             match try std.text.from_utf8_slice(raw[id_start..end]) {
@@ -732,20 +836,20 @@ priv fn find_enclosing_html_closing_tag_in_line(
 
 /// Match a YAML block scalar header (`|`, `|-`, `|+`, `>`, `>-`, `>+`, optional 1..9 indent digit
 /// in either order, optional trailing `# comment`) followed by `\r?\n`.
-/// Returns the byte offset immediately after the header line's newline.
-priv fn match_yaml_block_scalar_header(raw: [u8], pos: u64) -> Option<u64> {
+/// Returns `(body_start, explicit_indent)` where `explicit_indent` is `0` when omitted or `1..=9`.
+priv fn match_yaml_block_scalar_header(raw: [u8], pos: u64) -> Option<(u64, u64)> {
     let n = raw.len()
     if pos >= n || (raw[pos] != 124u8 && raw[pos] != 62u8) { return .None }
     let p = pos + 1
     let saw_chomp = false
-    let saw_digit = false
+    let explicit_indent: u64 = 0
     while p < n {
         let ch = raw[p]
         if !saw_chomp && (ch == 45u8 || ch == 43u8) {
             saw_chomp = true
             p = p + 1
-        } else if !saw_digit && ch >= 49u8 && ch <= 57u8 {
-            saw_digit = true
+        } else if explicit_indent == 0 && ch >= 49u8 && ch <= 57u8 {
+            explicit_indent = (ch - 48u8).to_u64()
             p = p + 1
         } else {
             break
@@ -758,7 +862,7 @@ priv fn match_yaml_block_scalar_header(raw: [u8], pos: u64) -> Option<u64> {
         }
     }
     if p < n && raw[p] == 13u8 { p = p + 1 }
-    if p < n && raw[p] == 10u8 { return .Some(p + 1) }
+    if p < n && raw[p] == 10u8 { return .Some((p + 1, explicit_indent)) }
     .None
 }
 
@@ -766,12 +870,14 @@ priv fn redact_yaml_block_scalar_body(
     raw: [u8],
     key_start: u64,
     key_indent: u64,
+    explicit_indent: u64,
     body_start: u64,
     mut out: std.bytes.Bytes,
 ) -> u64 {
     let n = raw.len()
     let cur = body_start
     let committed = body_start
+    let content_indent: u64 = if explicit_indent > 0 { key_indent + explicit_indent } else { 0u64 }
     while cur < n {
         let line_start = cur
         let line_end = cur
@@ -796,6 +902,11 @@ priv fn redact_yaml_block_scalar_body(
             continue
         }
         if col <= key_indent || is_enclosing_html_closing_tag_at(raw, key_start, body_start, content, line_end) {
+            break
+        }
+        if content_indent == 0 {
+            content_indent = col
+        } else if col < content_indent {
             break
         }
         if line_start > committed {
@@ -924,6 +1035,25 @@ priv fn line_has_unclosed_paren_before(raw: [u8], pos: u64) -> bool {
     depth > 0
 }
 
+priv fn skip_md_heading_prefix(raw: [u8], start: u64, lim: u64) -> u64 {
+    let k = start
+    while k < lim && (raw[k] == 32u8 || raw[k] == 9u8) {
+        k = k + 1
+    }
+    let h = k
+    while h < lim && h < k + 6 && raw[h] == 35u8 {
+        h = h + 1
+    }
+    if h > k && h < lim && (raw[h] == 32u8 || raw[h] == 9u8) {
+        let after = h
+        while after < lim && (raw[after] == 32u8 || raw[after] == 9u8) {
+            after = after + 1
+        }
+        return after
+    }
+    k
+}
+
 priv fn is_yaml_line_key(raw: [u8], key_start: u64) -> bool {
     let ls = key_start
     while ls > 0 && raw[ls - 1] != 10u8 {
@@ -941,7 +1071,7 @@ priv fn is_yaml_line_key(raw: [u8], key_start: u64) -> bool {
     if p > ls && (raw[p - 1] == 34u8 || raw[p - 1] == 39u8) {
         p = p - 1
     }
-    let k = ls
+    let k = skip_md_heading_prefix(raw, ls, p)
     while k < p {
         let b = raw[k]
         if b == 32u8 || b == 9u8 {
@@ -1008,6 +1138,47 @@ priv fn has_indented_plain_continuation(
     false
 }
 
+priv fn try_redact_triple_quoted_kv(
+    raw: [u8],
+    key_start: u64,
+    val_pos: u64,
+    run: u64,
+    mut out: std.bytes.Bytes,
+) -> Option<u64> {
+    let n = raw.len()
+    let q = raw[val_pos]
+    if val_pos + 2 >= n || raw[val_pos + 1] != q || raw[val_pos + 2] != q {
+        return .None
+    }
+    let body_start = val_pos + 3
+    let k = body_start
+    while k + 2 < n {
+        let ch = raw[k]
+        if ch == 60u8 && is_enclosing_html_closing_tag_at(raw, key_start, body_start, k, n) {
+            return .None
+        }
+        if ch == 92u8 && k + 1 < n {
+            k = k + 2
+            continue
+        }
+        if ch == q && raw[k + 1] == q && raw[k + 2] == q {
+            let after_val = k + 3
+            if k == body_start || is_exact_redacted_placeholder(raw, body_start, k) {
+                out.push_bytes(raw[run..after_val])
+                return .Some(after_val)
+            }
+            out.push_bytes(raw[run..body_start])
+            out.push_str("[REDACTED]")
+            out.push_byte(q)
+            out.push_byte(q)
+            out.push_byte(q)
+            return .Some(after_val)
+        }
+        k = k + 1
+    }
+    .None
+}
+
 priv fn try_redact_multiline_quoted_kv(
     raw: [u8],
     key_start: u64,
@@ -1019,6 +1190,11 @@ priv fn try_redact_multiline_quoted_kv(
 ) -> Option<u64> {
     let n = raw.len()
     let q = raw[val_pos]
+    if val_pos + 2 < n && raw[val_pos + 1] == q && raw[val_pos + 2] == q {
+        if try_redact_triple_quoted_kv(raw, key_start, val_pos, run, mut out) is .Some(after_tq) {
+            return .Some(after_tq)
+        }
+    }
     let val_start = val_pos + 1
     let p = val_start
     while p < n && raw[p] != 10u8 && raw[p] != 13u8 {
@@ -1038,15 +1214,19 @@ priv fn try_redact_multiline_quoted_kv(
             continue
         }
         if raw[p] == q {
-            if !had_newline {
-                return .None
-            }
             let after_val = p + 1
             if sep == 58u8 {
                 let after_hws = tp_skip_hws(raw, after_val)
                 if after_hws < n && raw[after_hws] == 58u8 {
                     return .None
                 }
+            }
+            if is_bare_env_var_ref(raw, val_start, p) {
+                out.push_bytes(raw[run..after_val])
+                return .Some(after_val)
+            }
+            if !had_newline {
+                return .None
             }
             if p == val_start || is_exact_redacted_placeholder(raw, val_start, p) {
                 out.push_bytes(raw[run..after_val])
@@ -1060,18 +1240,12 @@ priv fn try_redact_multiline_quoted_kv(
         p = p + 1
     }
 
-    // Quote did not close on its opening line: scan indented YAML multiline continuation lines.
-    if sep != 58u8 {
-        if !had_newline { return .None }
-        if p == val_start || is_exact_redacted_placeholder(raw, val_start, p) {
-            out.push_bytes(raw[run..p])
-            return .Some(p)
-        }
-        out.push_bytes(raw[run..val_start])
-        out.push_str("[REDACTED]")
-        return .Some(p)
-    }
-
+    // Quote did not close on its opening line: scan continuation lines.
+    // For `=` assignments (`PASSWORD="first\nexampleTail"`, `API_KEY='line1\nline2'`,
+    // `export SECRET="line1\nline2"`) and JSON/JS objects (`{"password":"$ENV_VAR\nREAL_SECRET"}`),
+    // continuation lines may appear at any indentation (including column 0).
+    // For YAML `:`, continuation lines must stay indented past `key_indent`.
+    let allow_unindented = sep != 58u8 || line_has_unclosed_brace_before(raw, key_start)
     let key_indent = kv_line_indent(raw, key_start)
     let line1_end = p
     let cur = p
@@ -1102,7 +1276,9 @@ priv fn try_redact_multiline_quoted_kv(
             cur = next_cur
             continue
         }
-        if col <= key_indent || is_enclosing_html_closing_tag_at(raw, key_start, val_start, content, line_end) {
+        if (!allow_unindented && col <= key_indent)
+            || is_enclosing_html_closing_tag_at(raw, key_start, val_start, content, line_end)
+        {
             break
         }
         let scan_lim = line_end
@@ -1138,6 +1314,17 @@ priv fn try_redact_multiline_quoted_kv(
         cur = next_cur
     }
 
+    if allow_unindented {
+        if !had_newline { return .None }
+        if line1_end == val_start || is_exact_redacted_placeholder(raw, val_start, line1_end) {
+            out.push_bytes(raw[run..line1_end])
+            return .Some(line1_end)
+        }
+        out.push_bytes(raw[run..val_start])
+        out.push_str("[REDACTED]")
+        return .Some(line1_end)
+    }
+
     if !had_newline && last_end == line1_end {
         if is_exact_redacted_placeholder(raw, val_start, line1_end) {
             out.push_bytes(raw[run..line1_end])
@@ -1171,10 +1358,10 @@ priv fn try_redact_multiline_kv(
         if sep_pos + 1 < n && (raw[sep_pos + 1] == 58u8 || raw[sep_pos + 1] == 61u8) { return .None }
         if sep_pos + 2 < n && raw[sep_pos + 1] == 47u8 && raw[sep_pos + 2] == 47u8 { return .None }
         let sep_end = tp_skip_hws(raw, sep_pos + 1)
-        if match_yaml_block_scalar_header(raw, sep_end) is .Some(body_start) {
+        if match_yaml_block_scalar_header(raw, sep_end) is .Some((body_start, explicit_indent)) {
             let key_indent = kv_line_indent(raw, key_start)
             out.push_bytes(raw[run..body_start])
-            let new_pos = redact_yaml_block_scalar_body(raw, key_start, key_indent, body_start, mut out)
+            let new_pos = redact_yaml_block_scalar_body(raw, key_start, key_indent, explicit_indent, body_start, mut out)
             return .Some(new_pos)
         }
     } else {
@@ -1405,6 +1592,38 @@ priv fn match_multiline_kv_for_pack(
     }
 }
 
+// Work around bsafe 0.4.0 `hide_value` bounds trap when a line has an escaped quote (`\"` / `\'`)
+// after `=`/`:` and a bare closing quote at end-of-line (`close + quote_len(q) > s.len()`).
+priv fn safe_bsafe_redact(s: str) -> str {
+    if !s.contains("\\\"") && !s.contains("\\'") {
+        return bsafe.redact.redact(s)
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n {
+        let start = pos
+        while pos < n && s.byte(pos) != 10u8 {
+            pos = pos + 1
+        }
+        let line_end = pos
+        if pos < n && s.byte(pos) == 10u8 {
+            pos = pos + 1
+        }
+        let line = s[start..line_end]
+        if line.contains("\\\"") || line.contains("\\'") {
+            let red = redact_secrets(std.bytes.of_str(line).view_of())
+            out.push_bytes(red.view_of())
+        } else {
+            out.push_str(bsafe.redact.redact(line))
+        }
+        if line_end < pos {
+            out.push_byte(10u8)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
 priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
     let prefix = "__BCOMP_TP_"
     while s.contains(prefix) {
@@ -1493,9 +1712,9 @@ priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
         i = i + 1
     }
     if slots.is_empty() {
-        return bsafe.redact.redact(s)
+        return safe_bsafe_redact(s)
     }
-    let redacted = bsafe.redact.redact(shielded.to_str() ?? s)
+    let redacted = safe_bsafe_redact(shielded.to_str() ?? s)
     restore_safe_placeholders(redacted, prefix, slots)
 }
 
@@ -1505,7 +1724,7 @@ priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
 /// as well as multiline YAML block scalars and multiline JSON/YAML secret values.
 pub fn redact_safe_text(s: str) -> str {
     if !s.contains(":") && !s.contains("=") {
-        return bsafe.redact.redact(s)
+        return safe_bsafe_redact(s)
     }
     redact_safe_bytes(s, s)
 }

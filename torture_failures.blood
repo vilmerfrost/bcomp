@@ -30,8 +30,8 @@ fn check_capture_paths(work: str, mut bad: Vec<str>) needs { std.sys.Fs, std.sys
     for file in [path.clone(), link.clone(), "$work/other.log"] {
         let st = std.sys.Fs.stat(file)?
         let index = std.bytes.of_str("bcomp1 ${st.len} ${st.modified.ns}\nF1 0 7\n")
-        std.sys.Fs.write("$file.idx", index)?
-        if file == path { std.sys.Fs.write("$path.index", index)? }
+        std.sys.Fs.write_atomic("$file.idx", index)?
+        if file == path { std.sys.Fs.write_atomic("$path.index", index)? }
     }
     if bcomp.filter.expand_failure("F1", path) != .Some(std.bytes.of_str("fixture")) { bad.push("valid capture") }
     for file in [link.clone(), "$work/nested/../bcomp-safe.log", "$work/other.log"] {

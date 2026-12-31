@@ -329,12 +329,14 @@ fn is_passthrough_flag(flag: str) -> bool {
     flag == "--raw" || flag == "--verbatim" || flag == "--exact-context"
 }
 
-fn flag_conflict(sub: str, own_flags: Vec<str>, hint: str) -> Option<str> {
+fn flag_conflict(sub: str, own_flags: Vec<(str, str)>, hint: str) -> Option<str> {
     let first_pass = ""
     let has_force = false
     let has_strip = false
     let has_no_strip = false
-    for f in own_flags {
+    let has_project = false
+    let boundary_pipeline = false
+    for (f, v) in own_flags {
         if is_passthrough_flag(f) {
             if !first_pass.is_empty() && first_pass != f {
                 return .Some("$sub: conflicting flags $first_pass and $f. $hint")
@@ -346,10 +348,20 @@ fn flag_conflict(sub: str, own_flags: Vec<str>, hint: str) -> Option<str> {
             has_strip = true
         } else if f == "--no-strip-ansi" {
             has_no_strip = true
+        } else if f == "--project" {
+            has_project = true
+        } else if f == "--boundary" && v == "pipeline" {
+            boundary_pipeline = true
         }
     }
     if !first_pass.is_empty() && has_force {
         return .Some("$sub: conflicting flags $first_pass and --force-compress. $hint")
+    }
+    if !first_pass.is_empty() && has_project {
+        return .Some("$sub: conflicting flags $first_pass and --project. $hint")
+    }
+    if boundary_pipeline && has_force {
+        return .Some("$sub: conflicting flags --boundary pipeline and --force-compress. $hint")
     }
     if has_strip && has_no_strip {
         return .Some("$sub: conflicting flags --strip-ansi and --no-strip-ansi. $hint")
@@ -372,7 +384,7 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
     for s in specs { for n in s.0 { known.push(n.clone()) } }
     let hint = "Run `bcomp $sub --help`."
     let out: Vec<str> = [sub.clone()]
-    let own_flags: Vec<str> = []
+    let own_flags: Vec<(str, str)> = []
     let seen: Vec<str> = []
     let end = own_args_end(args)
     let i: u64 = 1
@@ -401,7 +413,7 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         let arg = specs[at].1.clone()
         if arg.is_empty() {
             if inline is .Some(_) { return .Err("$sub: $a takes no value. $hint") }
-            own_flags.push(a.clone())
+            own_flags.push((a.clone(), ""))
             out.push(a)
             continue
         }
@@ -419,7 +431,7 @@ fn check_args(args: Vec<str>) -> Result<Vec<str>, str> {
         if value.is_empty() { return .Err("$sub: missing value for $a ($arg). $hint") }
         let number: Option<u64> = try std.num.parse_u64(value)
         if arg == "N" && number.is_none() { return .Err("$sub: $a needs a number, got '$value'. $hint") }
-        own_flags.push(a.clone())
+        own_flags.push((a.clone(), value.clone()))
         out.push(a)
         out.push(value)
     }
@@ -523,7 +535,19 @@ test "contradictory flag pairs are rejected in either order while child flags re
     assert refused(["filter", "--no-strip-ansi", "--strip-ansi"], "conflicting flags --strip-ansi and --no-strip-ansi")
     assert refused(["expand", "F1", "--strip-ansi", "--no-strip-ansi"], "conflicting flags --strip-ansi and --no-strip-ansi")
     assert refused(["expand", "F1", "--no-strip-ansi", "--strip-ansi"], "conflicting flags --strip-ansi and --no-strip-ansi")
-    // Child flags after `--` must never trigger bcomp's own conflict checks
-    assert check_args(["run", "--raw", "--", "tool", "--force-compress", "--no-strip-ansi"]).is_ok()
+    assert refused(["run", "--boundary", "pipeline", "--force-compress", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --force-compress")
+    assert refused(["run", "--force-compress", "--boundary", "pipeline", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --force-compress")
+    assert refused(["run", "--boundary=pipeline", "--force-compress", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --force-compress")
+    assert refused(["run", "--raw", "--project", "id", "--", "echo", "ok"], "conflicting flags --raw and --project")
+    assert refused(["run", "--project", "id", "--raw", "--", "echo", "ok"], "conflicting flags --raw and --project")
+    assert refused(["filter", "--raw", "--project", "id"], "conflicting flags --raw and --project")
+    assert refused(["filter", "--project=id", "--raw"], "conflicting flags --raw and --project")
+    assert refused(["filter", "--verbatim", "--project", "id"], "conflicting flags --verbatim and --project")
+    assert refused(["filter", "--exact-context", "--project", "id"], "conflicting flags --exact-context and --project")
+    // Valid boundary combinations and child flags after `--` must never trigger bcomp's own conflict checks
+    assert check_args(["run", "--boundary", "tool-result", "--force-compress", "--", "echo", "ok"]).is_ok()
+    assert check_args(["run", "--boundary", "auto", "--force-compress", "--", "echo", "ok"]).is_ok()
+    assert check_args(["run", "--raw", "--", "tool", "--force-compress", "--no-strip-ansi", "--project", "id"]).is_ok()
+    assert check_args(["run", "--boundary", "pipeline", "--", "tool", "--force-compress"]).is_ok()
     assert check_args(["run", "--strip-ansi", "--", "tool", "--no-strip-ansi"]).is_ok()
 }

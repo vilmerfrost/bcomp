@@ -37,7 +37,7 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 30 adversarial checks on these promises.
+`./bcomp torture-check --all` runs 30 adversarial checks (`140/140` unit tests via `blood test`) on these promises.
 
 ## Compare reports, reproduce failures and find hotspots
 
@@ -90,7 +90,7 @@ The private `.log.idx` sidecar stores file metadata, IDs and byte ranges measure
 |---|---|
 | `0` | Success, and every `--help`. |
 | `1` | The command could not finish, for example because a file could not be written, or a gate, comparison, repeated command or torture check failed. |
-| `2` | A wrong call: an unknown command or flag, a value flag given twice, or a file or directory that does not exist. Invalid reports and profiles also exit 2. |
+| `2` | A wrong call: an unknown command or flag, conflicting flags (such as `--raw --force-compress`, `--boundary pipeline --force-compress`, or `--raw --project`), a value flag given twice, or a file or directory that does not exist. Invalid reports and profiles also exit 2. |
 | other | `bcomp run` returns the exit code of the command it wrapped. |
 
 `bcomp hook` always exits `0`, so a mistake there can never block an agent. For Claude Code, `PostToolUse` replaces compressed Bash results through `updatedToolOutput`. It keeps stdout and stderr separate and copies `interrupted` and `isImage`. A `Read` with only a limit starts at line 1. An offset alone reads to the end. Neither entry marks the whole file as read.

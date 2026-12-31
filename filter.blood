@@ -4452,6 +4452,26 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
         // 6. Key-value secrets (`password=...`, `secret=...`, `API_KEY=...`, `*_API_KEY=...`, `"password": "..."`)
         //    and typed parameter defaults (`token: str = "SECRET"` -> `token: str = "[REDACTED]"`).
         let kv_boundary = prev_ok || raw[i - 1] == 95u8 // allow `FOO_API_KEY=...` after '_'
+        if !kv_boundary {
+            let klen = match_kv_secret_key_len(raw, i, n)
+            if klen > 0 {
+                let after_key = i + klen
+                match classify_space_typed_param(raw, i, after_key) {
+                    .PreserveUntil { end } => {
+                        i = end
+                        continue
+                    },
+                    .RedactDefault { val_start, val_end, safe_val } => {
+                        out.push_bytes(raw[run..val_start])
+                        out.push_str(safe_val)
+                        i = val_end
+                        run = i
+                        continue
+                    },
+                    .NotTypedParam => {},
+                }
+            }
+        }
         if kv_boundary {
             let klen = match_kv_secret_key_len(raw, i, n)
             if klen > 0 {
@@ -4475,6 +4495,21 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                         || raw[i - 1] == 58u8 || raw[i - 1] == 45u8)
                 if !quoted_key && !prev_blocks_tp && p < n && raw[p] == 58u8 {
                     match classify_typed_param_at_colon(raw, i, after_key, p) {
+                        .PreserveUntil { end } => {
+                            i = end
+                            continue
+                        },
+                        .RedactDefault { val_start, val_end, safe_val } => {
+                            out.push_bytes(raw[run..val_start])
+                            out.push_str(safe_val)
+                            i = val_end
+                            run = i
+                            continue
+                        },
+                        .NotTypedParam => {},
+                    }
+                } else if !quoted_key && !opt_qmark && !prev_blocks_tp && p > after_key {
+                    match classify_space_typed_param(raw, i, after_key) {
                         .PreserveUntil { end } => {
                             i = end
                             continue
@@ -4517,6 +4552,10 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                                 } else {
                                     val_end = val_end + 1
                                 }
+                            }
+                            if val_end < n && raw[val_end] == q && is_bare_env_var_ref(raw, val_start, val_end) {
+                                i = val_end + 1
+                                continue
                             }
                             if val_end > val_start && !is_exact_redacted_placeholder(raw, val_start, val_end) {
                                 out.push_bytes(raw[run..val_start])
@@ -5433,18 +5472,6 @@ priv struct CapturedChildOutput {
     pub pulses_emitted: u64 = 0,
 }
 
-priv fn signal_child_group(pid: u32, number: i32) needs { std.sys.Process, std.sys.ProcSys } {
-    if !(std.os.target() is .Windows || std.os.target() is .Wasm) {
-        let pgid = -(pid.to_i32())
-        if pgid < 0 && std.sys.ProcSys.kill(pgid, number) == 0 {
-            return
-        }
-    }
-    let _ = try {
-        std.sys.Process.kill(pid.to_u64(), number)?
-        true
-    } catch { std.os.Errno { .. } => false }
-}
 // Poll both pipes without blocking signal delivery, even if one is already at EOF.
 priv fn drain_stream(mut child: std.sys.IoChild, stdout: bool, mut open: bool,
     mut cap: BoundedStreamCapture, mut chunk: std.bytes.Bytes, timeout: u64) -> bool {
@@ -5508,7 +5535,18 @@ priv fn spawn_and_drain_bounded(
             let number = std.sys.Signal.number(sig)
             signal = number.to_u8()
             if !exited {
-                signal_child_group(child_pid, number)
+                let sent_group = if !(std.os.target() is .Windows || std.os.target() is .Wasm) {
+                    let pgid = child_pid.to_i32()
+                    pgid > 0 && std.sys.ProcSys.kill(-pgid, number) == 0
+                } else {
+                    false
+                }
+                if !sent_group {
+                    let _ = try {
+                        std.sys.Process.kill(child_pid.to_u64(), number)?
+                        true
+                    } catch { std.os.Errno { .. } => false }
+                }
             }
         }
         if !exited && pulse_secs > 0 {

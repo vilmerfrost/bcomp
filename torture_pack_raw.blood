@@ -942,6 +942,185 @@ priv fn check_qa6_yaml_env_and_64k_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.tasks.Tasks }
+{
+    let tail = "exampleTail"
+    let bicep = "demoBicep"
+    let heading = "demoHeading"
+
+    // 1. Multiline quoted env assignment (`=`) + 256 KiB chunk boundary
+    let env_in = "PASSWORD=\"first\n$tail\"\nAPI_KEY='line1\n$tail'\nexport SECRET=\"line1\n$tail\"\nPASSWORD=\"$$ENV_VAR\"\n"
+    let env_want = "PASSWORD=\"[REDACTED]\"\nAPI_KEY='[REDACTED]'\nexport SECRET=\"[REDACTED]\"\nPASSWORD=\"$$ENV_VAR\"\n"
+    let fe = bcomp.filter.filter_bytes(env_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(fe.output.view_of()) != env_want || bcomp.pack.redact_pack_text(env_in) != env_want {
+        bad.push("cs4 multiline quoted env")
+    }
+    let chk_dir = std.path.join(work, "cs4_chk_raw")
+    let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+    let cbuf = std.bytes.Bytes.with_capacity(320000)
+    let env_hdr = "PASSWORD=\"first\n"
+    let t1 = 262144u64 - env_hdr.len()
+    while cbuf.len() + pad_row.len() <= t1 { cbuf.push_str(pad_row) }
+    let r1 = t1 - cbuf.len()
+    if r1 > 0 { for _ in 1u64..r1 { cbuf.push_byte(120u8) }; cbuf.push_byte(10u8) }
+    cbuf.push_str(env_hdr)
+    cbuf.push_str("$tail\"\n")
+    for _ in 0u64..16u64 { cbuf.push_str(pad_row) }
+    let cres = bcomp.filter.filter_bytes(cbuf.view_of(), bcomp.filter.FilterOptions {
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: chk_dir,
+    })
+    let cdisk = if cres.raw_path.is_empty() { "" } else { std.sys.Fs.read_text(cres.raw_path) ?? "" }
+    if cdisk.contains(tail) || !cdisk.contains("PASSWORD=\"[REDACTED]\"\n") {
+        bad.push("cs4 256KiB chunk boundary multiline env")
+    }
+
+    // 2. Bicep typed defaults + Markdown heading secrets + cold/warm pack binary cache & v8 invalidation
+    let p_repo = std.path.join(work, "cs4_pack_repo")
+    let p_cache = std.path.join(work, "cs4_pack_cache")
+    let _ = try { std.sys.Fs.make_dir_all(p_repo)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try {
+        std.sys.write_text(std.path.join(p_repo, "main.bicep"), "param password string = '$bicep'\nvar token string = '$bicep'\n")?
+        std.sys.write_text(std.path.join(p_repo, "README.md"), "## param password string = '$heading'\n## password: $heading\n# secret = $heading\n")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    for pass_name in ["cold", "warm"] {
+        let pres = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: p_repo.clone(),
+            task: "password token",
+            budget: 4000,
+            cache_dir: p_cache.clone(),
+            as_json: true,
+        })
+        let pj = bcomp.pack.format_json_result(pres)
+        if !pres.ok || pres.cache_status != pass_name || pres.capsule.contains(bicep) || pres.capsule.contains(heading)
+            || pj.contains(bicep) || pj.contains(heading)
+        {
+            bad.push("cs4 pack $pass_name bicep/md redaction")
+        }
+    }
+    let repos_dir = std.path.join(p_cache, "repos")
+    if (try std.sys.Fs.list(repos_dir)) is .Ok(entries) {
+        let idx_f = ""
+        for e in entries {
+            let fp = std.path.join(repos_dir, e.name)
+            if e.name.ends_with(".idx") { idx_f = fp.clone() }
+            if (try std.sys.Fs.read(fp)) is .Ok(raw_b) {
+                let s = std.text.from_utf8_lossy(raw_b.view_of())
+                if s.contains(bicep) || s.contains("demobicep") || s.contains(heading) || s.contains("demoheading") {
+                    bad.push("cs4 binary cache leaked plaintext")
+                }
+            }
+        }
+        if !idx_f.is_empty() {
+            if (try std.sys.Fs.read(idx_f)) is .Ok(ib) {
+                if ib.len() >= 8 && ib[4] == 9u8 {
+                    ib[4] = 8u8
+                    let _ = try { std.sys.Fs.write_atomic(idx_f, ib.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    let up = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+                        repo: p_repo.clone(),
+                        task: "password token",
+                        budget: 4000,
+                        cache_dir: p_cache.clone(),
+                        as_json: true,
+                    })
+                    if !up.ok || up.cache_status != "cold" {
+                        bad.push("cs4 v8 cache invalidation")
+                    }
+                } else {
+                    bad.push("cs4 pack cache version != 9")
+                }
+            }
+        }
+    }
+
+    // 3. YAML block scalar content-indent termination
+    let y_in = "password: |\n    secret1\n    secret2\n  AssertionError: lost\n Tests  1 failed\n"
+    let y_want = "password: |\n    [REDACTED]\n    [REDACTED]\n  AssertionError: lost\n Tests  1 failed\n"
+    let fy = bcomp.filter.filter_bytes(y_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(fy.output.view_of()) != y_want || bcomp.pack.redact_pack_text(y_in) != y_want {
+        bad.push("cs4 yaml block scalar indent stop")
+    }
+
+    // 4. Quoted JSON env-var placeholder preservation
+    let j_ok = "{\"token\":\"$$ENV_VAR\",\"password\":\"$${ENV_VAR}\"}\n"
+    let j_bad = "{\"token\":\"$${ENV_VAR} REAL_SECRET\"}\n"
+    let fj_ok = bcomp.filter.filter_bytes(j_ok, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let fj_bad = bcomp.filter.filter_bytes(j_bad, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(fj_ok.output.view_of()) != j_ok || bcomp.pack.redact_pack_text(j_ok) != j_ok {
+        bad.push("cs4 quoted json env placeholder")
+    }
+    if std.text.from_utf8_lossy(fj_bad.output.view_of()) != "{\"token\":\"[REDACTED]\"}\n" {
+        bad.push("cs4 quoted json mixed secret")
+    }
+
+    // 5. Vitest multi-segment identity, grouped duration `1,200ms`, expand trailing context, contiguous JSX diff
+    let v_dir = std.path.join(work, "cs4_vitest_raw")
+    let jsx_blk = "const page = (\n  <div>\n-   <button>Save</button>\n+   <button>Cancel</button>\n  </div>\n)"
+    let v_log = "PASS ok\nPASS ok\n × SuiteA > fails 1,200ms\n × SuiteB > fails 12,345ms\n FAIL  src/a.spec.tsx > SuiteA > fails\nTestingLibraryElementError: Unable to find button\n${jsx_blk}\n context\n ❯ node_modules/vitest/a.js:1:1\n ❯ node_modules/vitest/b.js:1:1\n ❯ node_modules/vitest/c.js:1:1\n ❯ src/a.spec.tsx:10:5\n  trailing_ctx\n FAIL  src/a.spec.tsx > SuiteB > fails\nAssertionError: B\nTests  2 failed\n"
+    let vres = bcomp.filter.filter_bytes(std.bytes.of_str(v_log).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: v_dir,
+    })
+    let vout = std.text.from_utf8_lossy(vres.output.view_of())
+    let vexp1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", vres.raw_path) ?? []).view_of())
+    if !vout.contains("[F1] src/a.spec.tsx > SuiteA > fails\n") || !vout.contains("[F2] src/a.spec.tsx > SuiteB > fails\n")
+        || vout.contains("[F3]") || !vout.contains(jsx_blk)
+        || !vexp1.contains(" context\n") || !vexp1.contains("  trailing_ctx\n")
+    {
+        bad.push("cs4 vitest multi-seg/1,200ms/expand/jsx")
+    }
+
+    // 6. Live CLI checks for Stress #4 repros + new conflicting flags (`exit 2`)
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let cli_cases: Vec<(str, str, str)> = [
+            ("cs4 env filter", "printf 'PASSWORD=\"first\\nexampleTail\"\\n' | \"$$1\" filter --boundary tool-result", "PASSWORD=\"[REDACTED]\"\n"),
+            ("cs4 bicep filter", "printf \"param password string = 'demoBicep'\\n\" | \"$$1\" filter --boundary tool-result", "param password string = '[REDACTED]'\n"),
+            ("cs4 md heading filter", "printf \"## param password string = 'demoHeading'\\n\" | \"$$1\" filter --boundary tool-result", "## param password string = '[REDACTED]'\n"),
+            ("cs4 yaml indent filter", "printf 'password: |\\n    secret1\\n    secret2\\n  AssertionError: lost\\n Tests  1 failed\\n' | \"$$1\" filter --boundary tool-result", y_want.clone()),
+            ("cs4 json env filter", "printf '{\"token\":\"$$ENV_VAR\",\"password\":\"$${ENV_VAR}\"}\\n' | \"$$1\" filter --boundary tool-result", j_ok.clone()),
+        ]
+        for (label, script, want) in cli_cases {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout != want {
+                    bad.push("cli $label: code=$code out='${po.stdout}'")
+                }
+            } else {
+                bad.push("cli $label spawn failed")
+            }
+        }
+        let conflict_cases: Vec<(str, Vec<str>, str)> = [
+            ("pipeline+force", ["run", "--boundary", "pipeline", "--force-compress", "--", "echo", "ok"], "--force-compress"),
+            ("force+pipeline", ["run", "--force-compress", "--boundary", "pipeline", "--", "echo", "ok"], "--boundary pipeline"),
+            ("run raw+project", ["run", "--raw", "--project", "id", "--", "echo", "ok"], "--project"),
+            ("filter raw+project", ["filter", "--raw", "--project", "id"], "--project"),
+        ]
+        for (label, argv, want_err) in conflict_cases {
+            let cmd = std.sys.command(self_bin)
+            cmd.args = argv.clone()
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 2 || !po.stderr.contains("conflicting flags") || !po.stderr.contains(want_err) {
+                    bad.push("cli conflict $label: code=$code err='${po.stderr}'")
+                }
+            } else {
+                bad.push("cli conflict $label spawn failed")
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -956,6 +1135,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_utf8_comments_and_concat_redaction(work, mut bad)
     check_cold_stress_3_regressions(work, mut bad)
     check_qa6_yaml_env_and_64k_regressions(work, mut bad)
+    check_cold_stress_4_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

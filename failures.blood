@@ -68,8 +68,8 @@ fn rerun_for(name: str, script: str) -> str {
     "vitest run -t ${shell_arg(name)}"
 }
 
-/// Strip trailing test duration annotations (` 3ms`, ` 120ms`, ` 1.5s`, ` 12.34ms`, ` 3 ms`,
-/// ` (3ms)`, ` (1.5 s)`, ` [3ms]`) so Vitest/Jest summary rows deduplicate against detailed FAIL blocks.
+/// Strip trailing test duration annotations (` 3ms`, ` 1,200ms`, ` 12,345ms`, ` 1.5s`, ` 12.34ms`,
+/// ` 3 ms`, ` (3ms)`, ` (1,200ms)`, ` (1.5 s)`, ` [3ms]`) so Vitest/Jest summary rows deduplicate against detailed FAIL blocks.
 fn strip_trailing_duration(s: str) -> str {
     let t = s.trim()
     if t.is_empty() { return "" }
@@ -92,18 +92,28 @@ fn strip_trailing_duration(s: str) -> str {
     if num_end == 0 || !is_ascii_digit(t.byte(num_end - 1)) { return t }
     let num_start = num_end
     let saw_dot = false
+    let saw_comma = false
+    let group_digits: u64 = 0
     while num_start > 0 {
         let b = t.byte(num_start - 1)
         if is_ascii_digit(b) {
             num_start -= 1
-        } else if b == 46u8 && !saw_dot && num_start < num_end {
+            group_digits += 1
+        } else if b == 46u8 && !saw_dot && !saw_comma && num_start < num_end {
             saw_dot = true
+            group_digits = 0
+            num_start -= 1
+        } else if b == 44u8 && group_digits == 3 {
+            saw_comma = true
+            group_digits = 0
             num_start -= 1
         } else {
             break
         }
     }
-    if num_start == num_end || !is_ascii_digit(t.byte(num_start)) { return t }
+    if num_start == num_end || !is_ascii_digit(t.byte(num_start)) || (saw_comma && (group_digits == 0 || group_digits > 3)) {
+        return t
+    }
     let cut = num_start
     if open_delim != 0u8 {
         while cut > 0 && is_ascii_space(t.byte(cut - 1)) { cut -= 1 }
@@ -185,19 +195,39 @@ fn match_vitest_fail_target(scan: FailureScan, name: str) -> Option<u64> {
     if (try scan.progress_raw.get(name)) is .Ok(i) && scan.progress_only[i] {
         return .Some(i)
     }
-    if name.contains(" > ") {
-        let at = name.find(" > ") ?? 0u64
-        let short = name[at + 3..name.len()].trim()
-        if !short.is_empty() {
-            if (try scan.names.get(short)) is .Ok(i) && scan.rows[i].name == short && scan.progress_only[i] {
-                return .Some(i)
-            }
-            if (try scan.progress_raw.get(short)) is .Ok(i) && scan.progress_only[i] {
-                return .Some(i)
+    let pos: u64 = 0
+    while pos < name.len() {
+        let rest = name[pos..name.len()]
+        let .Ok(rel) = (try rest.find(" > ")) else { break }
+        let next = pos + rel + 3
+        if next < name.len() {
+            let suffix = name[next..name.len()].trim()
+            if !suffix.is_empty() {
+                if (try scan.names.get(suffix)) is .Ok(i) && scan.rows[i].name == suffix && scan.progress_only[i] {
+                    return .Some(i)
+                }
+                if (try scan.progress_raw.get(suffix)) is .Ok(i) && scan.progress_only[i] {
+                    return .Some(i)
+                }
             }
         }
+        pos = next
     }
     .None
+}
+
+fn find_unique_vitest_suffix_row(scan: FailureScan, suffix: str) -> Option<u64> {
+    if suffix.is_empty() { return .None }
+    let needle = " > $suffix"
+    let found: Option<u64> = .None
+    for i in 0u64..scan.rows.len() {
+        if scan.progress_only[i] { continue }
+        if scan.rows[i].name.ends_with(needle) {
+            if found.is_some() { return .None }
+            found = .Some(i)
+        }
+    }
+    found
 }
 
 // Pytest may print three headings for one test: a verbose progress row,
@@ -267,7 +297,10 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     if t.is_empty() { return }
     if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
         || t.starts_with("##[endgroup]") || t.starts_with("Post job cleanup")
-        || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Test Suites:") || t.starts_with("===") {
+        || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Test Suites:")
+        || t.starts_with("Duration ") || t.starts_with("Start at ") || t.starts_with("Snapshots:")
+        || t.starts_with("Time:") || t.starts_with("Ran all test suites")
+        || t.starts_with("⎯") || t.starts_with("===") {
         scan.current = .None
         return
     }
@@ -320,6 +353,18 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
                 start_test(mut scan, raw_name, t, start, end)
                 return
             }
+            if !scan.names.contains(name) {
+                if find_unique_vitest_suffix_row(scan, raw_name) is .Some(i) {
+                    scan.current = .Some(i)
+                    scan.capture = false
+                    return
+                }
+                if raw_name != name && find_unique_vitest_suffix_row(scan, name) is .Some(i) {
+                    scan.current = .Some(i)
+                    scan.capture = false
+                    return
+                }
+            }
             let prev_len = scan.rows.len()
             start_test(mut scan, name, t, start, end)
             if scan.current is .Some(i) {
@@ -352,9 +397,13 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     }
     if frame && scan.rows[i].frame.is_empty() { scan.rows[i].frame = t.clone() }
     if diff && !scan.rows[i].diff.contains(t) { scan.rows[i].diff.push(t.clone()) }
+    let t_bytes = trimmed_bytes(t)
     if assertion || frame || diff || t.starts_with("Traceback") || t.starts_with("at ") || t.starts_with("File \"")
         || t.starts_with("exit ") || t.starts_with("Process completed with exit code") || t.starts_with("^")
-        || (payload.starts_with("    ") && !t.contains(" | ")) || (t.contains(" | ") && !t.contains("LOG:")) {
+        || t.starts_with("\\ No newline")
+        || is_jsx_block_end_bytes(t_bytes) || is_html_dom_bytes(t_bytes)
+        || ((payload.starts_with(" ") || payload.starts_with("\t")) && !t.contains(" | ") && !t.contains("LOG:"))
+        || (t.contains(" | ") && !t.contains("LOG:")) {
         if scan.capture { scan.ranges[i] = (scan.ranges[i].0, end) }
     }
 }
@@ -389,6 +438,9 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
             .Inner => {
                 if scan.dom_start.is_some() && scan.dom_pending_lines < DOM_MAX_INNER_GAP {
                     scan.dom_pending_lines += 1
+                    if scan.current is .Some(ci) && scan.capture && !trimmed_bytes(raw).is_empty() {
+                        scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
+                    }
                     continue
                 }
                 finish_dom_range(mut scan)
@@ -446,7 +498,7 @@ fn write_index(path: str, scan: FailureScan) -> bool needs { std.sys.Fs } {
             let (a, b) = scan.dom_ranges[i]
             index.push("D${i + 1} $a $b\n")
         }
-        std.sys.Fs.write("$path.idx", std.bytes.of_str(index))?
+        std.sys.Fs.write_atomic("$path.idx", std.bytes.of_str(index))?
         true
     } catch { std.sys.IoError { .. } => false }
 }

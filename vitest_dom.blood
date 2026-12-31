@@ -701,10 +701,16 @@ priv fn consume_unified_diff_at(block: Vec<str>, start: u64, mut dst: Vec<str>) 
     if consumed { i } else { start }
 }
 
+priv fn flush_pending_ctx(mut pending: Vec<str>, mut dst: Vec<str>) {
+    for l in pending { dst.push(l.clone()) }
+    pending.clear()
+}
+
 /// Reorder a single Vitest/Vue/Testing-Library failure block so that:
 /// 1. Failing test heading
 /// 2. Error class & headline (`TestingLibraryElementError`, `AssertionError`, `TypeError`, `Unable to find ...`)
-/// 3. `Expected` / `Received` / `Actual` / diff lines (including atomic unified diff hunks and small unfolded HTML diffs)
+/// 3. `Expected` / `Received` / `Actual` / diff lines (including atomic unified diff hunks, small unfolded HTML diffs,
+///    and contiguous multiline JSX / expression context like `const page = (\n  <div>`)
 /// 4. First user-code stack frames (`src/...`, `tests/...`) + attached code excerpts
 /// always surface BEFORE folded DOM dump markers and library frames.
 priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
@@ -714,6 +720,7 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
     let diffs: Vec<str> = []
     let user_frames: Vec<str> = []
     let dom_and_rest: Vec<str> = []
+    let pending_ctx: Vec<str> = []
     let lib_run: Vec<str> = []
     let trailing_sep: Vec<str> = []
 
@@ -727,34 +734,40 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             continue
         }
         if is_dom_fold_marker(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             dom_and_rest.push(line.clone())
             i += 1
             continue
         }
         if is_vitest_block_separator(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             trailing_sep.push(line.clone())
             i += 1
             continue
         }
         if is_vitest_failure_heading(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             headings.push(line.clone())
             i += 1
             continue
         }
         if is_vitest_error_headline(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             errors.push(line.clone())
             i += 1
             // Attach 1-2 immediate plain-text explanation lines (e.g. Testing Library hints)
-            // while never pulling DOM markers, diffs, frames, or headers.
+            // while never pulling DOM markers, JSX/code context, diffs, frames, or headers.
             let extra: u64 = 0
             while i < n && extra < 2 {
                 let nt = block[i].trim()
                 if nt.is_empty() { break }
                 if is_dom_fold_marker(nt) || is_html_dom_line(block[i])
+                    || is_jsx_source_context_bytes(trimmed_bytes(nt))
+                    || is_jsx_block_end_bytes(trimmed_bytes(nt))
                     || is_unified_diff_block_start(block, i)
                     || is_vitest_failure_heading(nt) || is_vitest_error_headline(nt)
                     || is_vitest_diff_or_expect_line(nt) || is_js_user_frame(nt)
@@ -768,6 +781,7 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             continue
         }
         if is_unified_diff_block_start(block, i) {
+            flush_pending_ctx(mut pending_ctx, mut diffs)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             let next_i = consume_unified_diff_at(block, i, mut diffs)
             if next_i > i {
@@ -776,10 +790,11 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             }
         }
         if is_vitest_diff_or_expect_line(t) {
+            flush_pending_ctx(mut pending_ctx, mut diffs)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             diffs.push(line.clone())
             i += 1
-            // Attach immediate indented value / small unfolded HTML snippet belonging to Expected/Received,
+            // Attach immediate indented value / small unfolded HTML or JSX snippet belonging to Expected/Received,
             // preserving internal blank lines inside small HTML snippets or multi-line diffs.
             while i < n {
                 if is_unified_diff_block_start(block, i) {
@@ -804,9 +819,11 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
                         || is_testing_library_dom_header(next_t) {
                         break
                     }
+                    let next_tb = trimmed_bytes(next_l)
                     if is_unified_diff_block_start(block, k) || is_vitest_diff_or_expect_line(next_t)
                         || next_l.starts_with(" ") || next_l.starts_with("\t")
-                        || is_html_dom_line(next_l) || is_dom_closing_bracket_bytes(trimmed_bytes(next_l)) {
+                        || is_html_dom_line(next_l) || is_dom_closing_bracket_bytes(next_tb)
+                        || is_jsx_source_context_bytes(next_tb) || is_jsx_block_end_bytes(next_tb) {
                         for b in i..k { diffs.push(block[b].clone()) }
                         i = k
                         continue
@@ -824,8 +841,10 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
                     i += 1
                     continue
                 }
+                let ntb = trimmed_bytes(nl)
                 if nl.starts_with(" ") || nl.starts_with("\t") || is_html_dom_line(nl)
-                    || is_dom_closing_bracket_bytes(trimmed_bytes(nl)) {
+                    || is_dom_closing_bracket_bytes(ntb)
+                    || is_jsx_source_context_bytes(ntb) || is_jsx_block_end_bytes(ntb) {
                     diffs.push(nl.clone())
                     i += 1
                 } else {
@@ -835,6 +854,7 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             continue
         }
         if is_js_user_frame(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             user_frames.push(line.clone())
             i += 1
@@ -845,14 +865,21 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             continue
         }
         if is_js_library_frame(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
             lib_run.push(line.clone())
             i += 1
             continue
         }
         flush_js_lib_frames(mut lib_run, mut dom_and_rest)
-        dom_and_rest.push(line.clone())
+        if is_stream_label_line(t) || is_testing_library_dom_header(t) {
+            flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
+            dom_and_rest.push(line.clone())
+        } else {
+            pending_ctx.push(line.clone())
+        }
         i += 1
     }
+    flush_pending_ctx(mut pending_ctx, mut dom_and_rest)
     flush_js_lib_frames(mut lib_run, mut dom_and_rest)
 
     let out: Vec<str> = []
