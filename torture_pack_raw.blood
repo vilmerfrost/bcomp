@@ -1443,6 +1443,90 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_7_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys }
+{
+    // 1 & 2. Vitest 5.0.3 nested ` > ` rerun preservation + suite tree heading `❯ Mobile (1)` excluded from `frame`.
+    let vit_dir = std.path.join(work, "cs7_vitest")
+    let vit_log = " ❯ ui.test.js (2 tests | 2 failed) 5ms\n   ❯ Cart (2)\n     ❯ Desktop (1)\n       × renders 2ms\n     ❯ Mobile (1)\n       × renders 1ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  ui.test.js > Cart > Desktop > renders\nAssertionError: expected 'desktop' to be 'ok'\n ❯ ui.test.js:2:77\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯\n\n FAIL  ui.test.js > Cart > Mobile > renders\nAssertionError: expected 'mobile' to be 'ok'\n ❯ ui.test.js:3:75\n\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n"
+    let ci_vit = bcomp.filter.ci_report(std.bytes.of_str(vit_log).view_of(), true, vit_dir) ?? ""
+    if !ci_vit.contains("\"id\":\"F1\",\"name\":\"ui.test.js > Cart > Desktop > renders\",\"assertion\":\"AssertionError: expected 'desktop' to be 'ok'\",\"frame\":\"❯ ui.test.js:2:77\",\"diff\":[],\"rerun\":\"vitest run ui.test.js -t 'Cart > Desktop > renders'\"")
+        || !ci_vit.contains("\"id\":\"F2\",\"name\":\"ui.test.js > Cart > Mobile > renders\",\"assertion\":\"AssertionError: expected 'mobile' to be 'ok'\",\"frame\":\"❯ ui.test.js:3:75\",\"diff\":[],\"rerun\":\"vitest run ui.test.js -t 'Cart > Mobile > renders'\"")
+        || ci_vit.contains("❯ Mobile (1)")
+    {
+        bad.push("cs7 vitest nested rerun or tree frame")
+    }
+
+    // 3. Python `unittest -v` (`ERROR:` + `FAIL:`): accurate `python3 -m unittest <dotted>` rerun & exception assertion.
+    let u_dir = std.path.join(work, "cs7_unittest")
+    let u_log = "test_x (u.Store.test_x) ... FAIL\ntest_y (u.Store.test_y) ... ERROR\n\n======================================================================\nERROR: test_y (u.Store.test_y)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 6, in test_y\n    raise ValueError(\"StoreC\")\nValueError: StoreC\n\n======================================================================\nFAIL: test_x (u.Store.test_x)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 4, in test_x\n    self.assertEqual(1, 2)\nAssertionError: 1 != 2\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1, errors=1)\n"
+    let ci_u = bcomp.filter.ci_report(std.bytes.of_str(u_log).view_of(), true, u_dir) ?? ""
+    if !ci_u.contains("\"id\":\"F1\",\"name\":\"test_y (u.Store.test_y)\",\"assertion\":\"ValueError: StoreC\"")
+        || !ci_u.contains("\"rerun\":\"python3 -m unittest u.Store.test_y\"")
+        || !ci_u.contains("\"id\":\"F2\",\"name\":\"test_x (u.Store.test_x)\",\"assertion\":\"AssertionError: 1 != 2\"")
+        || !ci_u.contains("\"rerun\":\"python3 -m unittest u.Store.test_x\"")
+        || ci_u.contains("vitest") || ci_u.contains("btest pytest")
+    {
+        bad.push("cs7 unittest rerun or assertion")
+    }
+
+    // Live-verify emitted `python3 -m unittest <dotted>` commands against real python3 if present.
+    let u_live = std.path.join(work, "cs7_u_live")
+    let _ = try { std.sys.Fs.make_dir_all(u_live)?; true } catch { std.sys.IoError { .. } => false }
+    let u_py = std.path.join(u_live, "u.py")
+    let u_src = "import unittest\nclass Store(unittest.TestCase):\n    def test_x(self):\n        self.assertEqual(1, 2)\n    def test_y(self):\n        raise ValueError('StoreC')\n"
+    if (try { std.sys.write_text(u_py, u_src)?; true } catch { std.sys.IoError { .. } => false }) {
+        let probe = std.sys.command("python3")
+        probe.args = ["--version"]
+        probe.timeout_ns = 5000000000
+        if (try std.sys.Process.run_status(probe)) is .Ok(po) && bcomp.filter.exit_status_to_code(po.status) == 0 {
+            for target in ["u.Store.test_y", "u.Store.test_x"] {
+                let cmd = std.sys.command("/bin/sh")
+                cmd.args = ["-c", "BTEST_OFF=1 python3 -m unittest \"$$1\"", "_", target.clone()]
+                cmd.cwd = u_live.clone()
+                cmd.timeout_ns = 10000000000
+                if (try std.sys.Process.run_status(cmd)) is .Ok(ro) {
+                    let code = bcomp.filter.exit_status_to_code(ro.status)
+                    if code != 1 || !ro.stderr.contains("Ran 1 test") {
+                        bad.push("cs7 live unittest $target code=$code")
+                    }
+                } else {
+                    bad.push("cs7 live unittest $target spawn failed")
+                }
+            }
+        }
+    }
+
+    // 4. Pytest `FAILED` + `ERROR at teardown of test_both` on the same nodeid stay two distinct entries (`F1`, `F2`).
+    let pb_dir = std.path.join(work, "cs7_pytest_both")
+    let pb_log = "phase.py::test_both FAILED                                               [100%]\nphase.py::test_both ERROR                                                [100%]\n==================================== ERRORS ====================================\n________________________ ERROR at teardown of test_both ________________________\n>       raise RuntimeError(\"CLEANUP_BROKEN\")\nE       RuntimeError: CLEANUP_BROKEN\nphase.py:5: RuntimeError\n=================================== FAILURES ===================================\n__________________________________ test_both ___________________________________\n>       assert \"red\" == \"blue\"\nE       AssertionError: assert 'red' == 'blue'\nphase.py:7: AssertionError\nFAILED phase.py::test_both - AssertionError: assert 'red' == 'blue'\nERROR phase.py::test_both - RuntimeError: CLEANUP_BROKEN\n1 failed, 1 error in 0.01s\n"
+    let ci_pb = bcomp.filter.ci_report(std.bytes.of_str(pb_log).view_of(), true, pb_dir) ?? ""
+    let pbe1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", pb_dir, true) ?? []).view_of())
+    let pbe2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", pb_dir, true) ?? []).view_of())
+    if !ci_pb.contains("\"id\":\"F1\",\"name\":\"phase.py::test_both\",\"assertion\":\"E       AssertionError: assert 'red' == 'blue'\"")
+        || !ci_pb.contains("\"id\":\"F2\",\"name\":\"phase.py::test_both\",\"assertion\":\"E       RuntimeError: CLEANUP_BROKEN\"")
+        || ci_pb.contains("\"F3\"")
+        || !pbe1.contains("AssertionError") || pbe1.contains("CLEANUP_BROKEN")
+        || !pbe2.contains("CLEANUP_BROKEN") || pbe2.contains("AssertionError")
+        || bcomp.filter.expand_failure_opts("F3", "", pb_dir, true).is_some()
+    {
+        bad.push("cs7 pytest failed+teardown error collapse")
+    }
+
+    // Also verify `pytest -q` (no progress lines) preserves both phases and deduplicates identical repeats.
+    let pq_dir = std.path.join(work, "cs7_pytest_q_both")
+    let pq_log = "___ ERROR at teardown of test_both ___\nE   RuntimeError: CLEANUP_BROKEN\n___ test_both ___\nE   AssertionError: assert 'red' == 'blue'\nFAILED phase.py::test_both - AssertionError: assert 'red' == 'blue'\nERROR phase.py::test_both - RuntimeError: CLEANUP_BROKEN\n"
+    let ci_pq = bcomp.filter.ci_report(std.bytes.of_str("${pq_log}${pq_log}").view_of(), true, pq_dir) ?? ""
+    let pqe1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", pq_dir, true) ?? []).view_of())
+    let pqe2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", pq_dir, true) ?? []).view_of())
+    if !ci_pq.contains("CLEANUP_BROKEN") || !ci_pq.contains("AssertionError") || ci_pq.contains("\"F3\"")
+        || !pqe1.contains("CLEANUP_BROKEN") || !pqe2.contains("AssertionError")
+        || bcomp.filter.expand_failure_opts("F3", "", pq_dir, true).is_some()
+    {
+        bad.push("cs7 pytest -q dual phase or repeat dedup")
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1460,6 +1544,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_4_regressions(work, mut bad)
     check_cold_stress_5_regressions(work, mut bad)
     check_cold_stress_6_regressions(work, mut bad)
+    check_cold_stress_7_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

@@ -16,6 +16,7 @@ struct IndexedFailure {
 enum RunnerKind {
     Unknown,
     Pytest,
+    Unittest,
     Jest,
     Vitest,
     Shell,
@@ -114,8 +115,15 @@ priv fn is_pytest_error_heading(heading: str) -> bool {
     strip_pytest_error_prefix(trimmed) != trimmed
 }
 
+priv fn has_pytest_progress_status(t: str, status: str) -> bool {
+    if t.ends_with(status) { return true }
+    let .Ok(at) = (try t.find(status)) else { return false }
+    let after = t[(at + status.len())..t.len()].trim()
+    after.starts_with("[") && after.ends_with("]")
+}
+
 priv fn is_pytest_error_line(t: str) -> bool {
-    t.starts_with("ERROR ") || t.ends_with(" ERROR") || t.contains(" ERROR [")
+    t.starts_with("ERROR ") || has_pytest_progress_status(t, " ERROR")
 }
 
 fn is_js_test_file(file: str) -> bool {
@@ -128,7 +136,95 @@ priv fn is_js_failure_name(name: str) -> bool {
     !file.contains(".py") && !file.contains("::") && is_js_test_file(file)
 }
 
+priv fn is_py_ident_segment(s: str) -> bool {
+    if s.is_empty() { return false }
+    let first = s.byte(0)
+    let ok_first = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !ok_first { return false }
+    for i in 1u64..s.len() {
+        if !is_ident_byte(s.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn is_py_dotted_path(s: str, require_dot: bool) -> bool {
+    if s.is_empty() { return false }
+    let dots: u64 = 0
+    let seg_start: u64 = 0
+    for i in 0u64..s.len() {
+        if s.byte(i) == 46u8 {
+            if !is_py_ident_segment(s[seg_start..i]) { return false }
+            dots += 1
+            seg_start = i + 1
+        }
+    }
+    if !is_py_ident_segment(s[seg_start..s.len()]) { return false }
+    !require_dot || dots > 0
+}
+
+/// Extract the dotted unittest target from a Python `unittest` failure/error header body
+/// (`test_y (u.Store.test_y)`, `test_x (u.Store.test_x) (i=0)`, `setUpClass (u.Store)`,
+/// or `test_x (u.Store.test_x) trailing description`). Returns `""` if not a unittest header.
+priv fn unittest_target_from_body(body: str) -> str {
+    let t = body.trim()
+    let .Ok(open) = (try t.find(" (")) else { return "" }
+    if open == 0 { return "" }
+    let head = t[0..open].trim()
+    if !is_py_dotted_path(head, false) { return "" }
+    let after_open = open + 2
+    let rest = t[after_open..t.len()]
+    let .Ok(rel_close) = (try rest.find(")")) else { return "" }
+    let inside = rest[0..rel_close].trim()
+    if inside.is_empty() { return "" }
+    let after_close = after_open + rel_close + 1
+    if after_close < t.len() && !is_ascii_space(t.byte(after_close)) {
+        return ""
+    }
+    let is_fixture_hook = head == "setUpModule" || head == "tearDownModule"
+        || head == "setUpClass" || head == "tearDownClass"
+    if !is_py_dotted_path(inside, !is_fixture_hook) { return "" }
+    inside.clone()
+}
+
+priv fn is_exception_assertion_line(t: str) -> bool {
+    if t.is_empty() { return false }
+    let colon = t.find(":") ?? t.len()
+    if colon == 0 { return false }
+    let head = t[0..colon]
+    if !is_py_dotted_path(head, false) { return false }
+    let last_dot: u64 = 0
+    let has_dot = false
+    for i in 0u64..head.len() {
+        if head.byte(i) == 46u8 {
+            last_dot = i
+            has_dot = true
+        }
+    }
+    let cls = if has_dot { head[(last_dot + 1)..head.len()] } else { head }
+    if cls.is_empty() { return false }
+    let first = cls.byte(0)
+    if first < 65u8 || first > 90u8 { return false }
+    let has_colon = colon < t.len()
+    if !has_colon && (cls == "Error" || cls == "Exception" || cls == "Failure") {
+        return false
+    }
+    cls.ends_with("Error") || cls.ends_with("Exception") || cls.ends_with("Failure")
+        || cls.ends_with("Interrupt") || cls == "SystemExit" || cls == "GeneratorExit"
+        || cls == "StopIteration" || cls == "StopAsyncIteration"
+}
+
+priv fn pytest_name_key(name: str, is_error: bool) -> str {
+    if is_error { "pytest:ERROR:$name" } else { "pytest:FAILED:$name" }
+}
+
 fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
+    if runner is .Unittest {
+        let target = unittest_target_from_body(name)
+        if !target.is_empty() {
+            return "python3 -m unittest ${shell_arg(target)}"
+        }
+        return "python3 -m unittest ${shell_arg(name)}"
+    }
     if runner is .Pytest {
         if name.contains(".py") || name.contains("::") { return "btest pytest ${shell_arg(name)}" }
         let target = strip_pytest_error_prefix(name)
@@ -146,7 +242,11 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
     let file = before(name, " > ")
     if is_js_test_file(file) {
         let title = if name.len() > file.len() + 3 { name[file.len() + 3..name.len()].trim() } else { "" }
-        let clean_title = title.replace(" > ", " ").replace(" › ", " ")
+        let clean_title = if runner is .Jest {
+            title.replace(" > ", " ").replace(" › ", " ")
+        } else {
+            title.replace(" › ", " > ")
+        }
         let target = if clean_title.is_empty() { "" } else { " -t ${shell_arg(clean_title)}" }
         return if runner is .Jest {
             "jest ${shell_arg(file)}$target"
@@ -159,7 +259,7 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         return "jest -t ${shell_arg(clean)}"
     }
     if runner is .Vitest {
-        let clean = name.replace(" > ", " ").replace(" › ", " ")
+        let clean = name.replace(" › ", " > ")
         return "vitest run -t ${shell_arg(clean)}"
     }
     if !script.is_empty() && !script.starts_with("-") { return "bash ${shell_arg(script)}" }
@@ -230,13 +330,20 @@ fn failure_title_parts(t: str) -> (str, str, bool) {
         if title.contains("Captured ") { return ("", "", false) }
         return (title.clone(), title, false)
     }
-    if t.contains("::") && (t.ends_with(" FAILED") || t.contains(" FAILED [")) {
+    if t.contains("::") && has_pytest_progress_status(t, " FAILED") {
         let name = before(t, " FAILED")
         return (name.clone(), name, false)
     }
-    if t.contains(".py::") && (t.ends_with(" ERROR") || t.contains(" ERROR [")) {
+    if t.contains(".py::") && has_pytest_progress_status(t, " ERROR") {
         let name = before(t, " ERROR")
         return (name.clone(), name, false)
+    }
+    if t.starts_with("ERROR: ") {
+        let body = t[7..t.len()].trim()
+        if !unittest_target_from_body(body).is_empty() {
+            return (body.clone(), body, false)
+        }
+        return ("", "", false)
     }
     for prefix in ["--- FAIL:", "FAIL:", "FAIL ", "FAIL\t", "FAILED ", "ERROR tests/", "ERROR ", "LIVE-FAIL ", "● ", "× ", "✕ ", "✗ ", "✖ ", "not ok "] {
         if t.starts_with(prefix) {
@@ -266,12 +373,50 @@ fn failure_title_parts(t: str) -> (str, str, bool) {
     ("", "", false)
 }
 
+priv fn has_file_line_location(s: str) -> bool {
+    if has_file_line_col_pattern(s) { return true }
+    let n = s.len()
+    if n < 4 { return false }
+    for i in 1u64..n {
+        if s.byte(i) != 58u8 || i + 1 >= n || !is_ascii_digit(s.byte(i + 1)) { continue }
+        let prev = s.byte(i - 1)
+        if !is_ident_byte(prev) && prev != 45u8 { continue }
+        let j = i + 1
+        while j < n && is_ascii_digit(s.byte(j)) { j += 1 }
+        if j < n {
+            let after = s.byte(j)
+            if after != 58u8 && after != 41u8 && after != 93u8 && after != 44u8 && !is_ascii_space(after) {
+                continue
+            }
+        }
+        let k = i
+        while k > 0 && (is_ident_byte(s.byte(k - 1)) || s.byte(k - 1) == 45u8) { k -= 1 }
+        if k == 0 || k == i || s.byte(k - 1) != 46u8 { continue }
+        let ext_first = s.byte(k)
+        let is_alpha = (ext_first >= 65u8 && ext_first <= 90u8) || (ext_first >= 97u8 && ext_first <= 122u8)
+        if !is_alpha || i - k > 12 || k < 2 { continue }
+        let before_dot = s.byte(k - 2)
+        if !is_ident_byte(before_dot) && before_dot != 45u8 && before_dot != 46u8 { continue }
+        let token_start = k - 1
+        while token_start > 0 {
+            let b = s.byte(token_start - 1)
+            if is_ascii_space(b) || b == 40u8 || b == 91u8 || b == 34u8 || b == 39u8 { break }
+            token_start -= 1
+        }
+        let tok = s[token_start..i]
+        if tok.contains("://") && !tok.starts_with("file://") { continue }
+        return true
+    }
+    false
+}
+
 fn project_frame(t: str) -> bool {
     if is_library_frame(t) || t.contains("node_modules/") || t.contains("node:internal")
         || t.contains("/site-packages/") || t.contains("/dist-packages/") || t.contains("/.venv/") { return false }
-    is_frame_head(t) || has_file_line_col_pattern(t) || t.starts_with("❯ ")
-        || t.contains(".py:") || t.contains(".sh:") || t.contains(".ts:") || t.contains(".js:")
-        || t.contains(".tsx:") || t.contains(".jsx:") || t.contains(".vue:")
+    if t.starts_with("❯ ") {
+        return has_file_line_location(t)
+    }
+    is_frame_head(t) || has_file_line_location(t)
 }
 
 fn diff_row(t: str) -> bool {
@@ -410,7 +555,7 @@ fn mark_job_jest(mut scan: FailureScan) {
 priv fn mark_suite_vitest(mut scan: FailureScan) {
     let start = if scan.job_row_start < scan.suite_row_start { scan.job_row_start } else { scan.suite_row_start }
     for i in start..scan.rows.len() {
-        if scan.row_runner[i] is .Pytest { continue }
+        if scan.row_runner[i] is .Pytest || scan.row_runner[i] is .Unittest { continue }
         let name = scan.rows[i].name
         if !is_js_failure_name(name) { continue }
         if (scan.row_runner[i] is .Unknown) || (i >= scan.suite_row_start && scan.row_runner[i] is .Jest) {
@@ -418,6 +563,21 @@ priv fn mark_suite_vitest(mut scan: FailureScan) {
             scan.rows[i].rerun = rerun_for(name, scan.script, .Vitest)
         }
     }
+}
+
+priv fn start_unittest_failure(mut scan: FailureScan, name: str, is_error: bool, start: u64, end: u64) {
+    let key = if is_error { "unittest:ERROR:$name" } else { "unittest:FAIL:$name" }
+    if (try scan.names.get(key)) is .Ok(i) {
+        scan.row_runner[i] = .Unittest
+        scan.rows[i].rerun = rerun_for(scan.rows[i].name, scan.script, .Unittest)
+        scan.current = .Some(i)
+        scan.capture = false
+        return
+    }
+    let i = push_failure_row(mut scan, name, start, end, .Unittest, false, "", false, "", false)
+    scan.names.insert(key, i)
+    scan.current = .Some(i)
+    scan.capture = true
 }
 
 priv fn reset_js_suite_state(mut scan: FailureScan) {
@@ -524,8 +684,9 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64, ru
     if name.contains("::") && !(runner is .Jest) && !(runner is .Vitest) {
         let is_summary = t.starts_with("FAILED ") || t.starts_with("ERROR ")
         let is_error = is_pytest_error_line(t)
+        let name_key = pytest_name_key(name, is_error)
         let qual = pytest_nodeid_qual(name)
-        if (try scan.names.get(name)) is .Ok(i) {
+        if (try scan.names.get(name_key)) is .Ok(i) {
             let target = i
             if is_summary && !qual.is_empty() {
                 let dup_idx: Option<u64> = .None
@@ -555,7 +716,7 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64, ru
                     scan.rows[i].name = name.clone()
                     scan.row_runner[i] = .Pytest
                     scan.rows[i].rerun = rerun_for(name, scan.script, .Pytest)
-                    scan.names.insert(name.clone(), i)
+                    scan.names.insert(name_key.clone(), i)
                     scan.current = .Some(i)
                     scan.capture = false
                     if is_summary && (try t.find(" - ")) is .Ok(at) && scan.rows[i].assertion.is_empty() {
@@ -568,7 +729,7 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64, ru
         let needs = if !is_summary { qual } else { "" }
         let needs_err = if !is_summary { is_error } else { false }
         let i = push_failure_row(mut scan, name, start, end, .Pytest, false, "", false, needs, needs_err)
-        scan.names.insert(name.clone(), i)
+        scan.names.insert(name_key.clone(), i)
         scan.current = .Some(i)
         scan.capture = true
         if is_summary && (try t.find(" - ")) is .Ok(at) && scan.rows[i].assertion.is_empty() {
@@ -801,6 +962,10 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
             scan.capture = true
             return
         }
+        if (t.starts_with("ERROR: ") || t.starts_with("FAIL: ")) && !unittest_target_from_body(name).is_empty() {
+            start_unittest_failure(mut scan, name, t.starts_with("ERROR: "), start, end)
+            return
+        }
         let row_runner = if t.starts_with("FAIL ") && name.contains(" > ") {
             RunnerKind.Vitest
         } else {
@@ -867,6 +1032,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     let assertion = t.starts_with("E ") || fold_at(t, 0, "assert ") || t.contains("AssertionError")
         || t.contains("TestingLibraryElementError") || t.starts_with("Unable to find ")
         || t.starts_with("Error:") || t.starts_with("error:") || t.starts_with("TypeError:")
+        || is_exception_assertion_line(t)
         || fold_at(t, 0, "assertion failed") || t.starts_with("ERROR:") || t.starts_with("expect(")
     if scan.pending_suite.is_some() && (assertion || diff_row(t) || project_frame(t)) { finish_suite(mut scan) }
     if scan.current.is_none() && (assertion || t.starts_with("FATAL:") || t.starts_with("panic:") || t.starts_with("error[")) {
@@ -874,7 +1040,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         start_failure(mut scan, title, start, end, .Unknown)
     }
     let .Some(i) = scan.current else { return }
-    if t.starts_with("❯ ") && !(scan.row_runner[i] is .Pytest) {
+    if t.starts_with("❯ ") && !(scan.row_runner[i] is .Pytest) && !(scan.row_runner[i] is .Unittest) {
         let name = scan.rows[i].name
         if is_js_failure_name(name) || scan.row_runner[i] is .Unknown {
             if !(scan.row_runner[i] is .Vitest) {
@@ -887,6 +1053,10 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
             if i >= scan.suite_row_start {
                 mark_suite_vitest(mut scan)
             }
+        }
+        if scan.progress_only[i] && !has_file_line_location(t) {
+            scan.current = .None
+            return
         }
     }
     let frame = project_frame(t)

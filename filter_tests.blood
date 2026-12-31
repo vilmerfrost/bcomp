@@ -2330,3 +2330,150 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         assert !rep3.failures[1].rerun.contains("pytest")
     }
 }
+
+test "vitest rerun preserves > separators and rejects suite tree headings as frames" {
+    assert has_file_line_location("❯ ui.test.js:2:77")
+    assert has_file_line_location("❯ src/a.ts:12:5")
+    assert has_file_line_location("❯ src/a.ts:12")
+    assert has_file_line_location("❯ fn (src/a.ts:12:5)")
+    assert has_file_line_location("phase.py:5: RuntimeError")
+    assert has_file_line_location("src/cart.py:9")
+    assert !has_file_line_location("❯ Mobile (1)")
+    assert !has_file_line_location("❯ Cart (2)")
+    assert !has_file_line_location("❯ ui.test.js (2 tests | 2 failed) 5ms")
+    assert !has_file_line_location("❯ v1.2:3")
+    assert !has_file_line_location("❯ https://example.com:8080")
+    assert !project_frame("❯ Mobile (1)")
+    assert project_frame("❯ ui.test.js:2:77")
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress7-vitest-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let vitest_log = " ❯ ui.test.js (2 tests | 2 failed) 5ms\n   ❯ Cart (2)\n     ❯ Desktop (1)\n       × renders 2ms\n     ❯ Mobile (1)\n       × renders 1ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  ui.test.js > Cart > Desktop > renders\nAssertionError: expected 'desktop' to be 'ok'\n ❯ ui.test.js:2:77\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯\n\n FAIL  ui.test.js > Cart > Mobile > renders\nAssertionError: expected 'mobile' to be 'ok'\n ❯ ui.test.js:3:75\n\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n"
+        let d1 = tmp.join("d1")?
+        let rep = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vitest_log).view_of(), true, d1) ?? "")?
+        assert rep.failures.len() == 2
+        assert rep.failures[0].id == "F1"
+        assert rep.failures[0].name == "ui.test.js > Cart > Desktop > renders"
+        assert rep.failures[0].frame == "❯ ui.test.js:2:77"
+        assert rep.failures[0].rerun == "vitest run ui.test.js -t 'Cart > Desktop > renders'"
+        assert rep.failures[1].id == "F2"
+        assert rep.failures[1].name == "ui.test.js > Cart > Mobile > renders"
+        assert rep.failures[1].frame == "❯ ui.test.js:3:75"
+        assert rep.failures[1].rerun == "vitest run ui.test.js -t 'Cart > Mobile > renders'"
+
+        // Jest nested describe still normalizes ` › ` to spaces.
+        let jest_log = " FAIL  cart.test.js\n  ● Cart › Desktop › renders\n    Error: mismatch\nTest Suites: 1 failed, 1 total\n"
+        let d2 = tmp.join("d2")?
+        let rep_j = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d2) ?? "")?
+        assert rep_j.failures.len() == 1
+        assert rep_j.failures[0].rerun == "jest cart.test.js -t 'Cart Desktop renders'"
+    }
+}
+
+test "python unittest ERROR and FAIL blocks emit unittest reruns and exception assertions" {
+    assert unittest_target_from_body("test_y (u.Store.test_y)") == "u.Store.test_y"
+    assert unittest_target_from_body("test_x (u.Store.test_x) (i=0)") == "u.Store.test_x"
+    assert unittest_target_from_body("test_x (u.Store.test_x) trailing doc") == "u.Store.test_x"
+    assert unittest_target_from_body("setUpClass (u.Store)") == "u.Store"
+    assert unittest_target_from_body("setUpModule (u)") == "u"
+    assert unittest_target_from_body("failed (timeout)") == ""
+    assert unittest_target_from_body("refresh") == ""
+    assert unittest_target_from_body("token=fixture-value") == ""
+
+    assert is_exception_assertion_line("ValueError: StoreC")
+    assert is_exception_assertion_line("RuntimeError: CLEANUP_BROKEN")
+    assert is_exception_assertion_line("AssertionError: 1 != 2")
+    assert is_exception_assertion_line("AssertionError")
+    assert is_exception_assertion_line("urllib.error.HTTPError: 404")
+    assert is_exception_assertion_line("SystemExit: 1")
+    assert !is_exception_assertion_line("ERROR: test_y (u.Store.test_y)")
+    assert !is_exception_assertion_line("DeprecationWarning: old api")
+    assert !is_exception_assertion_line("Error")
+    assert !is_exception_assertion_line("Failure")
+    assert !is_exception_assertion_line("raise ValueError(\"StoreC\")")
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress7-unittest-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let u_log = "test_x (u.Store.test_x) ... FAIL\ntest_y (u.Store.test_y) ... ERROR\n\n======================================================================\nERROR: test_y (u.Store.test_y)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 6, in test_y\n    raise ValueError(\"StoreC\")\nValueError: StoreC\n\n======================================================================\nFAIL: test_x (u.Store.test_x) checks equality\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 4, in test_x\n    self.assertEqual(1, 2)\nAssertionError: 1 != 2\n\n----------------------------------------------------------------------\nRan 2 tests in 0.000s\n\nFAILED (failures=1, errors=1)\n"
+        let d1 = tmp.join("d1")?
+        let rep = std.json.decode<CiReport>(ci_report(std.bytes.of_str(u_log).view_of(), true, d1) ?? "")?
+        assert rep.failures.len() == 2
+        assert rep.failures[0].id == "F1"
+        assert rep.failures[0].assertion == "ValueError: StoreC"
+        assert rep.failures[0].frame == "File \"u.py\", line 6, in test_y"
+        assert rep.failures[0].rerun == "python3 -m unittest u.Store.test_y"
+        assert rep.failures[1].id == "F2"
+        assert rep.failures[1].assertion == "AssertionError: 1 != 2"
+        assert rep.failures[1].frame == "File \"u.py\", line 4, in test_x"
+        assert rep.failures[1].rerun == "python3 -m unittest u.Store.test_x"
+
+        // Module path containing `.test.` still uses python3 -m unittest (never vitest),
+        // and same-test FAIL + ERROR stay separate while duplicate ERROR deduplicates.
+        let dual_u = "======================================================================\nFAIL: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 10, in test_a\n    self.assertEqual(1, 2)\nAssertionError: 1 != 2\n======================================================================\nERROR: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 15, in tearDown\n    raise RuntimeError(\"TEARDOWN\")\nRuntimeError: TEARDOWN\n======================================================================\nERROR: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 15, in tearDown\n    raise RuntimeError(\"TEARDOWN\")\nRuntimeError: TEARDOWN\nRan 1 test in 0.001s\nFAILED (failures=1, errors=1)\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(dual_u).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].assertion == "AssertionError: 1 != 2"
+        assert rep2.failures[0].rerun == "python3 -m unittest pkg.test.store.TestStore.test_a"
+        assert rep2.failures[1].assertion == "RuntimeError: TEARDOWN"
+        assert rep2.failures[1].rerun == "python3 -m unittest pkg.test.store.TestStore.test_a"
+    }
+}
+
+test "pytest FAILED and ERROR at teardown on the same test stay distinct while identical repeats deduplicate" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress7-pytest-both-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Real `pytest -q phase.py` shape (`ERRORS` section then `FAILURES` section, then both summary lines)
+        let pq_log = "FE                                                                       [100%]\n==================================== ERRORS ====================================\n________________________ ERROR at teardown of test_both ________________________\n\n    @pytest.fixture\n    def cleanup():\n        yield\n>       raise RuntimeError(\"CLEANUP_BROKEN\")\nE       RuntimeError: CLEANUP_BROKEN\n\nphase.py:5: RuntimeError\n=================================== FAILURES ===================================\n__________________________________ test_both ___________________________________\n\ncleanup = None\n\n    def test_both(cleanup):\n>       assert \"red\" == \"blue\"\nE       AssertionError: assert 'red' == 'blue'\n\nphase.py:7: AssertionError\n=========================== short test summary info ============================\nFAILED phase.py::test_both - AssertionError: assert 'red' == 'blue'\nERROR phase.py::test_both - RuntimeError: CLEANUP_BROKEN\n1 failed, 1 error in 0.01s\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(pq_log).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 2
+        assert rep1.failures[0].id == "F1"
+        assert rep1.failures[0].name == "phase.py::test_both"
+        assert rep1.failures[0].assertion == "E       RuntimeError: CLEANUP_BROKEN"
+        assert rep1.failures[0].frame == "phase.py:5: RuntimeError"
+        assert rep1.failures[0].rerun == "btest pytest phase.py::test_both"
+        assert rep1.failures[1].id == "F2"
+        assert rep1.failures[1].name == "phase.py::test_both"
+        assert rep1.failures[1].assertion == "E       AssertionError: assert 'red' == 'blue'"
+        assert rep1.failures[1].frame == "phase.py:7: AssertionError"
+        assert rep1.failures[1].rerun == "btest pytest phase.py::test_both"
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d1, true) ?? []).view_of())
+        let e2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d1, true) ?? []).view_of())
+        assert e1.contains("CLEANUP_BROKEN") && !e1.contains("AssertionError")
+        assert e2.contains("AssertionError") && !e2.contains("CLEANUP_BROKEN")
+        assert expand_failure_opts("F3", "", d1, true).is_none()
+
+        // 2. Real `pytest -v phase.py` shape with right-aligned `[100%]` (`F1` call failure, `F2` teardown error)
+        let pv_log = "phase.py::test_both FAILED                                               [100%]\nphase.py::test_both ERROR                                                [100%]\n==================================== ERRORS ====================================\n________________________ ERROR at teardown of test_both ________________________\nE       RuntimeError: CLEANUP_BROKEN\nphase.py:5: RuntimeError\n=================================== FAILURES ===================================\n__________________________________ test_both ___________________________________\nE       AssertionError: assert 'red' == 'blue'\nphase.py:7: AssertionError\nFAILED phase.py::test_both - AssertionError: assert 'red' == 'blue'\nERROR phase.py::test_both - RuntimeError: CLEANUP_BROKEN\n1 failed, 1 error in 0.01s\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(pv_log).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].assertion == "E       AssertionError: assert 'red' == 'blue'"
+        assert rep2.failures[1].assertion == "E       RuntimeError: CLEANUP_BROKEN"
+        let v1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d2, true) ?? []).view_of())
+        let v2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d2, true) ?? []).view_of())
+        assert v1.contains("AssertionError") && !v1.contains("CLEANUP_BROKEN")
+        assert v2.contains("CLEANUP_BROKEN") && !v2.contains("AssertionError")
+
+        // 3. Repeated identical `ERROR a.py::test_x` deduplicates to 1, and repeated dual-phase deduplicates to 2.
+        let rep_err = "___ ERROR at teardown of test_x ___\nE   RuntimeError: boom\nERROR a.py::test_x\n___ ERROR at teardown of test_x ___\nE   RuntimeError: boom\nERROR a.py::test_x\n"
+        let d3 = tmp.join("d3")?
+        let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(rep_err).view_of(), true, d3) ?? "")?
+        assert rep3.failures.len() == 1
+        assert rep3.failures[0].name == "a.py::test_x"
+        assert rep3.failures[0].assertion == "E   RuntimeError: boom"
+
+        let rep_dual = "${pq_log}${pq_log}"
+        let d4 = tmp.join("d4")?
+        let rep4 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(rep_dual).view_of(), true, d4) ?? "")?
+        assert rep4.failures.len() == 2
+        assert expand_failure_opts("F3", "", d4, true).is_none()
+    }
+}
