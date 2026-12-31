@@ -95,58 +95,187 @@ priv fn is_dom_hard_stop_bytes(t: [u8]) -> bool {
         || begins(t, "exit code") || begins(t, "exit status")
 }
 
-priv fn is_diff_exit_bytes(t: [u8]) -> bool {
-    if is_testing_library_dom_header_bytes(t) { return true }
-    if passed_row(t) || skipped_row(t) { return true }
-    begins(t, "FAIL") || begins(t, "Tests ") || begins(t, "Tests:") || begins(t, "Test Files")
-        || begins(t, "Test Suites") || begins(t, "Snapshots:") || begins(t, "Duration ")
-        || begins(t, "Start at ") || begins(t, "❯ ") || begins(t, "at ") || begins(t, "File \"")
-        || begins(t, "___") || begins(t, "===") || begins(t, "⎯")
-        || begins(t, "● ") || begins(t, "× ") || begins(t, "✗ ") || begins(t, "✖ ")
-        || begins(t, "TestingLibraryElementError") || begins(t, "AssertionError")
-        || begins(t, "TypeError:") || begins(t, "ReferenceError:") || begins(t, "RangeError:")
-        || begins(t, "SyntaxError:") || begins(t, "Error:") || begins(t, "DOMException:")
-        || begins(t, "Expected:") || begins(t, "Received:") || begins(t, "Actual:")
-        || begins(t, "Expected ") || begins(t, "Received ") || begins(t, "expect(")
-        || begins(t, "Unable to find ") || begins(t, "Found multiple elements")
-        || begins(t, "stdout | ") || begins(t, "stderr | ")
-        || begins(t, "exit code") || begins(t, "exit status")
+@derive(Copy)
+priv struct DiffHunkState {
+    in_hunk: bool = false,
+    allow_no_newline: bool = false,
+    indent: u64 = 0,
+    old_rem: u64 = 0,
+    new_rem: u64 = 0,
 }
 
-priv fn is_unified_diff_start_bytes(t: [u8]) -> bool {
-    if skipped_row(t) || passed_row(t) { return false }
+priv fn parse_u64_bytes(s: [u8], mut pos: u64) -> Option<u64> {
+    let start = pos
+    let val: u64 = 0
+    while pos < s.len() && is_ascii_digit(s[pos]) {
+        let d = (s[pos] - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 { return .None }
+        val = val * 10u64 + d
+        pos += 1
+    }
+    if pos == start { return .None }
+    .Some(val)
+}
+
+/// Parse declared unified diff hunk header counts in `@@ -a[,old_cnt] +c[,new_cnt] @@`
+/// (defaulting omitted counts to `1`), returning `(indent, old_cnt, new_cnt)`.
+priv fn parse_unified_hunk_header(clean: [u8]) -> Option<(u64, u64, u64)> {
+    let n = clean.len()
+    let indent: u64 = 0
+    while indent < n && (clean[indent] == 32u8 || clean[indent] == 9u8) {
+        indent += 1
+    }
+    let pos = indent
+    if pos + 4 > n || clean[pos] != 64u8 || clean[pos + 1] != 64u8 || clean[pos + 2] != 32u8 {
+        return .None
+    }
+    pos += 3
+    while pos < n && clean[pos] == 32u8 { pos += 1 }
+    if pos >= n || clean[pos] != 45u8 { return .None }
+    pos += 1
+    if parse_u64_bytes(clean, mut pos).is_none() { return .None }
+    let old_cnt = if pos < n && clean[pos] == 44u8 {
+        pos += 1
+        let .Some(c) = parse_u64_bytes(clean, mut pos) else { return .None }
+        c
+    } else {
+        1u64
+    }
+    if pos >= n || clean[pos] != 32u8 { return .None }
+    while pos < n && clean[pos] == 32u8 { pos += 1 }
+    if pos >= n || clean[pos] != 43u8 { return .None }
+    pos += 1
+    if parse_u64_bytes(clean, mut pos).is_none() { return .None }
+    let new_cnt = if pos < n && clean[pos] == 44u8 {
+        pos += 1
+        let .Some(c) = parse_u64_bytes(clean, mut pos) else { return .None }
+        c
+    } else {
+        1u64
+    }
+    if pos >= n || clean[pos] != 32u8 { return .None }
+    while pos < n && clean[pos] == 32u8 { pos += 1 }
+    if pos + 2 > n || clean[pos] != 64u8 || clean[pos + 1] != 64u8 { return .None }
+    pos += 2
+    if pos < n && clean[pos] != 32u8 && clean[pos] != 9u8 { return .None }
+    .Some((indent, old_cnt, new_cnt))
+}
+
+priv fn strip_hunk_indent(clean: [u8], indent: u64) -> Option<[u8]> {
+    if indent == 0 { return .Some(clean) }
+    let i: u64 = 0
+    while i < indent && i < clean.len() {
+        if clean[i] != 32u8 && clean[i] != 9u8 { return .None }
+        i += 1
+    }
+    if i < clean.len() {
+        .Some(clean[i..clean.len()])
+    } else {
+        .Some(clean[clean.len()..clean.len()])
+    }
+}
+
+priv fn is_no_newline_marker(body: [u8]) -> bool {
+    begins(body, "\\ No newline")
+}
+
+priv fn is_diff_file_header_bytes(t: [u8]) -> bool {
     if begins(t, "--- FAIL") || begins(t, "--- PASS") || begins(t, "--- SKIP") { return false }
-    if begins(t, "@@ ") || (begins(t, "@@") && find_subslice_ascii(t, 2, t.len(), "@@").is_some()) {
+    begins(t, "--- ") || begins(t, "+++ ")
+}
+
+priv fn is_standalone_diff_line_bytes(t: [u8]) -> bool {
+    if skipped_row(t) || passed_row(t) { return false }
+    is_diff_file_header_bytes(t) || begins(t, "- ") || begins(t, "+ ")
+}
+
+/// Advance counted unified-diff hunk tracking for `clean` (already ANSI-stripped).
+/// Returns `true` when `clean` is a counted hunk header or body line (`' '`, `'-'`, `'+'`,
+/// or `'\ No newline'`), ending cleanly once `old_rem == 0 && new_rem == 0`.
+priv fn step_unified_diff_hunk(clean: [u8], mut diff: DiffHunkState) -> bool {
+    if diff.in_hunk {
+        if strip_hunk_indent(clean, diff.indent) is .Some(body) {
+            if is_no_newline_marker(body) {
+                return true
+            }
+            if !body.is_empty() {
+                let c0 = body[0]
+                if c0 == 32u8 {
+                    if diff.old_rem > 0 && diff.new_rem > 0 {
+                        diff.old_rem -= 1
+                        diff.new_rem -= 1
+                        if diff.old_rem == 0 && diff.new_rem == 0 {
+                            diff.in_hunk = false
+                            diff.allow_no_newline = true
+                        }
+                        return true
+                    }
+                } else if c0 == 45u8 && !begins(body, "--- ") {
+                    if diff.old_rem > 0 {
+                        diff.old_rem -= 1
+                        if diff.old_rem == 0 && diff.new_rem == 0 {
+                            diff.in_hunk = false
+                            diff.allow_no_newline = true
+                        }
+                        return true
+                    }
+                } else if c0 == 43u8 && !begins(body, "+++ ") {
+                    if diff.new_rem > 0 {
+                        diff.new_rem -= 1
+                        if diff.old_rem == 0 && diff.new_rem == 0 {
+                            diff.in_hunk = false
+                            diff.allow_no_newline = true
+                        }
+                        return true
+                    }
+                }
+            } else if diff.old_rem > 0 && diff.new_rem > 0 {
+                diff.old_rem -= 1
+                diff.new_rem -= 1
+                if diff.old_rem == 0 && diff.new_rem == 0 {
+                    diff.in_hunk = false
+                    diff.allow_no_newline = true
+                }
+                return true
+            }
+        }
+        diff.in_hunk = false
+        diff.allow_no_newline = false
+        diff.old_rem = 0
+        diff.new_rem = 0
+    } else if diff.allow_no_newline {
+        diff.allow_no_newline = false
+        if strip_hunk_indent(clean, diff.indent) is .Some(body) && is_no_newline_marker(body) {
+            return true
+        }
+    }
+
+    if parse_unified_hunk_header(clean) is .Some((indent, old_cnt, new_cnt)) {
+        diff.indent = indent
+        diff.old_rem = old_cnt
+        diff.new_rem = new_cnt
+        diff.in_hunk = old_cnt > 0 || new_cnt > 0
+        diff.allow_no_newline = false
         return true
     }
-    begins(t, "--- ") || begins(t, "+++ ") || begins(t, "- ") || begins(t, "+ ")
-}
-
-priv fn is_unified_diff_member_bytes(clean: [u8], t: [u8]) -> bool {
-    if is_diff_exit_bytes(t) { return false }
-    if is_unified_diff_start_bytes(t) { return true }
-    if t.is_empty() || begins(t, "\\ No newline") || clean.is_empty() { return true }
-    let c0 = clean[0]
-    if c0 == 32u8 { return true }
-    (c0 == 45u8 || c0 == 43u8) && !begins(t, "--- FAIL") && !begins(t, "--- PASS") && !begins(t, "--- SKIP")
+    false
 }
 
 /// Classify a single raw line identically for both display DOM folding (`vitest_dom.blood`)
 /// and `.log.idx` DOM-block indexing (`failures.blood`), stripping ANSI escape sequences
-/// and tracking unified diff hunks so HTML lines inside diffs are never folded into `D<k>`.
-priv fn classify_dom_line(raw: [u8], in_dom: bool, mut in_diff: bool) -> DomLineClass {
+/// and tracking counted unified diff hunks so HTML lines inside diffs are never folded
+/// into `D<k>` while subsequent indented DOM dumps fold cleanly.
+priv fn classify_dom_line(raw: [u8], in_dom: bool, mut diff: DiffHunkState) -> DomLineClass {
     let has_esc = std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len()
     let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(raw) } else { [] }
     let clean: [u8] = if has_esc { clean_vec.view_of() } else { raw }
-    let t = trimmed_bytes(clean)
 
-    if in_diff {
-        if is_unified_diff_member_bytes(clean, t) {
-            return .Diff
-        }
-        in_diff = false
-    } else if is_unified_diff_start_bytes(t) {
-        in_diff = true
+    if step_unified_diff_hunk(clean, mut diff) {
+        return .Diff
+    }
+
+    let t = trimmed_bytes(clean)
+    if is_standalone_diff_line_bytes(t) {
         return .Diff
     }
 
@@ -179,9 +308,9 @@ priv fn scan_dom_block(lines: Vec<str>, start: u64) -> (u64, u64) {
     let last_tag = start
     let tag_lines: u64 = 0
     let pending: u64 = 0
-    let block_in_diff = false
+    let block_diff = DiffHunkState {}
     while i < n {
-        let cls = classify_dom_line(lines[i], tag_lines > 0, mut block_in_diff)
+        let cls = classify_dom_line(lines[i], tag_lines > 0, mut block_diff)
         match cls {
             .Tag => {
                 tag_lines += 1
@@ -207,9 +336,9 @@ priv fn scan_dom_block(lines: Vec<str>, start: u64) -> (u64, u64) {
 priv fn has_foldable_dom_dump(lines: Vec<str>) -> bool {
     let n = lines.len()
     let i: u64 = 0
-    let in_diff = false
+    let diff = DiffHunkState {}
     while i < n {
-        let cls = classify_dom_line(lines[i], false, mut in_diff)
+        let cls = classify_dom_line(lines[i], false, mut diff)
         if !(cls is .Tag) {
             i += 1
             continue
@@ -231,9 +360,9 @@ priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
     let n = lines.len()
     let dom_idx: u64 = 0
     let i: u64 = 0
-    let in_diff = false
+    let diff = DiffHunkState {}
     while i < n {
-        let cls = classify_dom_line(lines[i], false, mut in_diff)
+        let cls = classify_dom_line(lines[i], false, mut diff)
         if !(cls is .Tag) {
             out.push(lines[i].clone())
             i += 1
@@ -432,10 +561,80 @@ priv fn block_needs_assertion_first(block: Vec<str>) -> bool {
     false
 }
 
+priv fn has_upcoming_unified_hunk(block: Vec<str>, idx: u64) -> bool {
+    let n = block.len()
+    let j = idx + 1
+    let steps: u64 = 0
+    while j < n && steps < 2 {
+        let l = block[j]
+        let has_esc = std.bytes.find_byte(l, 0, l.len(), 27u8) < l.len()
+        let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(l) } else { [] }
+        let clean: [u8] = if has_esc { clean_vec.view_of() } else { l }
+        if parse_unified_hunk_header(clean).is_some() { return true }
+        if !is_diff_file_header_bytes(trimmed_bytes(clean)) { return false }
+        j += 1
+        steps += 1
+    }
+    false
+}
+
+priv fn is_unified_diff_block_start(block: Vec<str>, idx: u64) -> bool {
+    if idx >= block.len() { return false }
+    let l = block[idx]
+    let has_esc = std.bytes.find_byte(l, 0, l.len(), 27u8) < l.len()
+    let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(l) } else { [] }
+    let clean: [u8] = if has_esc { clean_vec.view_of() } else { l }
+    if parse_unified_hunk_header(clean).is_some() { return true }
+    is_diff_file_header_bytes(trimmed_bytes(clean)) && has_upcoming_unified_hunk(block, idx)
+}
+
+/// Consume an entire unified diff (`--- `/`+++ `/`@@ ... @@` through the end of its counted
+/// hunk lines, including `-foo`/`+bar` and `' Expected: ...'` context lines) as one atomic unit.
+priv fn consume_unified_diff_at(block: Vec<str>, start: u64, mut dst: Vec<str>) -> u64 {
+    let n = block.len()
+    let i = start
+    let diff = DiffHunkState {}
+    let consumed = false
+
+    while i < n {
+        let line = block[i]
+        let has_esc = std.bytes.find_byte(line, 0, line.len(), 27u8) < line.len()
+        let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(line) } else { [] }
+        let clean: [u8] = if has_esc { clean_vec.view_of() } else { line }
+
+        if diff.in_hunk || diff.allow_no_newline {
+            if step_unified_diff_hunk(clean, mut diff) {
+                dst.push(line.clone())
+                consumed = true
+                i += 1
+                continue
+            }
+        }
+
+        if parse_unified_hunk_header(clean).is_some() {
+            let _ = step_unified_diff_hunk(clean, mut diff)
+            dst.push(line.clone())
+            consumed = true
+            i += 1
+            continue
+        }
+
+        if is_diff_file_header_bytes(trimmed_bytes(clean)) && has_upcoming_unified_hunk(block, i) {
+            dst.push(line.clone())
+            consumed = true
+            i += 1
+            continue
+        }
+
+        break
+    }
+    if consumed { i } else { start }
+}
+
 /// Reorder a single Vitest/Vue/Testing-Library failure block so that:
 /// 1. Failing test heading
 /// 2. Error class & headline (`TestingLibraryElementError`, `AssertionError`, `TypeError`, `Unable to find ...`)
-/// 3. `Expected` / `Received` / `Actual` / diff lines (including small unfolded HTML diffs)
+/// 3. `Expected` / `Received` / `Actual` / diff lines (including atomic unified diff hunks and small unfolded HTML diffs)
 /// 4. First user-code stack frames (`src/...`, `tests/...`) + attached code excerpts
 /// always surface BEFORE folded DOM dump markers and library frames.
 priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
@@ -486,6 +685,7 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
                 let nt = block[i].trim()
                 if nt.is_empty() { break }
                 if is_dom_fold_marker(nt) || is_html_dom_line(block[i])
+                    || is_unified_diff_block_start(block, i)
                     || is_vitest_failure_heading(nt) || is_vitest_error_headline(nt)
                     || is_vitest_diff_or_expect_line(nt) || is_js_user_frame(nt)
                     || is_js_library_frame(nt) || is_vitest_block_separator(nt) {
@@ -497,6 +697,14 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             }
             continue
         }
+        if is_unified_diff_block_start(block, i) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            let next_i = consume_unified_diff_at(block, i, mut diffs)
+            if next_i > i {
+                i = next_i
+                continue
+            }
+        }
         if is_vitest_diff_or_expect_line(t) {
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             diffs.push(line.clone())
@@ -504,6 +712,13 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             // Attach immediate indented value / small unfolded HTML snippet belonging to Expected/Received,
             // preserving internal blank lines inside small HTML snippets or multi-line diffs.
             while i < n {
+                if is_unified_diff_block_start(block, i) {
+                    let next_i = consume_unified_diff_at(block, i, mut diffs)
+                    if next_i > i {
+                        i = next_i
+                        continue
+                    }
+                }
                 let nl = block[i]
                 let nt = nl.trim()
                 if nt.is_empty() {
@@ -519,7 +734,7 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
                         || is_testing_library_dom_header(next_t) {
                         break
                     }
-                    if is_vitest_diff_or_expect_line(next_t)
+                    if is_unified_diff_block_start(block, k) || is_vitest_diff_or_expect_line(next_t)
                         || next_l.starts_with(" ") || next_l.starts_with("\t")
                         || is_html_dom_line(next_l) || is_dom_closing_bracket_bytes(trimmed_bytes(next_l)) {
                         for b in i..k { diffs.push(block[b].clone()) }
@@ -623,10 +838,19 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
     let cur_attached_dom: Vec<str> = []
     let in_failures = false
     let after_sep = false
+    let hunk = DiffHunkState {}
 
     let i: u64 = 0
     while i < body_end {
         let line = lines[i]
+        let has_esc = std.bytes.find_byte(line, 0, line.len(), 27u8) < line.len()
+        let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(line) } else { [] }
+        let clean: [u8] = if has_esc { clean_vec.view_of() } else { line }
+        if step_unified_diff_hunk(clean, mut hunk) && in_failures {
+            cur_block.push(line.clone())
+            i += 1
+            continue
+        }
         let t = line.trim()
         if is_vitest_section_banner(t) {
             if in_failures && !cur_block.is_empty() {
@@ -916,4 +1140,99 @@ test "12 HTML context lines inside unified diff hunk are never folded into D1" {
     assert scan.dom_ranges.len() == 1
     let (a1, b1) = scan.dom_ranges[0]
     assert bytes_to_lossy_str(std.bytes.of_str(combined).view_of()[a1..b1]) == real_dom
+}
+
+test "unified diff hunk header parser handles explicit, omitted, zero, and indented counts" {
+    assert parse_unified_hunk_header("@@ -1,13 +1,13 @@") == .Some((0u64, 13u64, 13u64))
+    assert parse_unified_hunk_header("@@ -1 +1 @@") == .Some((0u64, 1u64, 1u64))
+    assert parse_unified_hunk_header("@@ -0,0 +1,5 @@") == .Some((0u64, 0u64, 5u64))
+    assert parse_unified_hunk_header("@@ -4,7 +0,0 @@ fn render()") == .Some((0u64, 7u64, 0u64))
+    assert parse_unified_hunk_header("  @@ -2,14 +2,14 @@") == .Some((2u64, 14u64, 14u64))
+    assert parse_unified_hunk_header("@@ not a hunk @@").is_none()
+    assert parse_unified_hunk_header("@@ -1,13 +1,13 @@@").is_none()
+}
+
+test "unified diff hunk boundary cases: Expected context, post-hunk indented DOM, and no-space +/- lines" {
+    let a = " FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n"
+    let b = " FAIL  src/App.spec.ts > B\nTestingLibraryElementError: Unable to find Save\n"
+    let f = " ❯ src/App.spec.ts:1:2\n"
+    let d_a = "<body>\n"
+    let d_a_ind = "  <body>\n"
+    let d_b = "<body>\n"
+    for _ in 0u64..498u64 {
+        d_a.push("  <p>A</p>\n")
+        d_a_ind.push("    <p>A</p>\n")
+        d_b.push("  <p>B</p>\n")
+    }
+    d_a.push("</body>\n")
+    d_a_ind.push("  </body>\n")
+    d_b.push("</body>\n")
+    let br12 = "  <br />\n".repeat(12)
+    let tail = "${f}${b}${d_b}${f}"
+
+    // Case 1: ` Expected: result` inside `@@ -1,14 +1,14 @@` must stay inside diff; D1 is B's DOM.
+    let h1 = "@@ -1,14 +1,14 @@\n- <p>A</p>\n+ <p>B</p>\n Expected: result\n${br12}"
+    let raw1 = "${a}${h1}${tail}"
+    let res1 = filter_in_memory(std.bytes.of_str(raw1).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out1 = bytes_to_lossy_str(res1.output.view_of())
+    assert out1.contains(h1)
+    assert out1.contains("expand: D1]")
+    assert !out1.contains("expand: D2]")
+    let scan1 = FailureScan {}
+    scan_failures(mut scan1, std.bytes.of_str(raw1).view_of())
+    finish_suite(mut scan1)
+    assert scan1.dom_ranges.len() == 1
+    let (s1a, s1b) = scan1.dom_ranges[0]
+    assert bytes_to_lossy_str(std.bytes.of_str(raw1).view_of()[s1a..s1b]) == d_b
+
+    // Case 2: Completed hunk + blank line + indented 500-line DOM folds as D1, B's DOM as D2.
+    let h2 = "@@ -1,13 +1,13 @@\n- <p>A</p>\n+ <p>B</p>\n${br12}"
+    let raw2 = "${a}${h2}\n${d_a_ind}${tail}"
+    let res2 = filter_in_memory(std.bytes.of_str(raw2).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out2 = bytes_to_lossy_str(res2.output.view_of())
+    assert out2.contains(h2)
+    assert out2.contains("expand: D1]")
+    assert out2.contains("expand: D2]")
+    let scan2 = FailureScan {}
+    scan_failures(mut scan2, std.bytes.of_str(raw2).view_of())
+    finish_suite(mut scan2)
+    assert scan2.dom_ranges.len() == 2
+    let (s2a1, s2b1) = scan2.dom_ranges[0]
+    let (s2a2, s2b2) = scan2.dom_ranges[1]
+    assert bytes_to_lossy_str(std.bytes.of_str(raw2).view_of()[s2a1..s2b1]) == d_a_ind
+    assert bytes_to_lossy_str(std.bytes.of_str(raw2).view_of()[s2a2..s2b2]) == d_b
+
+    // Case 3: `-hello` / `+world` (no space after `-`/`+`) stays contiguous with `@@` before user frame `F`.
+    let h3 = "@@ -1,13 +1,13 @@\n-hello\n+world\n${br12}"
+    let raw3 = "${a}${h3}${tail}"
+    let res3 = filter_in_memory(std.bytes.of_str(raw3).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out3 = bytes_to_lossy_str(res3.output.view_of())
+    assert out3.contains(h3)
+    let p_h3 = out3.find(h3) ?? 999999u64
+    let p_f3 = out3.find(" ❯ src/App.spec.ts:1:2") ?? 999999u64
+    assert p_h3 < p_f3
+    assert out3.contains("expand: D1]")
+    assert !out3.contains("expand: D2]")
+
+    // Bonus: `--- `/`+++ ` headers and `\ No newline at end of file` stay atomic with the hunk.
+    let h4 = "--- a/app.txt\n+++ b/app.txt\n@@ -1 +1 @@\n-hello\n\\ No newline at end of file\n+world\n\\ No newline at end of file\n"
+    let raw4 = "${a}${h4}${tail}"
+    let res4 = filter_in_memory(std.bytes.of_str(raw4).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out4 = bytes_to_lossy_str(res4.output.view_of())
+    assert out4.contains(h4)
+    let p_h4 = out4.find(h4) ?? 999999u64
+    let p_f4 = out4.find(" ❯ src/App.spec.ts:1:2") ?? 999999u64
+    assert p_h4 < p_f4
 }

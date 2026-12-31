@@ -1390,9 +1390,16 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     let passing_collapsed: u64 = 0
     let in_failure_block = false
     let blank_streak: u64 = 0
+    let diff_hunk = DiffHunkState {}
 
     for i in 0..n {
         let line = work_lines[i]
+        if step_unified_diff_hunk(line, mut diff_hunk) {
+            blank_streak = 0
+            keep[i] = true
+            must_keep[i] = true
+            continue
+        }
         let t = trim_ascii_str(line)
         if t.is_empty() {
             blank_streak = blank_streak + 1

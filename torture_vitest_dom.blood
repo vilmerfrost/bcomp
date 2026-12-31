@@ -108,6 +108,93 @@ priv fn check_torture_29_qa_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_torture_29_diff_hunk_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let a = " FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n"
+    let b = " FAIL  src/App.spec.ts > B\nTestingLibraryElementError: Unable to find Save\n"
+    let f = " ❯ src/App.spec.ts:1:2\n"
+    let d_a_ind = "  <body>\n"
+    let d_b = "<body>\n"
+    for _ in 0u64..498u64 {
+        d_a_ind.push("    <p>A</p>\n")
+        d_b.push("  <p>B</p>\n")
+    }
+    d_a_ind.push("  </body>\n")
+    d_b.push("</body>\n")
+    let br12 = "  <br />\n".repeat(12)
+    let tail = "${f}${b}${d_b}${f}"
+
+    // 10. Diff context line ` Expected: result` inside `@@ -1,14 +1,14 @@` must NOT end diff tracking early:
+    // zero `<br />` context lines folded, and D1 expands to B's 500-line DOM (no D2).
+    let dir10 = std.path.join(work, "qa10")
+    let inp10 = std.path.join(work, "qa10.log")
+    let h10 = "@@ -1,14 +1,14 @@\n- <p>A</p>\n+ <p>B</p>\n Expected: result\n${br12}"
+    let _ = try { std.sys.write_text(inp10, "${a}${h10}${tail}")?; true } catch { std.sys.IoError { .. } => false }
+    let run10 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp10],
+        save_raw_dir: dir10.clone(),
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out10 = std.text.from_utf8_lossy(run10.stdout.view_of())
+    let exp10_d1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", "", dir10, true) ?? []).view_of())
+    let exp10_d2 = bcomp.filter.expand_failure_opts("D2", "", dir10, true)
+    if run10.exit_code != 42 || !out10.contains(h10) || !out10.contains("expand: D1]") || out10.contains("expand: D2]")
+        || exp10_d1 != d_b || exp10_d2.is_some() {
+        bad.push("diff context Expected: result inside hunk")
+    }
+
+    // 11. After completed `@@ -1,13 +1,13 @@` hunk + blank line, indented 500-line DOM (`  <body>...`)
+    // MUST fold as D1 (A's indented DOM) and B's DOM MUST fold as D2.
+    let dir11 = std.path.join(work, "qa11")
+    let inp11 = std.path.join(work, "qa11.log")
+    let h11 = "@@ -1,13 +1,13 @@\n- <p>A</p>\n+ <p>B</p>\n${br12}"
+    let _ = try { std.sys.write_text(inp11, "${a}${h11}\n${d_a_ind}${tail}")?; true } catch { std.sys.IoError { .. } => false }
+    let run11 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp11],
+        save_raw_dir: dir11.clone(),
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out11 = std.text.from_utf8_lossy(run11.stdout.view_of())
+    let exp11_d1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", "", dir11, true) ?? []).view_of())
+    let exp11_d2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D2", "", dir11, true) ?? []).view_of())
+    let p11_h = out11.find(h11) ?? 999999u64
+    let p11_f = out11.find(" ❯ src/App.spec.ts:1:2") ?? 999999u64
+    let p11_d1 = out11.find("expand: D1]") ?? 999999u64
+    let p11_d2 = out11.find("expand: D2]") ?? 999999u64
+    if run11.exit_code != 42 || !(p11_h < p11_f && p11_f < p11_d1 && p11_d1 < p11_d2)
+        || exp11_d1 != d_a_ind || exp11_d2 != d_b {
+        bad.push("post-hunk indented DOM D1/D2")
+    }
+
+    // 12. `-hello` / `+world` (no space after `-`/`+`) inside hunk stays verbatim with `@@`, never split by `F`.
+    let dir12 = std.path.join(work, "qa12")
+    let inp12 = std.path.join(work, "qa12.log")
+    let h12 = "@@ -1,13 +1,13 @@\n-hello\n+world\n${br12}"
+    let _ = try { std.sys.write_text(inp12, "${a}${h12}${tail}")?; true } catch { std.sys.IoError { .. } => false }
+    let run12 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp12],
+        save_raw_dir: dir12.clone(),
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out12 = std.text.from_utf8_lossy(run12.stdout.view_of())
+    let exp12_d1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", "", dir12, true) ?? []).view_of())
+    let exp12_d2 = bcomp.filter.expand_failure_opts("D2", "", dir12, true)
+    let p12_h = out12.find(h12) ?? 999999u64
+    let p12_f = out12.find(" ❯ src/App.spec.ts:1:2") ?? 999999u64
+    if run12.exit_code != 42 || !out12.contains(h12) || !(p12_h < p12_f)
+        || !out12.contains("expand: D1]") || out12.contains("expand: D2]")
+        || exp12_d1 != d_b || exp12_d2.is_some() {
+        bad.push("no-space +/- hunk preserved atomically before user frame")
+    }
+}
+
 pub fn run_torture_29_vue_vitest_dom_assertion_first() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
 {
@@ -253,6 +340,7 @@ pub fn run_torture_29_vue_vitest_dom_assertion_first() -> TortureCaseResult
     }
 
     check_torture_29_qa_regressions(work, mut bad)
+    check_torture_29_diff_hunk_regressions(work, mut bad)
 
     TortureCaseResult {
         id: 29,

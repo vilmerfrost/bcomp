@@ -156,9 +156,13 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
     let last_job = ""
     let last_step = ""
     let failing = false
+    let diff_hunk = DiffHunkState {}
     for raw in work_lines {
         let (job_name, step, line) = if k is .Ci { ci_payload(raw) } else { ("", "", raw.clone()) }
-        if job_name != last_job || step != last_step { flush_domain_gap(mut omitted, mut rows) }
+        if job_name != last_job || step != last_step {
+            flush_domain_gap(mut omitted, mut rows)
+            diff_hunk = DiffHunkState {}
+        }
         if job_name != last_job {
             last_job = job_name.clone()
             last_step = ""
@@ -170,13 +174,16 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
             failing = false
             if !step.is_empty() { rows.push((step.clone(), false)) }
         }
+        let in_hunk_line = test_output && step_unified_diff_hunk(line, mut diff_hunk)
         let t = line.trim()
         let lo = if k is .Ci || k is .Docker { to_ascii_lower_str(t) } else { "" }
         let critical = is_critical_error_line(t)
             || ((k is .Ci || k is .Docker) && !passed_row(t) && (lo.contains("sqlstate") || lo.contains("crash")))
             || (k is .Blood && is_blood_advice_or_diag(line))
         if critical { failing = true }
-        let noise = if k is .Ci {
+        let noise = if in_hunk_line {
+            false
+        } else if k is .Ci {
             let job = to_ascii_lower_str(step)
             !failing && (job.starts_with("set up job") || job.contains("checkout") || job.starts_with("setup ")
                 || lo.starts_with("##[debug]") || lo.starts_with("##[command]") || lo.starts_with("remote: "))
@@ -192,7 +199,7 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
             count = count + 1
             if count < 3 { rows.push((line, true)) }
         } else {
-            let must_keep = critical || is_summary_line(t) || is_diagnostic_continuation(line)
+            let must_keep = in_hunk_line || critical || is_summary_line(t) || is_diagnostic_continuation(line)
                 || (k is .Blood && is_blood_advice_or_diag(line))
                 || (k is .Vitest && (is_vitest_timing_header(t) || is_vitest_assertion_or_frame(line) || (parse_test_duration_ms(line) ?? 0u64) >= SLOW_TEST_THRESHOLD_MS))
                 || (test_output && (is_failure_section_start(t) || is_silent_test_regression_line(line)
