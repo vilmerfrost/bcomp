@@ -11,6 +11,103 @@ priv fn build_vue_dom_500(prefix: str, rows: u64) -> str {
     s
 }
 
+priv fn check_torture_29_qa_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let a = " FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n"
+    let b = " FAIL  src/App.spec.ts > B\nTestingLibraryElementError: Unable to find Save\n"
+    let f = " ❯ src/App.spec.ts:1:2\n"
+    let d_a = "<body>\n"
+    let c_a = "\x1b[36m<body>\x1b[39m\n"
+    let d_b = "<body>\n"
+    for _ in 0u64..498u64 {
+        d_a.push("  <p>A</p>\n")
+        c_a.push("  \x1b[36m<p>\x1b[39mA\x1b[36m</p>\x1b[39m\n")
+        d_b.push("  <p>B</p>\n")
+    }
+    d_a.push("</body>\n")
+    c_a.push("\x1b[36m</body>\x1b[39m\n")
+    d_b.push("</body>\n")
+
+    // 6. ANSI-colored DOM + plain DOM in one run: D1 expands A's exact ANSI DOM, D2 expands B's exact DOM.
+    let dir6 = std.path.join(work, "qa6")
+    let inp6 = std.path.join(work, "qa6.log")
+    let _ = try { std.sys.write_text(inp6, "${a}${c_a}${f}${b}${d_b}${f}")?; true } catch { std.sys.IoError { .. } => false }
+    let run6 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp6],
+        save_raw_dir: dir6.clone(),
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out6 = std.text.from_utf8_lossy(run6.stdout.view_of())
+    let exp6_d1_plain = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", "", dir6, true) ?? []).view_of())
+    let exp6_d1_raw = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", "", dir6, false) ?? []).view_of())
+    let exp6_d2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D2", "", dir6, true) ?? []).view_of())
+    if run6.exit_code != 42 || !out6.contains("expand: D1]") || !out6.contains("expand: D2]")
+        || exp6_d1_plain != d_a || exp6_d1_raw != c_a || exp6_d2 != d_b {
+        bad.push("ANSI DOM D1/D2 expand isolation")
+    }
+
+    // 7. `×` progress title between pre-FAIL DOM and FAIL still moves DOM after assertion + user frame.
+    let dir7 = std.path.join(work, "qa7")
+    let inp7 = std.path.join(work, "qa7.log")
+    let _ = try { std.sys.write_text(inp7, "${d_a} × A\n${a}${f}")?; true } catch { std.sys.IoError { .. } => false }
+    let run7 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp7],
+        save_raw_dir: dir7,
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out7 = std.text.from_utf8_lossy(run7.stdout.view_of())
+    let p7_fail = out7.find("FAIL  src/App.spec.ts > A") ?? 999999u64
+    let p7_err = out7.find("TestingLibraryElementError: Unable to find Save") ?? 999999u64
+    let p7_frm = out7.find("src/App.spec.ts:1:2") ?? 999999u64
+    let p7_dom = out7.find("[dom dump: folded ") ?? 999999u64
+    if run7.exit_code != 42 || !(p7_fail < p7_err && p7_err < p7_frm && p7_frm < p7_dom) {
+        bad.push("pre-FAIL DOM across cross progress title")
+    }
+
+    // 8. 5-line HTML snippet containing a blank line inside Expected stays intact before Received & user frame.
+    let dir8 = std.path.join(work, "qa8")
+    let inp8 = std.path.join(work, "qa8.log")
+    let snippet8 = "Expected:\n<div>\n  <p>one</p>\n\n  <p>two</p>\n</div>\nReceived: null\n"
+    let _ = try { std.sys.write_text(inp8, "${a}${snippet8}${f}")?; true } catch { std.sys.IoError { .. } => false }
+    let run8 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp8],
+        save_raw_dir: dir8,
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out8 = std.text.from_utf8_lossy(run8.stdout.view_of())
+    let p8_snip = out8.find(snippet8) ?? 999999u64
+    let p8_frm = out8.find("src/App.spec.ts:1:2") ?? 999999u64
+    if run8.exit_code != 42 || out8.contains("[dom dump: folded") || !(p8_snip < p8_frm) {
+        bad.push("small HTML snippet with blank line")
+    }
+
+    // 9. 12 HTML context lines inside a unified diff hunk are NEVER folded into D1.
+    let dir9 = std.path.join(work, "qa9")
+    let inp9 = std.path.join(work, "qa9.log")
+    let diff9 = "@@ -1,13 +1,13 @@\n- <p>A</p>\n+ <p>B</p>\n"
+    for _ in 0u64..12u64 { diff9.push("  <br />\n") }
+    let _ = try { std.sys.write_text(inp9, "${a}${diff9}${f}")?; true } catch { std.sys.IoError { .. } => false }
+    let run9 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 42", "_", inp9],
+        save_raw_dir: dir9.clone(),
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let out9 = std.text.from_utf8_lossy(run9.stdout.view_of())
+    let exp9_d1 = bcomp.filter.expand_failure_opts("D1", "", dir9, true)
+    if run9.exit_code != 42 || out9.contains("[dom dump: folded") || !out9.contains(diff9) || exp9_d1.is_some() {
+        bad.push("unified diff 12 HTML context lines")
+    }
+}
+
 pub fn run_torture_29_vue_vitest_dom_assertion_first() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
 {
@@ -154,6 +251,8 @@ pub fn run_torture_29_vue_vitest_dom_assertion_first() -> TortureCaseResult
         || !comp_text.contains("[dom dump: folded ") || comp_text.contains("order_Item_250") {
         bad.push("wrapped run exit/trim")
     }
+
+    check_torture_29_qa_regressions(work, mut bad)
 
     TortureCaseResult {
         id: 29,

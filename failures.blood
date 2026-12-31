@@ -21,6 +21,7 @@ struct FailureScan {
     dom_lines: u64 = 0,
     dom_tag_lines: u64 = 0,
     dom_pending_lines: u64 = 0,
+    dom_in_diff: bool = false,
     names: Map<str, u64> = Map.new(),
     offset: u64 = 0,
     current: Option<u64> = .None,
@@ -158,6 +159,7 @@ fn finish_dom_range(mut scan: FailureScan) {
 // itself only if the suite failed before it could report a named test.
 fn finish_suite(mut scan: FailureScan) {
     finish_dom_range(mut scan)
+    scan.dom_in_diff = false
     if scan.pending_suite is .Some((a, b)) {
         let suite = scan.suite.clone()
         scan.pending_suite = .None
@@ -256,27 +258,36 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
         let start = at
         let end = std.bytes.next_line(data, mut at)
         let raw = data[start..end]
-        let t = trimmed_bytes(raw)
-        // Track rendered HTML/DOM dump runs (including multi-line indented text/blank lines) for `expand D1`.
-        let is_dom_tag = !t.is_empty() && (is_html_dom_bytes(t) || (scan.dom_start.is_some() && is_dom_closing_bracket_bytes(t)))
-        if is_dom_tag {
-            if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
-            scan.dom_end = scan.offset + at
-            scan.dom_lines += scan.dom_pending_lines + 1
-            scan.dom_tag_lines += 1
-            scan.dom_pending_lines = 0
-            if scan.current is .Some(ci) && scan.capture {
-                scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
-            }
-            continue
-        }
-        if scan.dom_start.is_some() {
-            if scan.dom_pending_lines < DOM_MAX_INNER_GAP && is_dom_inner_continuation(raw) {
-                scan.dom_pending_lines += 1
+        // Track rendered HTML/DOM dump runs identically to `vitest_dom.blood`:
+        // strip ANSI escape sequences before classifying, and never index HTML
+        // context lines inside unified diff hunks as `D<k>` ranges.
+        let dom_cls = classify_dom_line(raw, scan.dom_start.is_some(), mut scan.dom_in_diff)
+        match dom_cls {
+            .Tag => {
+                if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
+                scan.dom_end = scan.offset + at
+                scan.dom_lines += scan.dom_pending_lines + 1
+                scan.dom_tag_lines += 1
+                scan.dom_pending_lines = 0
+                if scan.current is .Some(ci) && scan.capture {
+                    scan.ranges[ci] = (scan.ranges[ci].0, scan.offset + at)
+                }
                 continue
             }
-            finish_dom_range(mut scan)
+            .Inner => {
+                if scan.dom_start.is_some() && scan.dom_pending_lines < DOM_MAX_INNER_GAP {
+                    scan.dom_pending_lines += 1
+                    continue
+                }
+                finish_dom_range(mut scan)
+            }
+            .Diff | .Other => {
+                if scan.dom_start.is_some() {
+                    finish_dom_range(mut scan)
+                }
+            }
         }
+        let t = trimmed_bytes(raw)
         if t.is_empty() { continue }
         if passed_row(t) || skipped_row(t) {
             scan.current = .None

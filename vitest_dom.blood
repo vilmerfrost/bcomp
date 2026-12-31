@@ -27,9 +27,25 @@ priv fn is_dom_closing_bracket_bytes(t: [u8]) -> bool {
         || (t.len() == 2 && t[0] == 47u8 && t[1] == 62u8)
 }
 
+@derive(Copy)
+priv enum DomLineClass {
+    Diff,
+    Tag,
+    Inner,
+    Other,
+}
+
+priv fn is_testing_library_dom_header_bytes(t: [u8]) -> bool {
+    begins(t, "Ignored nodes: comments") || begins(t, "Here are the accessible roles:")
+}
+
+priv fn is_testing_library_dom_header(t: str) -> bool {
+    is_testing_library_dom_header_bytes(trimmed_bytes(t))
+}
+
 priv fn is_html_dom_bytes(t: [u8]) -> bool {
     if t.is_empty() { return false }
-    if begins(t, "Ignored nodes: comments") || begins(t, "Here are the accessible roles:") {
+    if is_testing_library_dom_header_bytes(t) {
         return true
     }
     if begins(t, "<!--") { return true }
@@ -55,7 +71,10 @@ priv fn is_html_dom_bytes(t: [u8]) -> bool {
 }
 
 priv fn is_html_dom_line(line: str) -> bool {
-    is_html_dom_bytes(trimmed_bytes(line))
+    let has_esc = std.bytes.find_byte(line, 0, line.len(), 27u8) < line.len()
+    let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(line) } else { [] }
+    let clean: [u8] = if has_esc { clean_vec.view_of() } else { line }
+    is_html_dom_bytes(trimmed_bytes(clean))
 }
 
 priv fn is_dom_hard_stop_bytes(t: [u8]) -> bool {
@@ -74,6 +93,70 @@ priv fn is_dom_hard_stop_bytes(t: [u8]) -> bool {
         || begins(t, "Unable to find ") || begins(t, "Found multiple elements")
         || begins(t, "stdout | ") || begins(t, "stderr | ")
         || begins(t, "exit code") || begins(t, "exit status")
+}
+
+priv fn is_diff_exit_bytes(t: [u8]) -> bool {
+    if is_testing_library_dom_header_bytes(t) { return true }
+    if passed_row(t) || skipped_row(t) { return true }
+    begins(t, "FAIL") || begins(t, "Tests ") || begins(t, "Tests:") || begins(t, "Test Files")
+        || begins(t, "Test Suites") || begins(t, "Snapshots:") || begins(t, "Duration ")
+        || begins(t, "Start at ") || begins(t, "❯ ") || begins(t, "at ") || begins(t, "File \"")
+        || begins(t, "___") || begins(t, "===") || begins(t, "⎯")
+        || begins(t, "● ") || begins(t, "× ") || begins(t, "✗ ") || begins(t, "✖ ")
+        || begins(t, "TestingLibraryElementError") || begins(t, "AssertionError")
+        || begins(t, "TypeError:") || begins(t, "ReferenceError:") || begins(t, "RangeError:")
+        || begins(t, "SyntaxError:") || begins(t, "Error:") || begins(t, "DOMException:")
+        || begins(t, "Expected:") || begins(t, "Received:") || begins(t, "Actual:")
+        || begins(t, "Expected ") || begins(t, "Received ") || begins(t, "expect(")
+        || begins(t, "Unable to find ") || begins(t, "Found multiple elements")
+        || begins(t, "stdout | ") || begins(t, "stderr | ")
+        || begins(t, "exit code") || begins(t, "exit status")
+}
+
+priv fn is_unified_diff_start_bytes(t: [u8]) -> bool {
+    if skipped_row(t) || passed_row(t) { return false }
+    if begins(t, "--- FAIL") || begins(t, "--- PASS") || begins(t, "--- SKIP") { return false }
+    if begins(t, "@@ ") || (begins(t, "@@") && find_subslice_ascii(t, 2, t.len(), "@@").is_some()) {
+        return true
+    }
+    begins(t, "--- ") || begins(t, "+++ ") || begins(t, "- ") || begins(t, "+ ")
+}
+
+priv fn is_unified_diff_member_bytes(clean: [u8], t: [u8]) -> bool {
+    if is_diff_exit_bytes(t) { return false }
+    if is_unified_diff_start_bytes(t) { return true }
+    if t.is_empty() || begins(t, "\\ No newline") || clean.is_empty() { return true }
+    let c0 = clean[0]
+    if c0 == 32u8 { return true }
+    (c0 == 45u8 || c0 == 43u8) && !begins(t, "--- FAIL") && !begins(t, "--- PASS") && !begins(t, "--- SKIP")
+}
+
+/// Classify a single raw line identically for both display DOM folding (`vitest_dom.blood`)
+/// and `.log.idx` DOM-block indexing (`failures.blood`), stripping ANSI escape sequences
+/// and tracking unified diff hunks so HTML lines inside diffs are never folded into `D<k>`.
+priv fn classify_dom_line(raw: [u8], in_dom: bool, mut in_diff: bool) -> DomLineClass {
+    let has_esc = std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len()
+    let clean_vec: Vec<u8> = if has_esc { strip_ansi_only(raw) } else { [] }
+    let clean: [u8] = if has_esc { clean_vec.view_of() } else { raw }
+    let t = trimmed_bytes(clean)
+
+    if in_diff {
+        if is_unified_diff_member_bytes(clean, t) {
+            return .Diff
+        }
+        in_diff = false
+    } else if is_unified_diff_start_bytes(t) {
+        in_diff = true
+        return .Diff
+    }
+
+    if !t.is_empty() && (is_html_dom_bytes(t) || (in_dom && is_dom_closing_bracket_bytes(t))) {
+        return .Tag
+    }
+    if in_dom && is_dom_inner_continuation(clean) {
+        return .Inner
+    }
+    .Other
 }
 
 /// True if a non-tag line can appear inside a multi-line rendered DOM dump (indented text/attributes,
@@ -96,19 +179,25 @@ priv fn scan_dom_block(lines: Vec<str>, start: u64) -> (u64, u64) {
     let last_tag = start
     let tag_lines: u64 = 0
     let pending: u64 = 0
+    let block_in_diff = false
     while i < n {
-        let l = lines[i]
-        let t = trimmed_bytes(l)
-        if !t.is_empty() && (is_html_dom_bytes(t) || (tag_lines > 0 && is_dom_closing_bracket_bytes(t))) {
-            tag_lines += 1
-            last_tag = i
-            pending = 0
-            i += 1
-        } else if pending < DOM_MAX_INNER_GAP && is_dom_inner_continuation(l) {
-            pending += 1
-            i += 1
-        } else {
-            break
+        let cls = classify_dom_line(lines[i], tag_lines > 0, mut block_in_diff)
+        match cls {
+            .Tag => {
+                tag_lines += 1
+                last_tag = i
+                pending = 0
+                i += 1
+            }
+            .Inner => {
+                if pending < DOM_MAX_INNER_GAP {
+                    pending += 1
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            .Diff | .Other => break,
         }
     }
     (last_tag + 1, tag_lines)
@@ -118,8 +207,10 @@ priv fn scan_dom_block(lines: Vec<str>, start: u64) -> (u64, u64) {
 priv fn has_foldable_dom_dump(lines: Vec<str>) -> bool {
     let n = lines.len()
     let i: u64 = 0
+    let in_diff = false
     while i < n {
-        if !is_html_dom_line(lines[i]) {
+        let cls = classify_dom_line(lines[i], false, mut in_diff)
+        if !(cls is .Tag) {
             i += 1
             continue
         }
@@ -134,14 +225,16 @@ priv fn has_foldable_dom_dump(lines: Vec<str>) -> bool {
 
 /// Fold runs of `>= 12` HTML/DOM lines (`>= 4` tag lines, allowing indented attributes/text/blank lines
 /// inside) into a single crisp marker carrying both `--raw` and `expand: D<k>` hints.
-/// Small (`< 12` lines) HTML snippets are preserved verbatim.
+/// Small (`< 12` lines) HTML snippets and HTML context inside unified diff hunks are preserved verbatim.
 priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     let n = lines.len()
     let dom_idx: u64 = 0
     let i: u64 = 0
+    let in_diff = false
     while i < n {
-        if !is_html_dom_line(lines[i]) {
+        let cls = classify_dom_line(lines[i], false, mut in_diff)
+        if !(cls is .Tag) {
             out.push(lines[i].clone())
             i += 1
             continue
@@ -162,8 +255,10 @@ priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
         let testids: u64 = 0
         for k in start..block_end {
             let l = lines[k]
-            let lo = to_ascii_lower_str(l)
-            bytes += l.len() + 1
+            let has_esc = std.bytes.find_byte(l, 0, l.len(), 27u8) < l.len()
+            let clean_l = if has_esc { bytes_to_lossy_str(strip_ansi_only(l).view_of()) } else { l.clone() }
+            let lo = to_ascii_lower_str(clean_l)
+            bytes += clean_l.len() + 1
             if lo.contains("<button") { buttons += 1 }
             if lo.contains("<input") || lo.contains("<textarea") || lo.contains("<select") { inputs += 1 }
             if lo.contains("<form") { forms += 1 }
@@ -197,10 +292,35 @@ priv fn is_vitest_summary_footer(t: str) -> bool {
         || str_starts_with_ci(t, "exit code") || str_starts_with_ci(t, "exit status")
 }
 
-priv fn is_vitest_failure_heading(t: str) -> bool {
+priv fn is_vitest_fail_block_heading(t: str) -> bool {
     t.starts_with("FAIL ") || t.starts_with("FAIL\t") || t.starts_with("FAIL:")
         || t.starts_with("● ")
+}
+
+priv fn is_vitest_failure_heading(t: str) -> bool {
+    is_vitest_fail_block_heading(t)
         || t.starts_with("× ") || t.starts_with("✗ ") || t.starts_with("✖ ")
+}
+
+priv fn is_vitest_progress_line(t: str) -> bool {
+    t.starts_with("× ") || t.starts_with("✗ ") || t.starts_with("✖ ")
+        || t.starts_with("✓ ") || t.starts_with("✔ ")
+        || (t.starts_with("❯ ") && !has_js_source_loc(t))
+}
+
+priv fn is_progress_before_fail_header(lines: Vec<str>, idx: u64, body_end: u64) -> bool {
+    let j = idx + 1
+    while j < body_end {
+        let nt = lines[j].trim()
+        if nt.is_empty() || is_vitest_progress_line(nt)
+            || is_vitest_section_banner(nt) || is_dom_fold_marker(nt)
+            || is_stream_label_line(nt) {
+            j += 1
+            continue
+        }
+        return is_vitest_fail_block_heading(nt)
+    }
+    false
 }
 
 priv fn is_vitest_section_banner(t: str) -> bool {
@@ -381,14 +501,37 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
             flush_js_lib_frames(mut lib_run, mut dom_and_rest)
             diffs.push(line.clone())
             i += 1
-            // Attach immediate indented value / small unfolded HTML snippet belonging to Expected/Received.
+            // Attach immediate indented value / small unfolded HTML snippet belonging to Expected/Received,
+            // preserving internal blank lines inside small HTML snippets or multi-line diffs.
             while i < n {
                 let nl = block[i]
                 let nt = nl.trim()
-                if nt.is_empty() { break }
+                if nt.is_empty() {
+                    let k = i
+                    while k < n && block[k].trim().is_empty() { k += 1 }
+                    if k >= n { break }
+                    let next_l = block[k]
+                    let next_t = next_l.trim()
+                    if is_dom_fold_marker(next_t) || is_vitest_failure_heading(next_t)
+                        || is_vitest_error_headline(next_t) || is_js_user_frame(next_t)
+                        || is_js_library_frame(next_t) || is_vitest_block_separator(next_t)
+                        || is_stream_label_line(next_t) || is_vitest_summary_footer(next_t)
+                        || is_testing_library_dom_header(next_t) {
+                        break
+                    }
+                    if is_vitest_diff_or_expect_line(next_t)
+                        || next_l.starts_with(" ") || next_l.starts_with("\t")
+                        || is_html_dom_line(next_l) || is_dom_closing_bracket_bytes(trimmed_bytes(next_l)) {
+                        for b in i..k { diffs.push(block[b].clone()) }
+                        i = k
+                        continue
+                    }
+                    break
+                }
                 if is_dom_fold_marker(nt) || is_vitest_failure_heading(nt)
                     || is_vitest_error_headline(nt) || is_js_user_frame(nt)
-                    || is_js_library_frame(nt) || is_vitest_block_separator(nt) {
+                    || is_js_library_frame(nt) || is_vitest_block_separator(nt)
+                    || is_testing_library_dom_header(nt) {
                     break
                 }
                 if is_vitest_diff_or_expect_line(nt) {
@@ -396,7 +539,8 @@ priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
                     i += 1
                     continue
                 }
-                if nl.starts_with(" ") || nl.starts_with("\t") || is_html_dom_line(nl) {
+                if nl.starts_with(" ") || nl.starts_with("\t") || is_html_dom_line(nl)
+                    || is_dom_closing_bracket_bytes(trimmed_bytes(nl)) {
                     diffs.push(nl.clone())
                     i += 1
                 } else {
@@ -473,8 +617,8 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
 
     let preamble: Vec<str> = []
     let pending_dom: Vec<str> = []
-    let blocks: Vec<(str, Vec<str>)> = []
-    let cur_banner = ""
+    let blocks: Vec<(Vec<str>, Vec<str>)> = []
+    let cur_headers: Vec<str> = []
     let cur_block: Vec<str> = []
     let cur_attached_dom: Vec<str> = []
     let in_failures = false
@@ -488,22 +632,25 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
             if in_failures && !cur_block.is_empty() {
                 for dl in cur_attached_dom { cur_block.push(dl.clone()) }
                 cur_attached_dom.clear()
-                blocks.push((cur_banner.clone(), move cur_block))
+                blocks.push((move cur_headers, move cur_block))
+                cur_headers = []
                 cur_block = []
                 in_failures = false
             }
-            cur_banner = line.clone()
+            cur_headers.push(line.clone())
             after_sep = false
             i += 1
             continue
         }
-        if is_vitest_failure_heading(t) {
+        let is_pre_fail_progress = !in_failures && !is_vitest_fail_block_heading(t)
+            && is_vitest_progress_line(t) && is_progress_before_fail_header(lines, i, body_end)
+        if !is_pre_fail_progress && is_vitest_failure_heading(t) {
             if in_failures && !cur_block.is_empty() {
                 for dl in cur_attached_dom { cur_block.push(dl.clone()) }
                 cur_attached_dom.clear()
-                blocks.push((cur_banner.clone(), move cur_block))
+                blocks.push((move cur_headers, move cur_block))
+                cur_headers = []
                 cur_block = []
-                cur_banner = ""
             }
             in_failures = true
             after_sep = false
@@ -516,6 +663,9 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
         if !in_failures {
             // Defer pre-failure folded DOM dumps (and their `stdout |` / `console.log` header)
             // so the failing test name, error class, diff, and user stack frame surface first.
+            // Progress summary lines (` × ...`, ` ✓ ...`, ` ❯ ...` test-file headers) between a
+            // pre-`FAIL` DOM dump and the `FAIL ` header stay in the preamble/header without
+            // releasing the deferred DOM before the assertion and user frame.
             if is_dom_fold_marker(t) {
                 while !preamble.is_empty() && preamble[preamble.len() - 1].trim().is_empty() {
                     let _ = preamble.pop() ?? ""
@@ -527,8 +677,10 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
                 pending_dom.push(line.clone())
             } else if after_sep && is_stream_label_line(t) {
                 pending_dom.push(line.clone())
-            } else {
+            } else if blocks.is_empty() {
                 preamble.push(line.clone())
+            } else {
+                cur_headers.push(line.clone())
             }
             i += 1
             continue
@@ -537,9 +689,9 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
         if is_vitest_block_separator(t) {
             for dl in cur_attached_dom { cur_block.push(dl.clone()) }
             cur_attached_dom.clear()
-            blocks.push((cur_banner.clone(), move cur_block))
+            blocks.push((move cur_headers, move cur_block))
+            cur_headers = []
             cur_block = []
-            cur_banner = ""
             in_failures = false
             after_sep = true
         }
@@ -547,15 +699,17 @@ priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
     }
     if in_failures && !cur_block.is_empty() {
         for dl in cur_attached_dom { cur_block.push(dl.clone()) }
-        blocks.push((cur_banner.clone(), move cur_block))
+        blocks.push((move cur_headers, move cur_block))
+        cur_headers = []
     }
 
     let out: Vec<str> = []
     for l in preamble { out.push(l.clone()) }
-    for (banner, blk) in blocks {
-        if !banner.is_empty() { out.push(banner.clone()) }
+    for (hdrs, blk) in blocks {
+        for h in hdrs { out.push(h.clone()) }
         for l in reorder_single_failure_block(blk) { out.push(l.clone()) }
     }
+    for h in cur_headers { out.push(h.clone()) }
     for l in pending_dom { out.push(l.clone()) }
     for f in footer { out.push(f.clone()) }
     out
@@ -668,4 +822,98 @@ test "explicit --kind test and --verbatim parity on Vue DOM dumps" {
     })
     assert !v_res.compressed
     assert bytes_to_lossy_str(v_res.output.view_of()) == raw
+}
+
+test "ANSI-colored DOM blocks match between fold_dom_blocks and FailureScan indexer" {
+    let a = " FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n"
+    let f = " ❯ src/App.spec.ts:1:2\n"
+    let d_a = "<body>\n"
+    let c_a = "\x1b[36m<body>\x1b[39m\n"
+    let d_b = "<body>\n"
+    for _ in 0u64..498u64 {
+        d_a.push("  <p>A</p>\n")
+        c_a.push("  \x1b[36m<p>\x1b[39mA\x1b[36m</p>\x1b[39m\n")
+        d_b.push("  <p>B</p>\n")
+    }
+    d_a.push("</body>\n")
+    c_a.push("\x1b[36m</body>\x1b[39m\n")
+    d_b.push("</body>\n")
+    let raw = "${a}${c_a}${f} FAIL  src/App.spec.ts > B\nTestingLibraryElementError: Unable to find Save\n${d_b}${f}"
+    let raw_bytes = std.bytes.of_str(raw)
+
+    // Display folder sees both ANSI and plain DOM dumps as D1 and D2
+    let direct_folded = fold_dom_blocks(split_lines_fast(raw))
+    let joined = std.text.join(direct_folded, "\n")
+    assert joined.contains("expand: D1]")
+    assert joined.contains("expand: D2]")
+
+    // .log.idx FailureScan indexes both D1 (exact ANSI slice) and D2 (exact plain slice)
+    let scan = FailureScan {}
+    scan_failures(mut scan, raw_bytes.view_of())
+    finish_suite(mut scan)
+    assert scan.dom_ranges.len() == 2
+    let (a1, b1) = scan.dom_ranges[0]
+    let (a2, b2) = scan.dom_ranges[1]
+    assert bytes_to_lossy_str(raw_bytes.view_of()[a1..b1]) == c_a
+    assert bytes_to_lossy_str(strip_ansi_only(raw_bytes.view_of()[a1..b1]).view_of()) == d_a
+    assert bytes_to_lossy_str(raw_bytes.view_of()[a2..b2]) == d_b
+}
+
+test "pre-FAIL DOM dump with intervening Vitest progress lines still surfaces FAIL and frame first" {
+    let d = "<body>\n"
+    for _ in 0u64..498u64 { d.push("  <p>A</p>\n") }
+    d.push("</body>\n")
+    let raw = "${d} ❯ src/App.spec.ts (2 tests | 1 failed) 12ms\n   ✓ ok 1ms\n × A\n FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n ❯ src/App.spec.ts:1:2\n"
+    let res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    let p_fail = out.find("FAIL  src/App.spec.ts > A") ?? 999999u64
+    let p_err = out.find("TestingLibraryElementError: Unable to find Save") ?? 999999u64
+    let p_frm = out.find("src/App.spec.ts:1:2") ?? 999999u64
+    let p_dom = out.find("... [dom dump: folded ") ?? 999999u64
+    assert p_fail < p_err && p_err < p_frm && p_frm < p_dom
+}
+
+test "small Expected HTML snippet with internal blank line stays intact before Received and frame" {
+    let prefix = ""
+    for i in 0u64..10u64 { prefix.push(" ✓ src/App.spec.ts > ok_$i (1 ms)\n") }
+    let snippet = "Expected:\n<div>\n  <p>one</p>\n\n  <p>two</p>\n</div>\nReceived: null\n"
+    let raw = "${prefix} FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n${snippet} ❯ src/App.spec.ts:1:2\n"
+    let res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    assert !out.contains("[dom dump: folded")
+    assert out.contains(snippet)
+    let p_snip = out.find(snippet) ?? 999999u64
+    let p_frm = out.find("src/App.spec.ts:1:2") ?? 999999u64
+    assert p_snip < p_frm
+}
+
+test "12 HTML context lines inside unified diff hunk are never folded into D1" {
+    let diff = "@@ -1,13 +1,13 @@\n- <p>A</p>\n+ <p>B</p>\n"
+    for _ in 0u64..12u64 { diff.push("  <br />\n") }
+    let raw = " FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n${diff} ❯ src/App.spec.ts:1:2\n"
+    let res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    assert !out.contains("[dom dump: folded")
+    assert out.contains(diff)
+
+    // And when a real DOM dump follows the unified diff, only the real DOM dump becomes D1
+    let real_dom = "<body>\n"
+    for _ in 0u64..20u64 { real_dom.push("  <p>Real</p>\n") }
+    real_dom.push("</body>\n")
+    let combined = " FAIL  src/App.spec.ts > A\nTestingLibraryElementError: Unable to find Save\n${diff}${real_dom} ❯ src/App.spec.ts:1:2\n"
+    let scan = FailureScan {}
+    scan_failures(mut scan, std.bytes.of_str(combined).view_of())
+    finish_suite(mut scan)
+    assert scan.dom_ranges.len() == 1
+    let (a1, b1) = scan.dom_ranges[0]
+    assert bytes_to_lossy_str(std.bytes.of_str(combined).view_of()[a1..b1]) == real_dom
 }
