@@ -2,7 +2,7 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status:** The 28 torture checks cover test comparisons, concurrent repeats, CPU profiles, failure priority, indexed CI logs, capture, redaction, diagnostic retention, session changes, slice budgets, hooks and MCP.
+- **Status:** The 30 torture checks cover test comparisons, concurrent repeats, CPU profiles, failure priority, indexed CI logs, capture, redaction, diagnostic retention, session changes, slice budgets, Vitest DOM trimming, pack secret redaction, raw stdio fidelity, hooks and MCP.
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones

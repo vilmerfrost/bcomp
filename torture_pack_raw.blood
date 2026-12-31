@@ -36,10 +36,11 @@ priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
     let sk_pref = "sk-"
     let sk_canary = "${sk_pref}FakeCanaryKey1234567890abcdef123456"
     let db_canary = "FakeDbCanary9988"
+    let default_canary = "FAKE-CANARY-12345"
     let dsn_scheme = "postgres://"
 
     let md = "# receipt AWS_SESSION_TOKEN=$aws_canary\n## auth Bearer $b_canary password=$p_canary\n"
-    let py = "def connect_receipt(api_key=\"$api_canary\", dsn=\"${dsn_scheme}admin:$db_canary@db.example.com:5432/app\"):\n    return True\n\ndef verify_receipt(token: str, password: str) -> bool:\n    return len(token) > 0\n"
+    let py = "def connect_receipt(api_key=\"$api_canary\", dsn=\"${dsn_scheme}admin:$db_canary@db.example.com:5432/app\"):\n    return True\n\ndef verify_receipt(token: str, password: str) -> bool:\n    return len(token) > 0\n\ndef receipt(token: str = \"\", password: str = \"\"):\n    pass\n\ndef receipt_opt(api_key: str | None = None, secret: Optional[str] = None):\n    pass\n\ndef receipt_secret_default(token: str = \"$default_canary\"):\n    pass\n"
     let ts = "export const RECEIPT_GH = \"$gh_canary\"\nexport const RECEIPT_SK = \"$sk_canary\"\n"
 
     let _ = try { std.sys.write_text(std.path.join(repo, "notes.md"), md)?; true } catch { std.sys.IoError { .. } => false }
@@ -49,6 +50,7 @@ priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
     let canaries: Vec<str> = [
         aws_canary.clone(), b_canary.clone(), p_canary.clone(),
         api_canary.clone(), gh_canary.clone(), sk_canary.clone(), db_canary.clone(),
+        default_canary.clone(),
     ]
 
     let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
@@ -64,6 +66,21 @@ priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
     }
     if !res.capsule.contains("verify_receipt(token: str, password: str)") {
         bad.push("pack mangled harmless type annotations")
+    }
+    if !res.capsule.contains("def receipt(token: str = \"\", password: str = \"\"):") {
+        bad.push("pack mangled typed empty defaults")
+    }
+    if !res.capsule.contains("def receipt_opt(api_key: str | None = None, secret: Optional[str] = None):") {
+        bad.push("pack mangled optional/union typed defaults")
+    }
+    if !res.capsule.contains("def receipt_secret_default(token: str = \"[REDACTED]\"):") {
+        bad.push("pack failed to preserve type on redacted secret default")
+    }
+    if !json_out.contains("def receipt(token: str = \\\"\\\", password: str = \\\"\\\"):") {
+        bad.push("pack json mangled typed empty defaults")
+    }
+    if !json_out.contains("def receipt_secret_default(token: str = \\\"[REDACTED]\\\"):") {
+        bad.push("pack json failed to preserve type on redacted secret default")
     }
     for c in canaries {
         if res.capsule.contains(c) || json_out.contains(c) {
@@ -111,6 +128,12 @@ priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
                 let code = bcomp.filter.exit_status_to_code(po.status)
                 if code != 0 || !po.stdout.contains("[REDACTED]") {
                     bad.push("cli pack ($flag) exit=$code")
+                }
+                if flag.is_empty() && !po.stdout.contains("def receipt(token: str = \"\", password: str = \"\"):") {
+                    bad.push("cli pack text mangled typed empty defaults")
+                }
+                if flag == "--json" && !po.stdout.contains("def receipt(token: str = \\\"\\\", password: str = \\\"\\\"):") {
+                    bad.push("cli pack json mangled typed empty defaults")
                 }
                 for c in canaries {
                     if po.stdout.contains(c) { bad.push("cli pack ($flag) leaked $c") }

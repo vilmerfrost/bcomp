@@ -699,3 +699,76 @@ test "pack_redacts_secrets_across_outlines_capsules_slices_json_and_cache" {
         }
     }
 }
+
+test "pack_preserves_typed_param_defaults_and_redacts_secret_defaults" {
+    // Benign typed parameter defaults stay verbatim (no mangled type or dangling quotes)
+    let empty_sig = "def receipt(token: str = \"\", password: str = \"\"):"
+    assert(bcomp.pack.redact_pack_text(empty_sig) == empty_sig)
+    assert(bcomp.pack.redact_pack_text(bcomp.pack.redact_pack_text(empty_sig)) == empty_sig)
+
+    let union_sig = "def receipt(api_key: str | None = None, secret: Optional[str] = None, token: Option<str> = .None):"
+    assert(bcomp.pack.redact_pack_text(union_sig) == union_sig)
+
+    let harmless_sig = "function auth(token: string = '', key?: string | null = null, secret: string | undefined = undefined, n: int = 0, a: bool = false, b: bool = true, xs: list[str] = [], cfg: dict[str, Any] = {}): void"
+    assert(bcomp.pack.redact_pack_text(harmless_sig) == harmless_sig)
+
+    // Non-empty hardcoded secret defaults keep intact type annotations and balanced quotes
+    let tok_val = "FAKE-TOK-CANARY-99"
+    let pw_val = "FAKE-PW-CANARY-88"
+    let hardcoded_sig = "def receipt(token: str = \"$tok_val\", password: str = \"$pw_val\"):"
+    let want_redacted = "def receipt(token: str = \"[REDACTED]\", password: str = \"[REDACTED]\"):"
+    let got_redacted = bcomp.pack.redact_pack_text(hardcoded_sig)
+    assert(got_redacted == want_redacted)
+    // Idempotent on second pass (e.g. finish_capsule)
+    assert(bcomp.pack.redact_pack_text(got_redacted) == want_redacted)
+
+    let canary = "FAKE-CANARY-SECRET-12345"
+    let canary_sig = "def receipt(token: str = \"$canary\", mode: str = \"fast\"):"
+    let got_canary = bcomp.pack.redact_pack_text(canary_sig)
+    assert(got_canary == "def receipt(token: str = \"[REDACTED]\", mode: str = \"fast\"):")
+    assert(!got_canary.contains(canary))
+
+    let single_q = "def receipt(secret: Optional[str] = '$canary'):"
+    let got_sq = bcomp.pack.redact_pack_text(single_q)
+    assert(got_sq == "def receipt(secret: Optional[str] = '[REDACTED]'):")
+    assert(!got_sq.contains(canary))
+
+    // Non-type secret values after colon must STILL be redacted
+    assert(!bcomp.pack.redact_pack_text("token: $canary").contains(canary))
+    assert(!bcomp.pack.redact_pack_text("token: Option<$canary>").contains(canary))
+    assert(!bcomp.pack.redact_pack_text("token: str | $canary").contains(canary))
+    assert(!bcomp.pack.redact_pack_text("AWS_SESSION_TOKEN=$canary").contains(canary))
+    assert(!bcomp.pack.redact_pack_text("Bearer $canary").contains(canary))
+
+    // End-to-end `bcomp pack` in text and JSON modes
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-typed-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "minimal")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let py = "def receipt(token: str = \"\", password: str = \"\"):\n    pass\n\ndef receipt_opt(api_key: str | None = None, secret: Optional[str] = None):\n    pass\n\ndef receipt_hardcoded(token: str = \"$canary\", password: str = \"$pw_val\"):\n    pass\n"
+        std.sys.write_text(std.path.join(repo, "receipt.py"), py)?
+
+        let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(res.ok)
+        let json = bcomp.pack.format_json_result(res)
+        assert(res.capsule.contains("def receipt(token: str = \"\", password: str = \"\"):"))
+        assert(res.capsule.contains("def receipt_opt(api_key: str | None = None, secret: Optional[str] = None):"))
+        assert(res.capsule.contains("def receipt_hardcoded(token: str = \"[REDACTED]\", password: str = \"[REDACTED]\"):"))
+        assert(json.contains("def receipt(token: str = \\\"\\\", password: str = \\\"\\\"):"))
+        assert(json.contains("def receipt_hardcoded(token: str = \\\"[REDACTED]\\\", password: str = \\\"[REDACTED]\\\"):"))
+        assert(!res.capsule.contains(canary))
+        assert(!res.capsule.contains(pw_val))
+        assert(!json.contains(canary))
+        assert(!json.contains(pw_val))
+    }
+}

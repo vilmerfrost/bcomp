@@ -7,7 +7,7 @@ pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
 pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
 pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
 pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
-pub const PACK_CACHE_VERSION: u32 = 7u32
+pub const PACK_CACHE_VERSION: u32 = 8u32
 
 pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB
@@ -230,8 +230,416 @@ priv fn count_indent(line: str) -> u64 {
     col
 }
 
+priv fn is_hws_byte(b: u8) -> bool {
+    b == 32u8 || b == 9u8
+}
+
+priv fn skip_hws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && is_hws_byte(s.byte(i)) {
+        i = i + 1
+    }
+    i
+}
+
+priv fn is_known_type_ns(w: str) -> bool {
+    w == "std" || w == "typing" || w == "types" || w == "builtins" || w == "collections"
+        || w == "abc" || w == "pydantic" || w == "dataclasses" || w == "pathlib"
+        || w == "datetime" || w == "uuid" || w == "re" || w == "os" || w == "io" || w == "sys"
+}
+
+priv fn is_known_type_word(w: str) -> bool {
+    w == "str" || w == "string" || w == "String" || w == "bytes" || w == "Bytes"
+        || w == "bytearray" || w == "memoryview" || w == "char"
+        || w == "int" || w == "integer" || w == "float" || w == "double"
+        || w == "number" || w == "bigint" || w == "bool" || w == "boolean"
+        || w == "void" || w == "never" || w == "unknown" || w == "any" || w == "Any"
+        || w == "object" || w == "Object"
+        || w == "None" || w == "none" || w == "null" || w == "nil" || w == "undefined"
+        || w == "text" || w == "varchar"
+        || w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "u128" || w == "usize"
+        || w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "i128" || w == "isize"
+        || w == "f32" || w == "f64" || w == "size_t" || w == "ssize_t"
+        || w == "Path" || w == "PathLike" || w == "UUID" || w == "Decimal"
+        || w == "Pattern" || w == "Match" || w == "IO" || w == "TextIO" || w == "BinaryIO"
+        || w == "SecretStr" || w == "SecretBytes"
+        || w == "Option" || w == "Optional" || w == "Result" || w == "Vec"
+        || w == "List" || w == "list" || w == "Dict" || w == "dict"
+        || w == "Set" || w == "set" || w == "FrozenSet" || w == "frozenset"
+        || w == "Tuple" || w == "tuple" || w == "Union"
+        || w == "Sequence" || w == "MutableSequence" || w == "Mapping" || w == "MutableMapping"
+        || w == "Iterable" || w == "Iterator" || w == "AsyncIterable" || w == "AsyncIterator"
+        || w == "Generator" || w == "Callable" || w == "Awaitable" || w == "Coroutine"
+        || w == "Type" || w == "type" || w == "Final" || w == "ClassVar"
+        || w == "Annotated" || w == "Literal"
+        || w == "Array" || w == "ReadonlyArray" || w == "Record"
+        || w == "Map" || w == "WeakMap" || w == "WeakSet" || w == "Promise"
+        || w == "Partial" || w == "Required" || w == "Readonly"
+        || w == "Pick" || w == "Omit" || w == "Exclude" || w == "Extract"
+        || w == "NonNullable" || w == "Nullable"
+        || w == "Box" || w == "Arc" || w == "Rc" || w == "Cow"
+        || w == "Slice" || w == "Span" || w == "View"
+}
+
+priv fn parse_type_suffix(s: str, start: u64) -> u64 {
+    let i = start
+    let arrs: u64 = 0
+    while arrs < 3 && i + 1 < s.len() && s.byte(i) == 91u8 && s.byte(i + 1) == 93u8 {
+        i = i + 2
+        arrs = arrs + 1
+    }
+    if i < s.len() && s.byte(i) == 63u8 {
+        i = i + 1
+    }
+    i
+}
+
+priv fn parse_type_atom(s: str, start: u64, depth: u64) -> Option<u64> {
+    if depth > 6 { return .None }
+    let n = s.len()
+    let i = skip_hws(s, start)
+    if i >= n { return .None }
+
+    if s.byte(i) == 38u8 {
+        i = skip_hws(s, i + 1)
+    }
+    if i < n {
+        let rest = s[i..n]
+        if rest.starts_with("view ") || rest.starts_with("view\t") {
+            i = skip_hws(s, i + 4)
+        } else if rest.starts_with("readonly ") || rest.starts_with("readonly\t") {
+            i = skip_hws(s, i + 8)
+        } else if rest.starts_with("const ") || rest.starts_with("const\t") {
+            i = skip_hws(s, i + 5)
+        }
+    }
+    if i >= n { return .None }
+
+    // Ellipsis inside generic args such as `tuple[str, ...]`
+    if depth > 0 && i + 3 <= n && s.byte(i) == 46u8 && s.byte(i + 1) == 46u8 && s.byte(i + 2) == 46u8 {
+        return .Some(i + 3)
+    }
+
+    // Slice or tuple type `[u8]` / `[string, number]`
+    if s.byte(i) == 91u8 {
+        let p = i + 1
+        let .Some(first_end) = parse_type_expr(s, p, depth + 1) else { return .None }
+        p = skip_hws(s, first_end)
+        while p < n && s.byte(p) == 44u8 {
+            let .Some(next_end) = parse_type_expr(s, p + 1, depth + 1) else { return .None }
+            p = skip_hws(s, next_end)
+        }
+        if p >= n || s.byte(p) != 93u8 { return .None }
+        return .Some(parse_type_suffix(s, p + 1))
+    }
+
+    // Parenthesized type `(str | None)`
+    if s.byte(i) == 40u8 {
+        let .Some(inner_end) = parse_type_expr(s, i + 1, depth + 1) else { return .None }
+        let p = skip_hws(s, inner_end)
+        if p >= n || s.byte(p) != 41u8 { return .None }
+        return .Some(parse_type_suffix(s, p + 1))
+    }
+
+    if !is_ident_start_byte(s.byte(i)) { return .None }
+    let segs: u64 = 0
+    while segs < 4 {
+        let w_start = i
+        while i < n && is_ident_byte(s.byte(i)) {
+            i = i + 1
+        }
+        let word = s[w_start..i]
+        if i < n && s.byte(i) == 46u8 {
+            if !is_known_type_ns(word) { return .None }
+            i = i + 1
+            if i >= n || !is_ident_start_byte(s.byte(i)) { return .None }
+            segs = segs + 1
+            continue
+        }
+        if !is_known_type_word(word) { return .None }
+        break
+    }
+    if segs >= 4 { return .None }
+
+    // Optional generic args `[...]` or `<...>`
+    if i < n && (s.byte(i) == 91u8 || s.byte(i) == 60u8) {
+        let close_b: u8 = if s.byte(i) == 91u8 { 93u8 } else { 62u8 }
+        let p = i + 1
+        let .Some(first_end) = parse_type_expr(s, p, depth + 1) else { return .None }
+        p = skip_hws(s, first_end)
+        while p < n && s.byte(p) == 44u8 {
+            let .Some(next_end) = parse_type_expr(s, p + 1, depth + 1) else { return .None }
+            p = skip_hws(s, next_end)
+        }
+        if p >= n || s.byte(p) != close_b { return .None }
+        i = p + 1
+    }
+
+    .Some(parse_type_suffix(s, i))
+}
+
+priv fn parse_type_expr(s: str, start: u64, depth: u64) -> Option<u64> {
+    let .Some(end) = parse_type_atom(s, start, depth) else { return .None }
+    let n = s.len()
+    loop {
+        let next = skip_hws(s, end)
+        if next < n && (s.byte(next) == 124u8 || s.byte(next) == 38u8) {
+            if next + 1 < n && s.byte(next + 1) == s.byte(next) { break }
+            let .Some(rhs_end) = parse_type_atom(s, next + 1, depth) else { return .None }
+            end = rhs_end
+        } else {
+            break
+        }
+    }
+    .Some(end)
+}
+
+priv fn scan_quoted_same_line(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start >= n { return .None }
+    let q = s.byte(start)
+    if q != 34u8 && q != 39u8 && q != 96u8 { return .None }
+    if q != 96u8 && start + 2 < n && s.byte(start + 1) == q && s.byte(start + 2) == q {
+        let i = start + 3
+        while i + 2 < n {
+            let ch = s.byte(i)
+            if ch == 10u8 || ch == 13u8 { return .None }
+            if ch == 92u8 {
+                if i + 1 >= n || s.byte(i + 1) == 10u8 || s.byte(i + 1) == 13u8 { return .None }
+                i = i + 2
+                continue
+            }
+            if ch == q && s.byte(i + 1) == q && s.byte(i + 2) == q {
+                return .Some(i + 3)
+            }
+            i = i + 1
+        }
+        return .None
+    }
+    let i = start + 1
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 10u8 || ch == 13u8 { return .None }
+        if ch == 92u8 {
+            if i + 1 >= n || s.byte(i + 1) == 10u8 || s.byte(i + 1) == 13u8 { return .None }
+            i = i + 2
+            continue
+        }
+        if ch == q {
+            return .Some(i + 1)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn scan_default_expr_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    let paren: u64 = 0
+    let bracket: u64 = 0
+    let brace: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 10u8 || ch == 13u8 {
+            break
+        }
+        if ch == 34u8 || ch == 39u8 || ch == 96u8 {
+            let .Some(after_q) = scan_quoted_same_line(s, i) else { return .None }
+            i = after_q
+            continue
+        }
+        if paren == 0 && bracket == 0 && brace == 0 {
+            if ch == 44u8 || ch == 41u8 || ch == 125u8 || ch == 93u8 || ch == 59u8 || ch == 35u8 {
+                break
+            }
+            if ch == 47u8 && i + 1 < n && s.byte(i + 1) == 47u8 {
+                break
+            }
+        }
+        if ch == 40u8 { paren = paren + 1 }
+        else if ch == 41u8 { if paren == 0 { break } else { paren = paren - 1 } }
+        else if ch == 91u8 { bracket = bracket + 1 }
+        else if ch == 93u8 { if bracket == 0 { break } else { bracket = bracket - 1 } }
+        else if ch == 123u8 { brace = brace + 1 }
+        else if ch == 125u8 { if brace == 0 { break } else { brace = brace - 1 } }
+        i = i + 1
+    }
+    if paren != 0 || bracket != 0 || brace != 0 {
+        return .None
+    }
+    let end = i
+    while end > start && is_hws_byte(s.byte(end - 1)) {
+        end = end - 1
+    }
+    if end <= start { .None } else { .Some(end) }
+}
+
+priv fn is_harmless_default(v: str) -> bool {
+    let t = v.trim()
+    t == "\"\"" || t == "''" || t == "``" || t == "\"\"\"\"\"\"" || t == "''''''"
+        || t == "b\"\"" || t == "b''" || t == "r\"\"" || t == "r''"
+        || t == "u\"\"" || t == "u''" || t == "f\"\"" || t == "f''"
+        || t == "B\"\"" || t == "B''" || t == "R\"\"" || t == "R''"
+        || t == "\"[REDACTED]\"" || t == "'[REDACTED]'" || t == "[REDACTED]"
+        || t == "None" || t == "none" || t == "null" || t == "nil" || t == "undefined"
+        || t == "false" || t == "False" || t == "true" || t == "True"
+        || t == "0" || t == "0.0" || t == "0u8" || t == "0u32" || t == "0u64"
+        || t == "0i32" || t == "0i64" || t == "0.0f64"
+        || t == "[]" || t == "{}" || t == "()"
+        || t == ".None" || t == "Option.None" || t == "Option::None" || t == "std.Option.None"
+        || t == "Vec.new()" || t == "Map.new()" || t == "Set.new()"
+}
+
+priv fn redact_typed_default(ident: str, default_str: str) -> str {
+    let prefix = "${ident}="
+    let probe = "${prefix}${default_str}"
+    let redacted = bsafe.redact.redact(probe)
+    if redacted.starts_with(prefix) {
+        redacted[prefix.len()..redacted.len()].clone()
+    } else {
+        "[REDACTED]"
+    }
+}
+
+priv fn is_typed_param_terminator(s: str, pos: u64) -> bool {
+    let n = s.len()
+    if pos >= n { return true }
+    let ch = s.byte(pos)
+    ch == 44u8 || ch == 41u8 || ch == 125u8 || ch == 59u8 || ch == 35u8 || ch == 10u8 || ch == 13u8
+        || (ch == 45u8 && pos + 1 < n && s.byte(pos + 1) == 62u8)
+        || (ch == 47u8 && pos + 1 < n && s.byte(pos + 1) == 47u8)
+}
+
+priv fn match_typed_param(s: str, id_start: u64) -> Option<(u64, str)> {
+    let n = s.len()
+    if id_start >= n || !is_ident_start_byte(s.byte(id_start)) { return .None }
+    if id_start > 0 {
+        let prev = s.byte(id_start - 1)
+        if is_ident_byte(prev) || prev == 45u8 || prev == 34u8 || prev == 39u8 || prev == 96u8 || prev == 58u8 {
+            return .None
+        }
+    }
+    let id_end = id_start
+    while id_end < n && is_ident_byte(s.byte(id_end)) {
+        id_end = id_end + 1
+    }
+    let ident = s[id_start..id_end]
+    let p = id_end
+    if p < n && s.byte(p) == 63u8 {
+        p = p + 1
+    }
+    p = skip_hws(s, p)
+    if p >= n || s.byte(p) != 58u8 { return .None }
+    if p + 1 < n && (s.byte(p + 1) == 58u8 || s.byte(p + 1) == 61u8) { return .None }
+    if p + 2 < n && s.byte(p + 1) == 47u8 && s.byte(p + 2) == 47u8 { return .None }
+
+    let .Some(type_end) = parse_type_expr(s, p + 1, 0) else { return .None }
+    let after_type = skip_hws(s, type_end)
+    if after_type < n && s.byte(after_type) == 61u8 {
+        if after_type + 1 < n && (s.byte(after_type + 1) == 61u8 || s.byte(after_type + 1) == 62u8) {
+            return .None
+        }
+        let val_start = skip_hws(s, after_type + 1)
+        let .Some(val_end) = scan_default_expr_end(s, val_start) else { return .None }
+        let val_str = s[val_start..val_end]
+        if is_harmless_default(val_str) {
+            return .Some((val_end, s[id_start..val_end].clone()))
+        }
+        let safe_val = redact_typed_default(ident, val_str)
+        return .Some((val_end, "${s[id_start..val_start]}${safe_val}"))
+    }
+    if is_typed_param_terminator(s, after_type) {
+        return .Some((type_end, s[id_start..type_end].clone()))
+    }
+    .None
+}
+
+priv fn restore_pack_placeholders(text: str, prefix: str, slots: Vec<str>) -> str {
+    let n = text.len()
+    let pn = prefix.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    let i: u64 = 0
+    while i < n {
+        if i + pn + 2 < n && text.byte(i) == prefix.byte(0) && text[i..i + pn] == prefix {
+            let j = i + pn
+            let num_start = j
+            let idx: u64 = 0
+            while j < n && text.byte(j) >= 48u8 && text.byte(j) <= 57u8 {
+                idx = idx * 10 + (text.byte(j) - 48u8).to_u64()
+                j = j + 1
+            }
+            if j > num_start && j + 1 < n && text.byte(j) == 95u8 && text.byte(j + 1) == 95u8 && idx < slots.len() {
+                out.push_str(slots[idx])
+                i = j + 2
+                continue
+            }
+        }
+        out.push_byte(text.byte(i))
+        i = i + 1
+    }
+    out.to_str() ?? text.clone()
+}
+
+pub fn redact_pack_text(s: str) -> str {
+    if !s.contains(":") {
+        return bsafe.redact.redact(s)
+    }
+    let prefix = "__BCOMP_TP_"
+    while s.contains(prefix) {
+        prefix = "${prefix}X_"
+    }
+    let n = s.len()
+    let shielded = std.bytes.Bytes.with_capacity(n + 32)
+    let slots: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 34u8 || ch == 96u8 {
+            if scan_quoted_same_line(s, i) is .Some(after_q) {
+                shielded.push_str(s[i..after_q])
+                i = after_q
+                continue
+            }
+            // Unclosed quote on this line: copy through line end so bsafe handles it verbatim.
+            let line_end = i + 1
+            while line_end < n && s.byte(line_end) != 10u8 {
+                line_end = line_end + 1
+            }
+            shielded.push_str(s[i..line_end])
+            i = line_end
+            continue
+        }
+        if ch == 39u8 && (i == 0 || !is_ident_byte(s.byte(i - 1))) {
+            if scan_quoted_same_line(s, i) is .Some(after_q) {
+                shielded.push_str(s[i..after_q])
+                i = after_q
+                continue
+            }
+        }
+        if is_ident_start_byte(ch) {
+            if match_typed_param(s, i) is .Some((end_pos, replacement)) {
+                let slot_idx = slots.len()
+                slots.push(move replacement)
+                shielded.push_str(prefix)
+                shielded.push_str(std.text.show(slot_idx))
+                shielded.push_str("__")
+                i = end_pos
+                continue
+            }
+        }
+        shielded.push_byte(ch)
+        i = i + 1
+    }
+    if slots.is_empty() {
+        return bsafe.redact.redact(s)
+    }
+    let redacted = bsafe.redact.redact(shielded.to_str() ?? s)
+    restore_pack_placeholders(redacted, prefix, slots)
+}
+
 priv fn collapse_ws_bounded(s: str, max_len: u64) -> str {
-    let safe = bsafe.redact.redact(s)
+    let safe = redact_pack_text(s)
     let b = std.bytes.Bytes.with_capacity(std.num.min<u64>(safe.len(), max_len + 4))
     let prev_space = true
     for i in 0..safe.len() {
@@ -1230,7 +1638,7 @@ pub fn extract_toml_outline(text: str) -> Vec<SymbolOutline> {
                     line_start: (i + 1).to_u32(),
                     line_end: (i + 1).to_u32(),
                     kind: "section",
-                    name: bsafe.redact.redact(inner),
+                    name: redact_pack_text(inner),
                     signature: collapse_ws_bounded(trimmed, MAX_SIG_CHARS),
                 })
             }
@@ -1339,7 +1747,7 @@ priv fn build_content_terms(symbols: Vec<SymbolOutline>, text: str) -> str {
         if tr.is_empty() || tr.starts_with("import ") || tr.starts_with("from ") || tr.starts_with("#include ") {
             continue
         }
-        collect_terms_from_slice(bsafe.redact.redact(tr), mut seen, mut out, max_bytes, max_terms)
+        collect_terms_from_slice(redact_pack_text(tr), mut seen, mut out, max_bytes, max_terms)
         if out.len() >= max_bytes || seen.len() >= max_terms {
             break
         }
@@ -3541,7 +3949,7 @@ priv fn append_slices(repo: str, f: IndexedFile, syms: Vec<SymbolOutline>, terms
         if start == 0 || start > lines.len() { continue }
         let limit = std.num.min(lines.len(), std.num.max(start, sym.line_end.to_u64()))
         let slice = PackSlice {
-            path: f.rel_path.clone(), symbol: bsafe.redact.redact(sym.name),
+            path: f.rel_path.clone(), symbol: redact_pack_text(sym.name),
             start_line: start, end_line: limit,
             reason: if hit.score > 0 { "task match" } else { "target definition" },
         }
@@ -3566,7 +3974,7 @@ priv fn finish_capsule(move prelim_body: str, budget: u64, full_target_tokens: u
     tests: u64, commits: u64, cache_status: str, elapsed_ms: f64) -> str {
     // Redact any residual secrets before budget measurement and truncation so no secret can ever
     // be emitted or split across a truncation boundary.
-    prelim_body = bsafe.redact.redact(prelim_body)
+    prelim_body = redact_pack_text(prelim_body)
     // Compute exact footer and verify final output NEVER exceeds budget tokens
     let max_bytes = budget * 4
     let est_with_footer = bcomp.filter.est_tokens(prelim_body.len() + 140)
@@ -3780,7 +4188,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
         if hits {
             matched_commits.push(PackedCommit {
                 hash: c.hash.clone(),
-                subject: bsafe.redact.redact(c.subject),
+                subject: redact_pack_text(c.subject),
             })
         }
     }
@@ -4022,7 +4430,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
         ok: true,
         error: "",
         repo_name: move repo_name,
-        task: bsafe.redact.redact(opts.task),
+        task: redact_pack_text(opts.task),
         budget_tokens: budget,
         output_tokens: actual_out_tokens,
         full_target_tokens: full_target_tokens,
