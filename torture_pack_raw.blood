@@ -2430,6 +2430,164 @@ priv fn check_cold_stress_11_regressions(work: str, mut bad: Vec<str>, include_3
     }
 }
 
+priv fn check_cold_stress_12_regressions(work: str, mut bad: Vec<str>, include_33mb: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    // 1. P0: Truncated multiline secret (`API_KEY="abc\nFAKECANARY64321\nxyz"\n`) at 64B cap
+    let ml_dir = std.path.join(work, "cs12_ml64_out")
+    let r_ml = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: ml_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf '%064d\\nAPI_KEY=\"abc\\nFAKECANARY64321\\nxyz\"\\n' 0"],
+        max_capture_bytes: 64,
+        pulse_secs: 0,
+    }, false)
+    let ml_out = std.text.from_utf8_lossy(r_ml.stdout.view_of())
+    let ml_raw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", ml_dir, true) ?? []).view_of())
+    let ml_om = bcomp.filter.fmt_u64_commas(r_ml.stdout_omitted_bytes)
+    if r_ml.exit_code != 0 || ml_out.contains("FAKECANARY64321") || ml_raw.contains("FAKECANARY64321")
+        || ml_out.contains("xyz\"") || ml_raw.contains("xyz\"")
+        || !ml_out.contains("omitted $ml_om middle bytes")
+        || !ml_out.contains("(omitted ${ml_om}B)")
+    {
+        bad.push("cs12 trunc64 multiline secret or omission mismatch")
+    }
+
+    // 2. P1: Binary passthrough above `--max-capture-bytes 64` (Repro A = 102B, Repro B = 81B, 0 captures)
+    let ba_dir = std.path.join(work, "cs12_bin_a")
+    let r_ba = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: ba_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf '\\000%0100d\\n' 0"],
+        max_capture_bytes: 64,
+        force_compress: true,
+        pulse_secs: 0,
+    }, false)
+    if r_ba.exit_code != 0 || !r_ba.bypassed || !r_ba.raw_path.is_empty()
+        || r_ba.stdout.len() != 102 || r_ba.stdout[0] != 0u8
+        || bcomp.filter.read_raw_capture("latest", ba_dir, true).is_some()
+    {
+        bad.push("cs12 bin repro A cap64 len=${r_ba.stdout.len()}")
+    }
+
+    let bb_dir = std.path.join(work, "cs12_bin_b")
+    let r_bb = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: bb_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf '%040d\\000%040d' 0 0"],
+        max_capture_bytes: 64,
+        pulse_secs: 0,
+    }, false)
+    if r_bb.exit_code != 0 || !r_bb.bypassed || !r_bb.raw_path.is_empty()
+        || r_bb.stdout.len() != 81 || r_bb.stdout[40] != 0u8
+        || bcomp.filter.read_raw_capture("latest", bb_dir, true).is_some()
+    {
+        bad.push("cs12 bin repro B cap64 len=${r_bb.stdout.len()}")
+    }
+
+    // 3. Minor: Blood compiler refusal indexed as `F1` in `bcomp ci --json` & `expand F1`
+    let ref_dir = std.path.join(work, "cs12_blood_refused")
+    let ref_log = "refused broken.one: [check] rejected untyped_literal: the literal has no type from its slot (broken.one) at broken.blood:2:21 (expr 2)\nlisted=0 picked=1 executed=0 passed=0 failed=0 skipped=0 refused=1\n"
+    let ci_ref = bcomp.filter.ci_report(std.bytes.of_str(ref_log).view_of(), true, ref_dir) ?? ""
+    let ex_ref = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", ref_dir, true) ?? []).view_of())
+    if !ci_ref.contains("\"id\":\"F1\"") || !ci_ref.contains("\"name\":\"broken.one\"")
+        || !ci_ref.contains("\"frame\":\"broken.blood:2:21\"")
+        || !ci_ref.contains("\"rerun\":\"blood test broken.one\"")
+        || !ex_ref.contains("refused broken.one:") || ex_ref.contains("listed=0")
+    {
+        bad.push("cs12 blood refused F1 indexing")
+    }
+
+    // 4. 33.5 MiB default-cap multiline secret + live CLI binary passthrough (Repro A, B, C)
+    if include_33mb {
+        let big_ml = bcomp.filter.bounded_capture_new(bcomp.filter.DEFAULT_MAX_CAPTURE_BYTES)
+        let block = "${"0".repeat(65535)}\n"
+        let block_b = std.bytes.of_str(block)
+        // 16.5 MiB (264 * 64 KiB) before `API_KEY="abc\n` so it lands in omitted middle
+        for _ in 0u64..264u64 {
+            bcomp.filter.bounded_capture_push(mut big_ml, block_b.view_of())
+        }
+        bcomp.filter.bounded_capture_push(mut big_ml, std.bytes.of_str("API_KEY=\"abc\n").view_of())
+        // 1.5 MiB (24 * 64 KiB) middle filler -> `FAKECANARY64321\nxyz"\n` lands INSIDE kept 16 MiB tail
+        for _ in 0u64..24u64 {
+            bcomp.filter.bounded_capture_push(mut big_ml, block_b.view_of())
+        }
+        bcomp.filter.bounded_capture_push(mut big_ml, std.bytes.of_str("FAKECANARY64321\nxyz\"\nsafe_tail_ok\n").view_of())
+        // 15.5 MiB (248 * 64 KiB) trailing filler -> total ~33.5 MiB
+        for _ in 0u64..248u64 {
+            bcomp.filter.bounded_capture_push(mut big_ml, block_b.view_of())
+        }
+        let total_33 = big_ml.total_bytes
+        let (assembled_33, om_33) = bcomp.filter.bounded_capture_assemble_with_omitted(move big_ml)
+        let d_33 = std.path.join(work, "cs12_33mb_ml")
+        let f_33 = bcomp.filter.filter_bytes(assembled_33.view_of(), bcomp.filter.FilterOptions {
+            boundary: .ToolResult,
+            save_raw_dir: d_33.clone(),
+            capture_drained_bytes: total_33,
+            capture_omitted_bytes: om_33,
+        })
+        let out_33 = std.text.from_utf8_lossy(f_33.output.view_of())
+        let raw_33 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", d_33, true) ?? []).view_of())
+        let om_33_s = bcomp.filter.fmt_u64_commas(om_33)
+        if out_33.contains("FAKECANARY64321") || raw_33.contains("FAKECANARY64321")
+            || !raw_33.contains("safe_tail_ok\n")
+            || !raw_33.contains("omitted $om_33_s middle bytes")
+            || !out_33.contains("(omitted ${om_33_s}B)")
+            || (out_33.contains("bcomp capture cap reached") && !out_33.contains("omitted $om_33_s middle bytes"))
+        {
+            bad.push("cs12 33.5MiB default-cap multiline secret")
+        }
+    }
+
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let cli_a_dir = std.path.join(work, "cs12_cli_bin_a")
+        let cmd_a = std.sys.command("/bin/sh")
+        cmd_a.args = ["-c", "printf '\\000%0100d\\n' 0 | \"$$1\" run --max-capture-bytes 64 --force-compress --save-raw-dir \"$$2\" -- cat | wc -c", "sh", self_bin.clone(), cli_a_dir.clone()]
+        cmd_a.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(cmd_a)) is .Ok(po) {
+            if bcomp.filter.exit_status_to_code(po.status) != 0 || po.stdout.trim() != "102"
+                || bcomp.filter.read_raw_capture("latest", cli_a_dir, true).is_some()
+            {
+                bad.push("cs12 cli bin repro A got=${po.stdout.trim()}")
+            }
+        } else {
+            bad.push("cs12 cli bin repro A spawn failed")
+        }
+
+        let cli_b_dir = std.path.join(work, "cs12_cli_bin_b")
+        let cmd_b = std.sys.command("/bin/sh")
+        cmd_b.args = ["-c", "printf '%040d\\000%040d' 0 0 | \"$$1\" run --max-capture-bytes 64 --save-raw-dir \"$$2\" -- cat | wc -c", "sh", self_bin.clone(), cli_b_dir.clone()]
+        cmd_b.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(cmd_b)) is .Ok(po) {
+            if bcomp.filter.exit_status_to_code(po.status) != 0 || po.stdout.trim() != "81"
+                || bcomp.filter.read_raw_capture("latest", cli_b_dir, true).is_some()
+            {
+                bad.push("cs12 cli bin repro B got=${po.stdout.trim()}")
+            }
+        } else {
+            bad.push("cs12 cli bin repro B spawn failed")
+        }
+
+        if include_33mb {
+            let cli_c_dir = std.path.join(work, "cs12_cli_bin_c")
+            let cmd_c = std.sys.command("/bin/sh")
+            cmd_c.args = ["-c", "(printf '\\000'; dd if=/dev/zero bs=1048576 count=32 2>/dev/null; printf '%0128d' 0) | \"$$1\" run --save-raw-dir \"$$2\" -- cat | wc -c", "sh", self_bin, cli_c_dir.clone()]
+            cmd_c.timeout_ns = 20000000000
+            if (try std.sys.Process.run_status(cmd_c)) is .Ok(po) {
+                if bcomp.filter.exit_status_to_code(po.status) != 0 || po.stdout.trim() != "33554561"
+                    || bcomp.filter.read_raw_capture("latest", cli_c_dir, true).is_some()
+                {
+                    bad.push("cs12 cli bin repro C 33.5MiB got=${po.stdout.trim()}")
+                }
+            } else {
+                bad.push("cs12 cli bin repro C spawn failed")
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -2456,6 +2614,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_9_live_jest(work, mut bad)
     check_cold_stress_10_regressions(work, mut bad)
     check_cold_stress_11_regressions(work, mut bad, true)
+    check_cold_stress_12_regressions(work, mut bad, true)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
@@ -2563,6 +2722,17 @@ test "torture 30 cold stress 11 truncated secret, jest path, ctime pack, pipelin
         defer cleanup_dir(work)
         let bad: Vec<str> = []
         check_cold_stress_11_regressions(work, mut bad, false)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 12 multiline secret truncation, binary passthrough and blood refusals pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let work = make_work_dir("t30u-cs12")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_12_regressions(work, mut bad, false)
         if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
         assert bad.is_empty()
     }

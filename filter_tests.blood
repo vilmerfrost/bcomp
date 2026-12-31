@@ -3141,3 +3141,163 @@ test "jest runTestsByPath handles bracketed paths and ci indexes compiler errors
         assert rb2.failures.len() == 1 && rb2.failures[0].id == "F1" && rb2.failures[0].rerun == "blood test"
     }
 }
+
+test "truncated multiline secrets redact across omitted middle with consistent omission counts" {
+    // 1. Exact 64B repro: opening `API_KEY="abc\n` split across omitted middle + trimmed tail line
+    let c1 = bounded_capture_new(64)
+    let s1 = "${"0".repeat(64)}\nAPI_KEY=\"abc\nFAKECANARY64321\nxyz\"\n"
+    bounded_capture_push(mut c1, std.bytes.of_str(s1).view_of())
+    let (a1_bytes, om1) = bounded_capture_assemble_with_omitted(move c1)
+    let a1 = std.text.from_utf8_lossy(redact_secrets(a1_bytes.view_of()).view_of())
+    assert !a1.contains("FAKECANARY64321") && !a1.contains("xyz\"")
+    assert a1.contains("omitted ${fmt_u64_commas(om1)} middle bytes")
+
+    // 2. Single-quoted multiline secret with escaped quote, preserving trailing safe line
+    let c2 = bounded_capture_new(64)
+    let s2 = "${"0".repeat(70)}\nMY_SECRET='a\\'b\nCANARY_SQ_77\nend'\nsafe_after_sq\n"
+    bounded_capture_push(mut c2, std.bytes.of_str(s2).view_of())
+    let a2 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c2).view_of()).view_of())
+    assert !a2.contains("CANARY_SQ_77") && a2.contains("safe_after_sq\n")
+
+    // 3. Triple-quoted multiline secret split across omitted middle
+    let c3 = bounded_capture_new(64)
+    let s3 = "${"0".repeat(70)}\ntoken=\"\"\"head\nCANARY_TQ_88\ntail\"\"\"\nsafe_after_tq\n"
+    bounded_capture_push(mut c3, std.bytes.of_str(s3).view_of())
+    let a3 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c3).view_of()).view_of())
+    assert !a3.contains("CANARY_TQ_88") && a3.contains("safe_after_tq\n")
+
+    // 4. Unclosed multiline secret spanning head -> omitted middle -> EOF (no closing quote)
+    let c4 = bounded_capture_new(64)
+    let s4 = "API_KEY=\"HEAD_SEC_1\nHEAD_SEC_2\n${"m".repeat(80)}\nTAIL_SEC_EOF\n"
+    bounded_capture_push(mut c4, std.bytes.of_str(s4).view_of())
+    let a4 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c4).view_of()).view_of())
+    assert !a4.contains("HEAD_SEC_1") && !a4.contains("HEAD_SEC_2") && !a4.contains("TAIL_SEC_EOF")
+
+    // 5. PEM block truncated before `-----END` (unclosed PEM in tail)
+    let c5 = bounded_capture_new(128)
+    let s5 = "ok_head\n${"p".repeat(120)}\n-----BEGIN PRIVATE KEY-----\n${"A".repeat(120)}\nPEM_UNCLOSED_CANARY\n"
+    bounded_capture_push(mut c5, std.bytes.of_str(s5).view_of())
+    let a5 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c5).view_of()).view_of())
+    assert !a5.contains("PEM_UNCLOSED_CANARY") && a5.contains("[REDACTED:private_key]")
+
+    // 6. YAML block scalar truncated across omitted middle
+    let c6 = bounded_capture_new(64)
+    let s6 = "${"0".repeat(70)}\npassword: |\n  line_one\n  YAML_CANARY_99\nnext_key: ok\n"
+    bounded_capture_push(mut c6, std.bytes.of_str(s6).view_of())
+    let a6 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c6).view_of()).view_of())
+    assert !a6.contains("YAML_CANARY_99") && a6.contains("next_key: ok\n")
+
+    // 7. Live `run_wrapped_command_captured` 64B repro on stdout & stderr + `raw latest` + single consistent omission count
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs12-ml-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let out_dir = tmp.join("logs_out")?
+        let r_out = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: out_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '%064d\\nAPI_KEY=\"abc\\nFAKECANARY64321\\nxyz\"\\n' 0"],
+            max_capture_bytes: 64,
+            pulse_secs: 0,
+        }, false)
+        let out_txt = std.text.from_utf8_lossy(r_out.stdout.view_of())
+        let out_raw = std.text.from_utf8_lossy((read_raw_capture("latest", out_dir, true) ?? []).view_of())
+        assert r_out.exit_code == 0 && !out_txt.contains("FAKECANARY64321") && !out_raw.contains("FAKECANARY64321")
+        assert !out_txt.contains("xyz\"") && !out_raw.contains("xyz\"")
+        let om_str = fmt_u64_commas(r_out.stdout_omitted_bytes)
+        assert out_txt.contains("omitted $om_str middle bytes")
+        assert out_txt.contains("(omitted ${om_str}B)")
+
+        let err_dir = tmp.join("logs_err")?
+        let r_err = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: err_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '%064d\\nAPI_KEY=\"abc\\nFAKECANARY64321\\nxyz\"\\n' 0 >&2"],
+            max_capture_bytes: 64,
+            pulse_secs: 0,
+        }, false)
+        let err_txt = std.text.from_utf8_lossy(r_err.stderr.view_of())
+        let err_raw = std.text.from_utf8_lossy((read_raw_capture("latest", err_dir, true) ?? []).view_of())
+        assert r_err.exit_code == 0 && !err_txt.contains("FAKECANARY64321") && !err_raw.contains("FAKECANARY64321")
+        let eom_str = fmt_u64_commas(r_err.stderr_omitted_bytes)
+        assert err_txt.contains("omitted $eom_str middle bytes")
+        assert err_txt.contains("(omitted ${eom_str}B)")
+    }
+}
+
+test "binary passthrough above max-capture-bytes preserves exact bytes with zero captures" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs12-bin-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Repro A: head NUL + 100 digits + newline = 102 bytes with cap 64 + --force-compress + --save-raw-dir
+        let d_a = tmp.join("bin_a")?
+        let r_a = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: d_a.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '\\000%0100d\\n' 0"],
+            max_capture_bytes: 64,
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        assert r_a.exit_code == 0 && r_a.bypassed && r_a.raw_path.is_empty()
+        assert r_a.stdout.len() == 102 && r_a.stdout[0] == 0u8 && r_a.stdout[101] == 10u8
+        assert read_raw_capture("latest", d_a, true).is_none()
+
+        // Repro B: 40 digits + NUL at byte 40 + 40 digits = 81 bytes with cap 64 + --save-raw-dir
+        let d_b = tmp.join("bin_b")?
+        let r_b = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: d_b.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '%040d\\000%040d' 0 0"],
+            max_capture_bytes: 64,
+            pulse_secs: 0,
+        }, false)
+        assert r_b.exit_code == 0 && r_b.bypassed && r_b.raw_path.is_empty()
+        assert r_b.stdout.len() == 81 && r_b.stdout[40] == 0u8
+        assert read_raw_capture("latest", d_b, true).is_none()
+
+        // Late NUL arriving after middle bytes were already discarded still emits 0 captures & 0 [bcomp framing
+        let c_late = bounded_capture_new(64)
+        bounded_capture_push(mut c_late, std.bytes.of_str("A".repeat(200)).view_of())
+        let nul_tail = std.bytes.Bytes.new()
+        nul_tail.push_byte(0u8)
+        nul_tail.push_str("B".repeat(50))
+        bounded_capture_push(mut c_late, nul_tail.view_of())
+        assert c_late.saw_nul && c_late.truncated
+        let (late_bytes, _) = bounded_capture_assemble_with_omitted(move c_late)
+        let late_s = std.text.from_utf8_lossy(late_bytes.view_of())
+        assert !late_s.contains("bcomp capture cap reached") && !late_s.contains("[bcomp:")
+    }
+}
+
+test "blood compiler refusal lines index as F1 in ci json and expand cleanly" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs12-ref-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let log1 = "refused broken.one: [check] rejected untyped_literal: the literal has no type from its slot (broken.one) at broken.blood:2:21 (expr 2)\nlisted=0 picked=1 executed=0 passed=0 failed=0 skipped=0 refused=1\n"
+        let d1 = tmp.join("r1")?
+        let r1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(log1).view_of(), true, d1) ?? "")?
+        assert r1.failures.len() == 1
+        assert r1.failures[0].id == "F1"
+        assert r1.failures[0].name == "broken.one"
+        assert r1.failures[0].frame == "broken.blood:2:21"
+        assert r1.failures[0].assertion.contains("[check] rejected untyped_literal")
+        assert r1.failures[0].rerun == "blood test broken.one"
+        let ex1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d1, true) ?? []).view_of())
+        assert ex1.contains("refused broken.one:") && ex1.contains("untyped_literal") && !ex1.contains("listed=0")
+
+        // Multiple refused tests stay distinct (`F1`, `F2`) with separate expand slices
+        let log2 = "refused broken.one: [check] rejected untyped_literal: no type at broken.blood:2:21 (expr 2)\nrefused broken.two: [check] rejected unknown_ident: missing `x` at broken.blood:9:5\nlisted=0 picked=2 executed=0 passed=0 failed=0 skipped=0 refused=2\n"
+        let d2 = tmp.join("r2")?
+        let r2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(log2).view_of(), true, d2) ?? "")?
+        assert r2.failures.len() == 2
+        assert r2.failures[0].id == "F1" && r2.failures[0].name == "broken.one" && r2.failures[0].frame == "broken.blood:2:21"
+        assert r2.failures[1].id == "F2" && r2.failures[1].name == "broken.two" && r2.failures[1].frame == "broken.blood:9:5"
+        let ex2_1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d2, true) ?? []).view_of())
+        let ex2_2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d2, true) ?? []).view_of())
+        assert ex2_1.contains("broken.one") && !ex2_1.contains("broken.two")
+        assert ex2_2.contains("broken.two") && !ex2_2.contains("listed=0")
+    }
+}

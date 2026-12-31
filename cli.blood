@@ -40,7 +40,7 @@ fn flag_table(sub: str) -> str {
 --session ID | show what changed since the last run with this ID ignoring timing changes (kept 24 hours)
 ${FLAGS_SHAPE.trim()}
 --force-compress | also compress tiny (<=8 lines, <=512B), JSON, NDJSON and --porcelain output (binary NUL-byte streams always pass through unaltered with zero captures written)
---max-capture-bytes N | memory cap per stream (default 33554432)
+--max-capture-bytes N | memory cap per stream (default 33554432; NUL bytes seen within the cap switch to direct unbuffered passthrough, and late NUL bytes after truncation still suppress framing and raw captures)
 """
         "ci" => "--json | return a JSON object with a failures array\n",
         "expand" => """

@@ -5584,6 +5584,334 @@ pub fn resolve_max_capture_bytes(explicit_cap: u64) -> u64 needs { std.sys.Env }
     DEFAULT_MAX_CAPTURE_BYTES
 }
 
+pub struct SecretStreamState {
+    pub in_secret_quote: u8 = 0u8,
+    pub quote_triple: bool = false,
+    pub quote_escaped: bool = false,
+    pub quote_triple_run: u8 = 0u8,
+    pub quote_body_nonempty: bool = false,
+    pub quote_val_start: u64 = 0u64,
+    pub pending_kv_sep: u8 = 0u8,
+    pub pending_kv_indent: u64 = 0u64,
+    pub in_yaml_indent: i64 = -1i64,
+    pub yaml_body_start: u64 = 0u64,
+    pub in_pem: bool = false,
+    pub pem_open_start: u64 = 0u64,
+    pub line_buf: std.bytes.Bytes = std.bytes.Bytes.new(),
+    pub line_start_off: u64 = 0u64,
+    pub stream_off: u64 = 0u64,
+}
+
+priv fn secret_state_advance_quote(mut st: SecretStreamState, data: [u8], start: u64, end: u64) -> u64 {
+    let q = st.in_secret_quote
+    if q == 0u8 || start >= end { return start }
+    let i = start
+    if st.quote_triple {
+        while i < end {
+            let ch = data[i]
+            if st.quote_escaped {
+                st.quote_escaped = false
+                st.quote_triple_run = 0u8
+                i += 1
+                continue
+            }
+            if ch == 92u8 {
+                st.quote_escaped = true
+                st.quote_triple_run = 0u8
+                i += 1
+                continue
+            }
+            if ch == q {
+                st.quote_triple_run += 1u8
+                if st.quote_triple_run == 3u8 {
+                    st.in_secret_quote = 0u8
+                    st.quote_triple = false
+                    st.quote_triple_run = 0u8
+                    st.quote_escaped = false
+                    st.quote_body_nonempty = false
+                    return i + 1
+                }
+            } else {
+                st.quote_triple_run = 0u8
+            }
+            i += 1
+        }
+        return end
+    }
+    while i < end {
+        let ch = data[i]
+        if st.quote_escaped {
+            st.quote_escaped = false
+            st.quote_body_nonempty = true
+            i += 1
+            continue
+        }
+        if ch == 92u8 {
+            if q == 34u8 || i + 1 == end || (data[i + 1] != 10u8 && data[i + 1] != 13u8) {
+                st.quote_escaped = true
+                st.quote_body_nonempty = true
+                i += 1
+                continue
+            }
+        }
+        if ch == q {
+            if q == 39u8 && st.quote_body_nonempty && i + 1 < end && data[i + 1] == 39u8 {
+                i += 2
+                continue
+            }
+            st.in_secret_quote = 0u8
+            st.quote_escaped = false
+            st.quote_body_nonempty = false
+            return i + 1
+        }
+        st.quote_body_nonempty = true
+        i += 1
+    }
+    end
+}
+
+priv fn secret_state_find_kv_sep(line: [u8], key_start: u64, after_key: u64) -> Option<(u64, u8)> {
+    let n = line.len()
+    let p = after_key
+    let quoted_key = false
+    let opt_qmark = false
+    if p < n && (line[p] == 34u8 || line[p] == 39u8) {
+        quoted_key = true
+        p += 1
+    } else if p < n && line[p] == 63u8 {
+        opt_qmark = true
+        p += 1
+    }
+    let after_tok = p
+    while p < n && (line[p] == 32u8 || line[p] == 9u8) { p += 1 }
+    if p >= n { return .None }
+    if !opt_qmark && line[p] == 61u8 {
+        if p + 1 < n && (line[p + 1] == 61u8 || line[p + 1] == 62u8) { return .None }
+        return .Some((p, 61u8))
+    }
+    if line[p] == 58u8 {
+        if p + 1 < n && (line[p + 1] == 58u8 || line[p + 1] == 61u8) { return .None }
+        if p + 2 < n && line[p + 1] == 47u8 && line[p + 2] == 47u8 { return .None }
+        let path_colon = !quoted_key && key_start > 0
+            && (line[key_start - 1] == 47u8 || line[key_start - 1] == 92u8)
+        if path_colon { return .None }
+        if !quoted_key && parse_type_expr_bytes(line, p + 1, 0) is .Some(te) {
+            let eq = tp_skip_hws(line, te)
+            if eq < n && line[eq] == 61u8 && !(eq + 1 < n && (line[eq + 1] == 61u8 || line[eq + 1] == 62u8)) {
+                return .Some((eq, 61u8))
+            }
+        }
+        if !opt_qmark { return .Some((p, 58u8)) }
+        return .None
+    }
+    if !quoted_key && !opt_qmark && p > after_tok && parse_type_expr_bytes(line, p, 0) is .Some(te) {
+        let eq = tp_skip_hws(line, te)
+        if eq < n && line[eq] == 61u8 && !(eq + 1 < n && (line[eq + 1] == 61u8 || line[eq + 1] == 62u8)) {
+            return .Some((eq, 61u8))
+        }
+    }
+    .None
+}
+
+priv fn secret_state_open_quote(mut st: SecretStreamState, line: [u8], val_pos: u64, content_end: u64, line_off: u64) -> u64 {
+    let q = line[val_pos]
+    let is_triple = val_pos + 2 < content_end && line[val_pos + 1] == q && line[val_pos + 2] == q
+    let body_rel = if is_triple { val_pos + 3 } else { val_pos + 1 }
+    st.in_secret_quote = q
+    st.quote_triple = is_triple
+    st.quote_escaped = false
+    st.quote_triple_run = 0u8
+    st.quote_body_nonempty = false
+    st.quote_val_start = line_off + body_rel
+    secret_state_advance_quote(mut st, line, body_rel, line.len())
+}
+
+priv fn line_indent_and_content(line: [u8], content_end: u64) -> (u64, u64) {
+    let col: u64 = 0
+    let p: u64 = 0
+    while p < content_end {
+        let b = line[p]
+        if b == 32u8 { col += 1 }
+        else if b == 9u8 { col += 4 }
+        else { break }
+        p += 1
+    }
+    (col, p)
+}
+
+priv fn secret_state_scan_line_clean(mut st: SecretStreamState, line: [u8], line_off: u64, has_nl: bool) {
+    let n = line.len()
+    let content_end = n
+    if content_end > 0 && line[content_end - 1] == 10u8 { content_end -= 1 }
+    if content_end > 0 && line[content_end - 1] == 13u8 { content_end -= 1 }
+    let pos: u64 = 0
+    if st.in_secret_quote != 0u8 {
+        pos = secret_state_advance_quote(mut st, line, 0, n)
+        if st.in_secret_quote != 0u8 { return }
+    }
+    if st.in_pem {
+        let scan_p = pos
+        while scan_p < n {
+            let hit = std.bytes.find_byte(line, scan_p, n, 45u8)
+            if hit >= n { return }
+            if slice_starts_with_ascii(line, hit, n, "-----END ") {
+                if pem_marker_line_end(line, hit, 9) is .Some(after) {
+                    st.in_pem = false
+                    pos = after
+                    break
+                }
+            }
+            scan_p = hit + 1
+        }
+        if st.in_pem { return }
+    }
+    if pos == 0 && st.in_yaml_indent >= 0 {
+        let (col, content) = line_indent_and_content(line, content_end)
+        if content == content_end { return }
+        if col.to_i64() > st.in_yaml_indent { return }
+        st.in_yaml_indent = -1i64
+    }
+    if pos == 0 && st.pending_kv_sep != 0u8 {
+        let (col, content) = line_indent_and_content(line, content_end)
+        if content == content_end { return }
+        let psep = st.pending_kv_sep
+        let pind = st.pending_kv_indent
+        st.pending_kv_sep = 0u8
+        if (line[content] == 34u8 || line[content] == 39u8) && (psep == 61u8 || col > pind) {
+            pos = secret_state_open_quote(mut st, line, content, content_end, line_off)
+            if st.in_secret_quote != 0u8 { return }
+        } else if psep == 58u8 && col > pind && !is_multiline_unquoted_kv_blocked(line, content, content_end) {
+            st.in_yaml_indent = pind.to_i64()
+            st.yaml_body_start = line_off + content
+            return
+        }
+    }
+    if pos == 0 {
+        let has_eq = std.bytes.find_byte(line, 0, content_end, 61u8) < content_end
+        let has_colon = !has_eq && std.bytes.find_byte(line, 0, content_end, 58u8) < content_end
+        let has_dash = !has_eq && !has_colon && content_end >= 20
+            && std.bytes.find_byte(line, 0, content_end, 45u8) < content_end
+        if !has_eq && !has_colon && !has_dash { return }
+    }
+    while pos < content_end {
+        let b = line[pos]
+        if b == 45u8 && slice_starts_with_ascii(line, pos, n, "-----BEGIN ") {
+            if pem_marker_line_end(line, pos, 11) is .Some(after) {
+                st.in_pem = true
+                st.pem_open_start = line_off + pos
+                pos = after
+                continue
+            }
+        }
+        if is_secret_start_byte(b) {
+            let boundary = pos == 0 || !is_ident_byte(line[pos - 1]) || line[pos - 1] == 95u8
+            if boundary {
+                let klen = match_kv_secret_key_len(line, pos, content_end)
+                if klen > 0 && secret_state_find_kv_sep(line, pos, pos + klen) is .Some((sep_pos, sep)) {
+                    let val_pos = tp_skip_hws(line, sep_pos + 1)
+                    if sep == 58u8 && match_yaml_block_scalar_header(line, val_pos) is .Some((body_rel, _)) {
+                        st.in_yaml_indent = kv_line_indent(line, pos).to_i64()
+                        st.yaml_body_start = line_off + body_rel
+                        return
+                    }
+                    if has_nl && (val_pos >= content_end || line[val_pos] == 35u8) {
+                        st.pending_kv_sep = sep
+                        st.pending_kv_indent = kv_line_indent(line, pos)
+                        return
+                    }
+                    if val_pos < content_end && (line[val_pos] == 34u8 || line[val_pos] == 39u8) {
+                        pos = secret_state_open_quote(mut st, line, val_pos, content_end, line_off)
+                        if st.in_secret_quote != 0u8 { return }
+                        continue
+                    }
+                    if sep == 58u8 && val_pos < content_end && is_yaml_line_key(line, pos)
+                        && !is_multiline_unquoted_kv_blocked(line, val_pos, content_end)
+                        && !line_has_unclosed_brace_before(line, pos)
+                        && !line_has_unclosed_paren_before(line, pos)
+                        && !is_harmless_kv_literal(line, val_pos, content_end)
+                        && !is_bare_env_var_ref(line, val_pos, content_end)
+                    {
+                        st.in_yaml_indent = kv_line_indent(line, pos).to_i64()
+                        st.yaml_body_start = line_off + n
+                        return
+                    }
+                }
+            }
+        }
+        pos += 1
+    }
+}
+
+priv fn secret_state_scan_line(mut st: SecretStreamState, raw_line: [u8], line_off: u64, has_nl: bool) {
+    if std.bytes.find_byte(raw_line, 0, raw_line.len(), 27u8) < raw_line.len() {
+        let stripped = strip_ansi_only(raw_line)
+        secret_state_scan_line_clean(mut st, stripped.view_of(), line_off, has_nl)
+        return
+    }
+    secret_state_scan_line_clean(mut st, raw_line, line_off, has_nl)
+}
+
+priv fn secret_state_slide_line_buf(mut st: SecretStreamState) {
+    let len = st.line_buf.len()
+    if len <= 4096 { return }
+    let keep: u64 = 128
+    let cut = len - keep
+    let prefix = std.bytes.Bytes.with_capacity(cut)
+    prefix.push_bytes(st.line_buf.view_of()[0..cut])
+    let tail_keep = std.bytes.Bytes.with_capacity(keep)
+    tail_keep.push_bytes(st.line_buf.view_of()[cut..len])
+    let start_off = st.line_start_off
+    st.line_buf = move tail_keep
+    st.line_start_off = start_off + cut
+    secret_state_scan_line(mut st, prefix.view_of(), start_off, false)
+}
+
+priv fn secret_state_feed(mut st: SecretStreamState, data: [u8]) {
+    let n = data.len()
+    let pos: u64 = 0
+    while pos < n {
+        if st.in_secret_quote != 0u8 {
+            let next_pos = secret_state_advance_quote(mut st, data, pos, n)
+            st.stream_off += (next_pos - pos)
+            pos = next_pos
+            continue
+        }
+        let nl = std.bytes.find_byte(data, pos, n, 10u8)
+        if nl < n {
+            let seg_end = nl + 1
+            if st.line_buf.is_empty() {
+                let line_off = st.stream_off
+                st.stream_off += (seg_end - pos)
+                secret_state_scan_line(mut st, data[pos..seg_end], line_off, true)
+            } else {
+                st.line_buf.push_bytes(data[pos..seg_end])
+                let line = std.mem.take(mut st.line_buf)
+                let line_off = st.line_start_off
+                st.stream_off += (seg_end - pos)
+                secret_state_scan_line(mut st, line.view_of(), line_off, true)
+            }
+            pos = seg_end
+        } else {
+            if st.line_buf.is_empty() {
+                st.line_start_off = st.stream_off
+            }
+            st.line_buf.push_bytes(data[pos..n])
+            st.stream_off += (n - pos)
+            if st.line_buf.len() > 4096 {
+                secret_state_slide_line_buf(mut st)
+            }
+            pos = n
+        }
+    }
+}
+
+priv fn secret_state_flush_partial(mut st: SecretStreamState) {
+    if st.line_buf.is_empty() { return }
+    let line = std.mem.take(mut st.line_buf)
+    let line_off = st.line_start_off
+    secret_state_scan_line(mut st, line.view_of(), line_off, false)
+}
+
 pub struct BoundedStreamCapture {
     pub cap: u64,
     pub head_cap: u64,
@@ -5593,10 +5921,14 @@ pub struct BoundedStreamCapture {
     pub tail_pos: u64,
     pub total_bytes: u64,
     pub truncated: bool,
+    pub saw_nul: bool = false,
+    pub passthrough_active: bool = false,
+    pub lossless_binary: bool = false,
     pub head_next_byte: u8 = 0u8,
     pub has_head_next: bool = false,
     pub byte_before_tail: u8 = 0u8,
     pub has_byte_before_tail: bool = false,
+    pub evicted_state: SecretStreamState = SecretStreamState {},
 }
 
 pub fn bounded_capture_new(cap: u64) -> BoundedStreamCapture {
@@ -5615,10 +5947,36 @@ pub fn bounded_capture_new(cap: u64) -> BoundedStreamCapture {
     }
 }
 
+priv fn bounded_capture_begin_truncation(mut b: BoundedStreamCapture) {
+    if !b.truncated {
+        b.truncated = true
+        if !b.saw_nul && !b.head.is_empty() {
+            secret_state_feed(mut b.evicted_state, b.head.view_of())
+        }
+    }
+}
+
 pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
     let n = data.len()
     if n == 0 {
         return
+    }
+    if !b.saw_nul && std.bytes.find_byte(data, 0, n, 0u8) < n {
+        b.saw_nul = true
+    }
+    if b.lossless_binary {
+        if b.head.len() + n <= DEFAULT_MAX_CAPTURE_BYTES {
+            b.total_bytes = b.total_bytes + n
+            b.head.push_bytes(data)
+            return
+        }
+        // Fallback if an in-memory capture test exceeds 32 MiB without live stdio passthrough
+        b.lossless_binary = false
+        let existing = std.mem.take(mut b.head)
+        let saved_total = b.total_bytes
+        b.total_bytes = 0
+        bounded_capture_push(mut b, existing.view_of())
+        b.total_bytes = saved_total
     }
     b.total_bytes = b.total_bytes + n
     let off: u64 = 0
@@ -5637,13 +5995,33 @@ pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
     }
     let rem_len = n - off
     if b.tail_cap == 0 {
-        b.truncated = true
+        bounded_capture_begin_truncation(mut b)
+        if !b.saw_nul {
+            secret_state_feed(mut b.evicted_state, data[off..n])
+        }
         return
     }
     if rem_len >= b.tail_cap {
         let start = n - b.tail_cap
         if b.tail.len() > 0 || rem_len > b.tail_cap {
-            b.truncated = true
+            let was_truncated = b.truncated
+            bounded_capture_begin_truncation(mut b)
+            if !b.saw_nul {
+                if !b.tail.is_empty() {
+                    let tv = b.tail.view_of()
+                    let tlen = tv.len()
+                    let split = if was_truncated { std.num.min(b.tail_pos, tlen) } else { 0u64 }
+                    if split < tlen {
+                        secret_state_feed(mut b.evicted_state, tv[split..tlen])
+                    }
+                    if split > 0 {
+                        secret_state_feed(mut b.evicted_state, tv[0..split])
+                    }
+                }
+                if start > off {
+                    secret_state_feed(mut b.evicted_state, data[off..start])
+                }
+            }
             if start > 0 {
                 b.byte_before_tail = data[start - 1]
                 b.has_byte_before_tail = true
@@ -5673,9 +6051,12 @@ pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
     }
     if idx < n {
         // The tail is a full ring: overwrite the oldest bytes, wrapping at the cap.
-        b.truncated = true
+        bounded_capture_begin_truncation(mut b)
         while idx < n {
             let take = std.num.min(n - idx, b.tail_cap - b.tail_pos)
+            if !b.saw_nul {
+                secret_state_feed(mut b.evicted_state, b.tail.view_of()[b.tail_pos..(b.tail_pos + take)])
+            }
             b.byte_before_tail = b.tail.view_of()[b.tail_pos + take - 1]
             b.has_byte_before_tail = true
             let _ = std.slice.copy_from(mut b.tail.slice_mut(b.tail_pos, b.tail_pos + take), data[idx..(idx + take)])
@@ -5706,32 +6087,6 @@ priv fn pem_marker_line_end(raw: [u8], pos: u64, prefix_len: u64) -> Option<u64>
     if after < n && raw[after] == 13u8 { after += 1 }
     if after < n && raw[after] == 10u8 { after += 1 }
     .Some(after)
-}
-
-/// Find the start of an unclosed `-----BEGIN ... PRIVATE KEY-----` block in `raw`, if any.
-priv fn find_unclosed_pem_begin(raw: [u8]) -> Option<u64> {
-    let n = raw.len()
-    let pos: u64 = 0
-    let open: Option<u64> = .None
-    while pos < n {
-        let hit = std.bytes.find_byte(raw, pos, n, 45u8)
-        if hit >= n { break }
-        if slice_starts_with_ascii(raw, hit, n, "-----BEGIN ") {
-            if pem_marker_line_end(raw, hit, 11) is .Some(after) {
-                if open.is_none() { open = .Some(hit) }
-                pos = after
-                continue
-            }
-        } else if slice_starts_with_ascii(raw, hit, n, "-----END ") {
-            if pem_marker_line_end(raw, hit, 9) is .Some(after) {
-                open = .None
-                pos = after
-                continue
-            }
-        }
-        pos = hit + 1
-    }
-    open
 }
 
 /// If `raw` contains a `-----END ... PRIVATE KEY-----` line with no preceding
@@ -5782,10 +6137,165 @@ priv fn push_ring_tail_skip(mut out: std.bytes.Bytes, tview: [u8], split: u64, d
     }
 }
 
-/// Join head and tail, reusing the head buffer so a large capture is never held twice.
-/// When truncated on text streams, suppress partial boundary lines and orphaned PEM tails
-/// so secrets split across the omitted region can never escape redaction.
-pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
+priv fn feed_ring_tail_prefix(mut st: SecretStreamState, tview: [u8], split: u64, count: u64) {
+    if count == 0 { return }
+    let tlen = tview.len()
+    let p1_len = tlen - split
+    if count <= p1_len {
+        secret_state_feed(mut st, tview[split..(split + count)])
+    } else {
+        if p1_len > 0 {
+            secret_state_feed(mut st, tview[split..tlen])
+        }
+        let rem = std.num.min(count - p1_len, split)
+        if rem > 0 {
+            secret_state_feed(mut st, tview[0..rem])
+        }
+    }
+}
+
+priv fn find_quote_close_eol(mut st: SecretStreamState, data: [u8], start: u64) -> u64 {
+    let n = data.len()
+    let after_q = secret_state_advance_quote(mut st, data, start, n)
+    if st.in_secret_quote != 0u8 {
+        return n
+    }
+    let cut = after_q
+    while cut < n && data[cut] != 10u8 { cut += 1 }
+    if cut < n && data[cut] == 10u8 { cut += 1 }
+    cut
+}
+
+priv fn find_yaml_indented_end(data: [u8], key_indent: i64) -> u64 {
+    let n = data.len()
+    let cur: u64 = 0
+    let committed: u64 = 0
+    while cur < n {
+        let line_end = std.bytes.find_byte(data, cur, n, 10u8)
+        let next_cur = if line_end < n { line_end + 1 } else { n }
+        let c_end = line_end
+        if c_end > cur && data[c_end - 1] == 13u8 { c_end -= 1 }
+        let (col, rel_content) = line_indent_and_content(data[cur..c_end], c_end - cur)
+        if cur + rel_content == c_end {
+            cur = next_cur
+            continue
+        }
+        if col.to_i64() <= key_indent {
+            break
+        }
+        committed = next_cur
+        cur = next_cur
+    }
+    committed
+}
+
+priv fn redact_tail_start_if_needed(tail_slice: [u8], mut st: SecretStreamState) -> Option<(u64, str)> {
+    let n = tail_slice.len()
+    if n == 0 { return .None }
+    if st.in_secret_quote != 0u8 {
+        let cut = find_quote_close_eol(mut st, tail_slice, 0)
+        return .Some((cut, "[REDACTED]\n"))
+    }
+    if st.in_pem {
+        if find_unmatched_pem_end(tail_slice) is .Some(pem_end_rel) {
+            return .Some((pem_end_rel, "[REDACTED:private_key]\n"))
+        }
+        return .Some((n, "[REDACTED:private_key]\n"))
+    }
+    if st.in_yaml_indent >= 0 {
+        let yend = find_yaml_indented_end(tail_slice, st.in_yaml_indent)
+        if yend > 0 {
+            return .Some((yend, "[REDACTED]\n"))
+        }
+    }
+    if st.pending_kv_sep != 0u8 {
+        let cur: u64 = 0
+        while cur < n {
+            let line_end = std.bytes.find_byte(tail_slice, cur, n, 10u8)
+            let next_cur = if line_end < n { line_end + 1 } else { n }
+            let c_end = line_end
+            if c_end > cur && tail_slice[c_end - 1] == 13u8 { c_end -= 1 }
+            let (col, rel_content) = line_indent_and_content(tail_slice[cur..c_end], c_end - cur)
+            let content = cur + rel_content
+            if content == c_end {
+                cur = next_cur
+                continue
+            }
+            if (tail_slice[content] == 34u8 || tail_slice[content] == 39u8)
+                && (st.pending_kv_sep == 61u8 || col > st.pending_kv_indent)
+            {
+                let q = tail_slice[content]
+                let is_triple = content + 2 < c_end && tail_slice[content + 1] == q && tail_slice[content + 2] == q
+                let body_start = if is_triple { content + 3 } else { content + 1 }
+                let qst = SecretStreamState {
+                    in_secret_quote: q,
+                    quote_triple: is_triple,
+                }
+                let cut = find_quote_close_eol(mut qst, tail_slice, body_start)
+                return .Some((cut, "[REDACTED]\n"))
+            }
+            if st.pending_kv_sep == 58u8 && col > st.pending_kv_indent
+                && !is_multiline_unquoted_kv_blocked(tail_slice, content, c_end)
+            {
+                let yend = find_yaml_indented_end(tail_slice, st.pending_kv_indent.to_i64())
+                if yend > 0 {
+                    return .Some((yend, "[REDACTED]\n"))
+                }
+            }
+            break
+        }
+    }
+    if find_unmatched_pem_end(tail_slice) is .Some(pem_end_rel) {
+        return .Some((pem_end_rel, "[REDACTED:private_key]\n"))
+    }
+    .None
+}
+
+priv fn build_head_with_secret_closure(
+    move head: std.bytes.Bytes,
+    head_keep: u64,
+    head_st: SecretStreamState,
+    reserve_extra: u64,
+) -> std.bytes.Bytes {
+    let hv = head.view_of()
+    if head_st.in_pem {
+        let bp = std.num.min(head_st.pem_open_start, head_keep)
+        let out = std.bytes.Bytes.with_capacity(bp + 80 + reserve_extra)
+        if bp > 0 { out.push_bytes(hv[0..bp]) }
+        out.push_str("-----BEGIN PRIVATE KEY-----\n[REDACTED:private_key]\n-----END PRIVATE KEY-----\n")
+        return move out
+    }
+    if head_st.in_secret_quote != 0u8 {
+        let vs = std.num.min(head_st.quote_val_start, head_keep)
+        let out = std.bytes.Bytes.with_capacity(vs + 32 + reserve_extra)
+        if vs > 0 { out.push_bytes(hv[0..vs]) }
+        out.push_str("[REDACTED]")
+        let q = head_st.in_secret_quote
+        if head_st.quote_triple {
+            out.push_byte(q)
+            out.push_byte(q)
+            out.push_byte(q)
+        } else {
+            out.push_byte(q)
+        }
+        out.push_byte(10u8)
+        return move out
+    }
+    if head_st.in_yaml_indent >= 0 && head_st.yaml_body_start < head_keep {
+        let ys = head_st.yaml_body_start
+        let out = std.bytes.Bytes.with_capacity(ys + 24 + reserve_extra)
+        if ys > 0 { out.push_bytes(hv[0..ys]) }
+        out.push_str("[REDACTED]\n")
+        return move out
+    }
+    trim_bytes_prefix(move head, head_keep, reserve_extra)
+}
+
+/// Join head and tail, returning both the assembled bytes and the exact total omitted byte count
+/// (including trimmed partial boundary lines) so the middle notice and footer always match.
+/// When truncated on text streams, suppress partial boundary lines and redact any multiline
+/// secrets (quoted KV, YAML block/indented scalars, PEM blocks) that span the omitted middle.
+pub fn bounded_capture_assemble_with_omitted(move b: BoundedStreamCapture) -> (Vec<u8>, u64) {
     let omitted = bounded_capture_omitted_bytes(b)
     let BoundedStreamCapture {
         head,
@@ -5794,10 +6304,12 @@ pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
         total_bytes,
         truncated,
         cap,
+        saw_nul,
         head_next_byte,
         has_head_next,
         byte_before_tail,
         has_byte_before_tail,
+        evicted_state,
         ..
     } = move b
     if !truncated {
@@ -5806,22 +6318,22 @@ pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
             out.reserve(tail.len())
             out.push_bytes(tail.view_of())
         }
-        return std.bytes.Bytes.into_vec(move out)
+        return (std.bytes.Bytes.into_vec(move out), 0u64)
     }
     let hv = head.view_of()
     let tview = tail.view_of()
     let tlen = tview.len()
     let split = std.num.min(tail_pos, tlen)
-    let is_binary = std.bytes.find_byte(hv, 0, hv.len(), 0u8) < hv.len()
+    let is_binary = saw_nul
+        || std.bytes.find_byte(hv, 0, hv.len(), 0u8) < hv.len()
         || std.bytes.find_byte(tview, 0, tlen, 0u8) < tlen
     if is_binary {
-        let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(total_bytes)} bytes total, omitted ${fmt_u64_commas(omitted)} middle bytes (cap: ${fmt_u64_commas(cap)} bytes) ...]\n"
+        // Binary streams never receive `[... bcomp ...]` text framing.
         let out = move head
-        out.reserve(notice.len() + tlen)
-        out.push_str(notice)
+        out.reserve(tlen)
         out.push_bytes(tview[split..tlen])
         out.push_bytes(tview[0..split])
-        return std.bytes.Bytes.into_vec(move out)
+        return (std.bytes.Bytes.into_vec(move out), omitted)
     }
 
     // 1. Trim partial trailing line in head when the cut happened mid-line.
@@ -5856,42 +6368,54 @@ pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
         }
     }
 
-    let head_open_pem: Option<u64> = if head_keep > 0 { find_unclosed_pem_begin(hv[0..head_keep]) } else { Option.None }
+    // Advance the streaming secret state across the trimmed partial leading line of `tail`
+    // so `evicted_state` reflects the exact multiline secret state at byte 0 of the kept tail.
+    if tail_drop > 0 {
+        feed_ring_tail_prefix(mut evicted_state, tview, split, tail_drop)
+    }
+    secret_state_flush_partial(mut evicted_state)
+
+    let head_st = SecretStreamState {}
+    if head_keep > 0 {
+        secret_state_feed(mut head_st, hv[0..head_keep])
+        secret_state_flush_partial(mut head_st)
+    }
+
     let tail_keep = if tlen > tail_drop { tlen - tail_drop } else { 0u64 }
     let total_omitted = omitted + (orig_head_len - head_keep) + tail_drop
     let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(total_bytes)} bytes total, omitted ${fmt_u64_commas(total_omitted)} middle bytes (cap: ${fmt_u64_commas(cap)} bytes) ...]\n"
 
-    let out = trim_bytes_prefix(move head, head_keep, notice.len() + tail_keep + 64)
-    let notice_start = out.len()
+    let out = build_head_with_secret_closure(move head, head_keep, head_st, notice.len() + tail_keep + 64)
     out.push_str(notice)
     let tail_out_start = out.len()
     if tail_keep > 0 {
         push_ring_tail_skip(mut out, tview, split, tail_drop)
     }
 
-    // 3. If tail contains an orphaned `-----END ... PRIVATE KEY-----` without a matching
-    //    `-----BEGIN` in tail, redact everything in tail up through that END line.
+    // 3. If the kept tail begins inside an open multiline secret (quote, PEM block, or YAML scalar)
+    //    or contains an orphaned PEM END marker, redact through its closing boundary + end of line.
     if tail_keep > 0 {
         let tail_slice = out.view_of()[tail_out_start..out.len()]
-        if find_unmatched_pem_end(tail_slice) is .Some(pem_end_rel) {
-            let after_pem_start = tail_out_start + pem_end_rel
-            let rebuilt = std.bytes.Bytes.with_capacity(out.len() + 64)
-            if head_open_pem is .Some(bp) {
-                rebuilt.push_bytes(out.view_of()[0..bp])
-                rebuilt.push_str("-----BEGIN PRIVATE KEY-----\n[REDACTED:private_key]\n-----END PRIVATE KEY-----\n")
-                rebuilt.push_bytes(out.view_of()[notice_start..tail_out_start])
-            } else {
-                rebuilt.push_bytes(out.view_of()[0..tail_out_start])
-                rebuilt.push_str("[REDACTED:private_key]\n")
+        if redact_tail_start_if_needed(tail_slice, mut evicted_state) is .Some((skip_rel, replacement)) {
+            let after_start = tail_out_start + skip_rel
+            let rebuilt = std.bytes.Bytes.with_capacity(tail_out_start + replacement.len() + (out.len() - after_start))
+            rebuilt.push_bytes(out.view_of()[0..tail_out_start])
+            rebuilt.push_str(replacement)
+            if after_start < out.len() {
+                rebuilt.push_bytes(out.view_of()[after_start..out.len()])
             }
-            if after_pem_start < out.len() {
-                rebuilt.push_bytes(out.view_of()[after_pem_start..out.len()])
-            }
-            return std.bytes.Bytes.into_vec(move rebuilt)
+            return (std.bytes.Bytes.into_vec(move rebuilt), total_omitted)
         }
     }
 
-    std.bytes.Bytes.into_vec(move out)
+    (std.bytes.Bytes.into_vec(move out), total_omitted)
+}
+
+/// Join head and tail, reusing the head buffer so a large capture is never held twice.
+/// When truncated on text streams, suppress partial boundary lines and multiline secret tails
+/// so secrets split across the omitted region can never escape redaction.
+pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
+    bounded_capture_assemble_with_omitted(move b).0
 }
 
 pub struct WrappedRunResult {
@@ -5906,6 +6430,8 @@ pub struct WrappedRunResult {
     pub raw_path: str,
     pub spawn_error: str,
     pub pulses_emitted: u64 = 0,
+    pub stdout_streamed: bool = false,
+    pub stderr_streamed: bool = false,
 }
 
 priv struct CapturedChildOutput {
@@ -5915,9 +6441,49 @@ priv struct CapturedChildOutput {
     pub pulses_emitted: u64 = 0,
 }
 
+priv fn write_stdio_quiet(data: [u8], stdout: bool) needs { std.sys.Stdio } {
+    if data.is_empty() { return }
+    let _ = try {
+        if stdout {
+            std.sys.Stdio.write_out(data)?
+        } else {
+            std.sys.Stdio.write_err_bytes(data)?
+        }
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn flush_capture_to_stdio(mut cap: BoundedStreamCapture, stdout: bool) needs { std.sys.Stdio } {
+    if cap.passthrough_active || cap.truncated { return }
+    if !cap.head.is_empty() {
+        write_stdio_quiet(cap.head.view_of(), stdout)
+        cap.head = std.bytes.Bytes.new()
+    }
+    if !cap.tail.is_empty() {
+        write_stdio_quiet(cap.tail.view_of(), stdout)
+        cap.tail = std.bytes.Bytes.new()
+        cap.tail_pos = 0
+    }
+    cap.passthrough_active = true
+}
+
+priv fn enable_lossless_binary_buffer(mut cap: BoundedStreamCapture) {
+    if cap.lossless_binary || cap.truncated || cap.passthrough_active { return }
+    if !cap.tail.is_empty() {
+        cap.head.reserve(cap.tail.len())
+        cap.head.push_bytes(cap.tail.view_of())
+        cap.tail = std.bytes.Bytes.new()
+        cap.tail_pos = 0
+    }
+    cap.lossless_binary = true
+}
+
 // Poll both pipes without blocking signal delivery, even if one is already at EOF.
 priv fn drain_stream(mut child: std.sys.IoChild, stdout: bool, mut open: bool,
-    mut cap: BoundedStreamCapture, mut chunk: std.bytes.Bytes, timeout: u64) -> bool {
+    mut cap: BoundedStreamCapture, mut chunk: std.bytes.Bytes, timeout: u64,
+    live_binary_passthrough: bool) -> bool needs { std.sys.Stdio } {
     if !open { return false }
     chunk.clear()
     let n = try {
@@ -5930,6 +6496,23 @@ priv fn drain_stream(mut child: std.sys.IoChild, stdout: bool, mut open: bool,
         }
     }
     if n == 0 { open = false; return false }
+    if cap.passthrough_active {
+        write_stdio_quiet(chunk.view_of(), stdout)
+        cap.total_bytes = cap.total_bytes + n
+        return true
+    }
+    if !cap.saw_nul && std.bytes.find_byte(chunk.view_of(), 0, n, 0u8) < n {
+        cap.saw_nul = true
+    }
+    if cap.saw_nul && !cap.truncated {
+        if live_binary_passthrough {
+            flush_capture_to_stdio(mut cap, stdout)
+            write_stdio_quiet(chunk.view_of(), stdout)
+            cap.total_bytes = cap.total_bytes + n
+            return true
+        }
+        enable_lossless_binary_buffer(mut cap)
+    }
     bounded_capture_push(mut cap, chunk.view_of())
     true
 }
@@ -5941,6 +6524,7 @@ priv fn spawn_and_drain_bounded(
     program_label: str,
     pulse_secs: u64,
     emit_pulses: bool,
+    live_binary_passthrough: bool,
 ) -> CapturedChildOutput needs { std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let spawn_opts = std.sys.SpawnOptions {
         stdin: std.sys.StdinMode.Inherit,
@@ -5992,7 +6576,7 @@ priv fn spawn_and_drain_bounded(
                 }
             }
         }
-        if !exited && pulse_secs > 0 {
+        if !exited && pulse_secs > 0 && !out_cap.saw_nul && !err_cap.saw_nul {
             let now = std.sys.Clock.now()
             if now - last_activity_ns >= pulse_ns && now - last_pulse_ns >= pulse_ns {
                 let elapsed_s = (now - start_ns) / 1000000000u64
@@ -6008,8 +6592,17 @@ priv fn spawn_and_drain_bounded(
             std.sys.Clock.sleep(std.time.millis(10))
             continue
         }
-        let got_out = drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 0)
-        let got_err = drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 0)
+        let got_out = drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 0, live_binary_passthrough)
+        let got_err = drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 0, live_binary_passthrough)
+        if out_cap.saw_nul || err_cap.saw_nul {
+            if live_binary_passthrough {
+                flush_capture_to_stdio(mut out_cap, true)
+                flush_capture_to_stdio(mut err_cap, false)
+            } else {
+                enable_lossless_binary_buffer(mut out_cap)
+                enable_lossless_binary_buffer(mut err_cap)
+            }
+        }
         if got_out || got_err {
             let now = std.sys.Clock.now()
             last_activity_ns = now
@@ -6019,9 +6612,18 @@ priv fn spawn_and_drain_bounded(
         // Descendants can keep inherited descriptors open after the command exits.
         if exited && std.sys.Clock.now() - quiet_since >= 200000000u64 { break }
         let got = if stdout_open {
-            drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 10000000)
+            drain_stream(mut child, true, mut stdout_open, mut out_cap, mut chunk, 10000000, live_binary_passthrough)
         } else {
-            drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 10000000)
+            drain_stream(mut child, false, mut stderr_open, mut err_cap, mut chunk, 10000000, live_binary_passthrough)
+        }
+        if out_cap.saw_nul || err_cap.saw_nul {
+            if live_binary_passthrough {
+                flush_capture_to_stdio(mut out_cap, true)
+                flush_capture_to_stdio(mut err_cap, false)
+            } else {
+                enable_lossless_binary_buffer(mut out_cap)
+                enable_lossless_binary_buffer(mut err_cap)
+            }
         }
         if got {
             let now = std.sys.Clock.now()
@@ -6071,9 +6673,10 @@ priv fn save_explicit_run_capture(
     )
 }
 
-pub fn run_wrapped_command_captured(
+priv fn run_wrapped_command_inner(
     opts: RunOptions,
     stdout_is_tty: bool,
+    live_binary_passthrough: bool,
 ) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
     if opts.program.trim().is_empty() {
         return WrappedRunResult {
@@ -6121,7 +6724,7 @@ pub fn run_wrapped_command_captured(
 
     let max_cap = resolve_max_capture_bytes(opts.max_capture_bytes)
     let captured = try {
-        spawn_and_drain_bounded(cmd, max_cap, opts.program, opts.pulse_secs, true)?
+        spawn_and_drain_bounded(cmd, max_cap, opts.program, opts.pulse_secs, true, live_binary_passthrough)?
     } catch {
         std.sys.IoError { kind, path, .. } => {
             let code = match kind {
@@ -6148,22 +6751,24 @@ pub fn run_wrapped_command_captured(
     let interrupted = captured.status is .Signal { .. }
     let pulses_emitted = captured.pulses_emitted
     let out_drained = captured.stdout.total_bytes
-    let out_omitted = bounded_capture_omitted_bytes(captured.stdout)
     let err_drained = captured.stderr.total_bytes
-    let err_omitted = bounded_capture_omitted_bytes(captured.stderr)
     let out_truncated = captured.stdout.truncated
+    let out_saw_nul = captured.stdout.saw_nul
+    let err_saw_nul = captured.stderr.saw_nul
+    let out_streamed = captured.stdout.passthrough_active
+    let err_streamed = captured.stderr.passthrough_active
     let CapturedChildOutput { stdout: cap_stdout, stderr: cap_stderr, .. } = move captured
-    let raw_stdout = bounded_capture_assemble(move cap_stdout)
-    let raw_stderr = bounded_capture_assemble(move cap_stderr)
+    let (raw_stdout, out_omitted) = bounded_capture_assemble_with_omitted(move cap_stdout)
+    let (raw_stderr, err_omitted) = bounded_capture_assemble_with_omitted(move cap_stderr)
 
     let env_boundary = std.sys.Env.var("BCOMP_BOUNDARY") ?? ""
     let compress_here = !is_bcomp_off()
         && !opts.verbatim
         && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
 
-    let has_binary = raw_stdout.contains(0u8) || raw_stderr.contains(0u8)
+    let has_binary = out_saw_nul || err_saw_nul || raw_stdout.contains(0u8) || raw_stderr.contains(0u8)
     let explicit_save = !opts.save_raw_dir.is_empty()
-    let json_or_ndjson = !out_truncated && (is_valid_json_stdout(raw_stdout.view_of())
+    let json_or_ndjson = !out_truncated && !has_binary && (is_valid_json_stdout(raw_stdout.view_of())
         || is_ndjson_stdout(raw_stdout.view_of()))
     let auto_bypass = has_binary
         || (!opts.force_compress
@@ -6189,6 +6794,8 @@ pub fn run_wrapped_command_captured(
             raw_path: move bypass_raw_path,
             spawn_error: "",
             pulses_emitted,
+            stdout_streamed: out_streamed,
+            stderr_streamed: err_streamed,
         }
     }
 
@@ -6439,6 +7046,13 @@ pub fn run_wrapped_command_captured(
     }
 }
 
+pub fn run_wrapped_command_captured(
+    opts: RunOptions,
+    stdout_is_tty: bool,
+) -> WrappedRunResult needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
+    run_wrapped_command_inner(opts, stdout_is_tty, false)
+}
+
 pub fn run_wrapped_command(
     opts: RunOptions,
 ) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio } {
@@ -6504,12 +7118,12 @@ pub fn run_wrapped_command(
         return exit_status_to_code(status)
     }
 
-    let res = run_wrapped_command_captured(opts, stdout_is_tty)
+    let res = run_wrapped_command_inner(opts, stdout_is_tty, true)
     if !res.spawn_error.is_empty() {
         std.sys.Stdio.eprintln(res.spawn_error)
         return res.exit_code
     }
-    if !res.stdout.is_empty() {
+    if !res.stdout_streamed && !res.stdout.is_empty() {
         try {
             std.sys.Stdio.write_out(res.stdout.view_of())?
         } catch {
@@ -6518,7 +7132,7 @@ pub fn run_wrapped_command(
             }
         }
     }
-    if !res.stderr.is_empty() {
+    if !res.stderr_streamed && !res.stderr.is_empty() {
         try {
             std.sys.Stdio.write_err_bytes(res.stderr.view_of())?
         } catch {

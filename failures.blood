@@ -1093,7 +1093,45 @@ priv fn is_compiler_summary_line(t: str) -> bool {
         && (t.ends_with(" error generated.") || t.ends_with(" errors generated."))
 }
 
+priv fn extract_blood_refusal_frame(diag: str) -> str {
+    let pos: u64 = 0
+    while pos < diag.len() {
+        let rest = diag[pos..diag.len()]
+        let .Ok(rel) = (try rest.find(" at ")) else { break }
+        let tok_start = pos + rel + 4
+        while tok_start < diag.len() && is_ascii_space(diag.byte(tok_start)) { tok_start += 1 }
+        let tok_end = tok_start
+        while tok_end < diag.len() && !is_ascii_space(diag.byte(tok_end)) { tok_end += 1 }
+        while tok_end > tok_start {
+            let last = diag.byte(tok_end - 1)
+            if last == 41u8 || last == 44u8 || last == 46u8 || last == 59u8 { tok_end -= 1 } else { break }
+        }
+        if tok_end > tok_start {
+            let cand = diag[tok_start..tok_end]
+            if has_file_line_location(cand) { return cand.clone() }
+        }
+        pos = tok_start + 1
+    }
+    for tok in diag.split(" ") {
+        let c = tok.trim_matches("(),.;")
+        if c.contains(".blood:") && has_file_line_location(c) { return c.clone() }
+    }
+    ""
+}
+
 priv fn parse_blood_failure_line(t: str) -> Option<(str, str, str)> {
+    if t.starts_with("refused ") {
+        let rest = t[8..t.len()].trim()
+        let .Ok(colon) = (try rest.find(": ")) else { return .None }
+        let case_name = rest[0..colon].trim()
+        let diag = rest[(colon + 2)..rest.len()].trim()
+        if case_name.is_empty() || diag.is_empty() { return .None }
+        let looks_blood = (diag.starts_with("[") && diag.contains("]"))
+            || diag.contains(".blood:")
+            || diag.contains("rejected ")
+        if !looks_blood { return .None }
+        return .Some((case_name, diag.clone(), extract_blood_refusal_frame(diag)))
+    }
     let bf_pos = if t.starts_with("blood failure:") {
         0u64
     } else if t.starts_with("fail ") {
@@ -1464,7 +1502,7 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
         }
         // On unprefixed output ignore ordinary rows before making a string.
         if scan.current.is_none() && scan.pending_suite.is_none() && !begins(t, "FAIL") && !begins(t, "ERROR") && !begins(t, "LIVE-FAIL")
-            && !begins(t, "___") && !begins(t, "--- FAIL") && !begins(t, "not ok ")
+            && !begins(t, "___") && !begins(t, "--- FAIL") && !begins(t, "not ok ") && !begins(t, "refused ")
             && !begins(t, "Test Suites") && !begins(t, "Test Files") && !begins(t, "Ran all test suites")
             && t[0] < 128 && t[0] != 27 && !is_ascii_digit(t[0])
             && std.bytes.find_byte(t, 0, t.len(), 9) == t.len()
