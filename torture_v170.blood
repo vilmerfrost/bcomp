@@ -423,7 +423,7 @@ pub fn run_torture_25_d11_cli_help_contract() -> TortureCaseResult {
         if !sum_h.contains(word) { bad.push("summarize help missing $word") }
     }
     let tc_h = bcomp.command_help("torture-check")
-    if !tc_h.contains("28") { bad.push("torture-check help missing 28") }
+    if !tc_h.contains("29") { bad.push("torture-check help missing 29") }
 
     // Empty run command exits 2 via parse_cli_args
     if !(bcomp.parse_cli_args(["run", "--"]) is .Error { .. }) { bad.push("empty run --") }

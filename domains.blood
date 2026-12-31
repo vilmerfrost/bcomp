@@ -7,7 +7,12 @@ priv fn domain_kind(cmd: str, text: str) -> Option<FilterKind> {
     if c.contains("docker compose") || c.contains("docker-compose") || c.contains("psql")
         || text.contains("SQLSTATE") || text.contains("database system is ready to accept connections")
         || (text.contains(" | ") && text.contains("healthcheck")) { return .Some(.Docker) }
-    if c.contains("vitest") || c.contains("jest") || text.contains("PASS ") && (text.contains(".test.") || text.contains(".spec."))
+    if c.contains("vitest") || c.contains("jest")
+        || text.contains("TestingLibraryElementError")
+        || text.contains("Ignored nodes: comments, script, style")
+        || ((text.contains("PASS ") || text.contains("FAIL ") || text.contains("× ") || text.contains("● "))
+            && (text.contains(".test.") || text.contains(".spec.") || text.contains(".vue")))
+        || (text.contains("Test Files ") && text.contains("Tests "))
         || text.contains("✓ ") && (text.contains(".spec.") || text.contains(".test.") || text.contains("❯ ")) { return .Some(.Vitest) }
     if c.contains("tsc") || text.contains("error TS") { return .Some(.Tsc) }
     if c.contains("blood check") || c.contains("blood lint") || c.contains("blood test")
@@ -189,7 +194,7 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
         } else {
             let must_keep = critical || is_summary_line(t) || is_diagnostic_continuation(line)
                 || (k is .Blood && is_blood_advice_or_diag(line))
-                || (k is .Vitest && (is_vitest_timing_header(t) || t.starts_with("[dom dump:") || (parse_test_duration_ms(line) ?? 0u64) >= SLOW_TEST_THRESHOLD_MS))
+                || (k is .Vitest && (is_vitest_timing_header(t) || is_vitest_assertion_or_frame(line) || (parse_test_duration_ms(line) ?? 0u64) >= SLOW_TEST_THRESHOLD_MS))
                 || (test_output && (is_failure_section_start(t) || is_silent_test_regression_line(line)
                     || (failing && (line.starts_with("    ") || test_detail(t)))))
                 || (k is .Docker && (lo.contains("healthcheck") || lo.contains("get /health") || lo.contains("unhealthy")))
@@ -203,12 +208,19 @@ priv fn compress_domain(k: FilterKind, lines: Vec<str>, max_lines: u64) -> str {
         }
     }
     flush_domain_gap(mut omitted, mut rows)
-    let out = ""
+    let kept: Vec<str> = []
     for (line, noise) in rows {
         if !noise || count < 3 {
-            out.push(line)
-            if !line.ends_with("\n") { out.push("\n") }
+            kept.push(line.clone())
         }
+    }
+    if k is .Vitest {
+        kept = reorder_vitest_assertion_first(kept)
+    }
+    let out = ""
+    for line in kept {
+        out.push(line)
+        if !line.ends_with("\n") { out.push("\n") }
     }
     if count < 3 { return out }
     let label = if k is .Docker || k is .Ci { "setup/ready" } else { "passing" }

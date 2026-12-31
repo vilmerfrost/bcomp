@@ -1,0 +1,174 @@
+namespace bcomp.torture
+
+// Torture #29: Assertion-first Vue / Vitest / Testing-Library DOM trimming.
+
+priv fn build_vue_dom_500(prefix: str, rows: u64) -> str {
+    let s = "Ignored nodes: comments, script, style\n<body>\n  <div\n    id=\"app\"\n    data-v-7a7a37b1=\"\"\n    class=\"checkout-shell\"\n    role=\"application\"\n    aria-busy=\"false\"\n    tabindex=\"0\"\n    data-theme=\"light\"\n    data-region=\"eu\"\n  >\n    <!--v-if-->\n    <form data-testid=\"${prefix}-form\">\n      <div class=\"alert error-banner\">Permission denied</div>\n"
+    for i in 0u64..rows {
+        s.push("      <div class=\"row_$i\" data-testid=\"${prefix}_row_$i\"><span>${prefix}_Item_$i</span></div>\n")
+    }
+    s.push("      <!---->\n      <input name=\"email\" type=\"email\" />\n      <button type=\"submit\">Continue</button>\n    </form>\n  </div>\n</body>\n")
+    s
+}
+
+pub fn run_torture_29_vue_vitest_dom_assertion_first() -> TortureCaseResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let work = make_work_dir("t29")
+    defer cleanup_dir(work)
+    let bad: Vec<str> = []
+
+    // 1. 500-line Vue/Vitest/Testing-Library DOM dump BETWEEN error and user stack frame + Expected/Received.
+    let log1 = ""
+    for i in 0u64..30u64 { log1.push(" ✓ src/utils.spec.ts > helper_$i (2 ms)\n") }
+    log1.push(" FAIL  src/components/__tests__/CheckoutForm.spec.ts > CheckoutForm > submits order\n")
+    log1.push("TestingLibraryElementError: Unable to find an accessible element with the role \"button\" and name \"Submit Order\"\n")
+    log1.push("Here are the accessible roles:\n\n  document:\n\n  Name \"\":\n  <body />\n\n  --------------------------------------------------\n")
+    log1.push(build_vue_dom_500("order", 485))
+    log1.push(" ❯ Object.getElementError node_modules/@testing-library/dom/dist/config.js:37:19\n")
+    log1.push(" ❯ node_modules/@testing-library/dom/dist/query-helpers.js:76:38\n")
+    log1.push(" ❯ node_modules/@testing-library/dom/dist/query-helpers.js:52:17\n")
+    log1.push(" ❯ node_modules/@testing-library/dom/dist/query-helpers.js:95:19\n")
+    log1.push(" ❯ src/components/__tests__/CheckoutForm.spec.ts:42:23\n")
+    log1.push("     41|     render(CheckoutForm)\n")
+    log1.push("     42|     screen.getByRole('button', { name: 'Submit Order' })\n")
+    log1.push("       |            ^\n")
+    log1.push("Expected: \"Submit Order\"\n")
+    log1.push("Received: null\n")
+    log1.push("Tests  1 failed | 30 passed (31)\n")
+
+    let res1 = bcomp.filter.filter_bytes(std.bytes.of_str(log1).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "pnpm test",
+        save_raw_dir: work.clone(),
+        boundary: .ToolResult,
+    })
+    let out1 = out_text_of(res1)
+    let p_fail = out1.find("FAIL  src/components/__tests__/CheckoutForm.spec.ts") ?? 999999u64
+    let p_err = out1.find("TestingLibraryElementError: Unable to find") ?? 999999u64
+    let p_exp = out1.find("Expected: \"Submit Order\"") ?? 999999u64
+    let p_rec = out1.find("Received: null") ?? 999999u64
+    let p_frm = out1.find("src/components/__tests__/CheckoutForm.spec.ts:42:23") ?? 999999u64
+    let p_dom = out1.find("[dom dump: folded ") ?? 999999u64
+    if !(res1.kind is .Vitest) || !(p_fail < p_err && p_err < p_exp && p_exp < p_rec && p_rec < p_frm && p_frm < p_dom) {
+        bad.push("assertion-first ordering")
+    }
+    if !out1.contains("re-run with --raw") || !out1.contains("expand: D1]")
+        || !out1.contains("... (4 library frames)") || out1.contains("order_Item_250")
+        || out1.contains("Permission denied") || !out1.contains("Tests  1 failed | 30 passed (31)") {
+        bad.push("500-line DOM collapse")
+    }
+    let d1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", res1.raw_path, "", true) ?? []).view_of())
+    if !d1.contains("<body>") || !d1.contains("order_Item_250") || !d1.contains("<!--v-if-->") {
+        bad.push("expand D1 500-line")
+    }
+
+    // 2. 500-line DOM dump printed BEFORE `FAIL` (`stdout | ...`) still surfaces assertion FIRST!
+    let log2 = "stdout | src/components/Cart.spec.ts > Cart > renders total\n${build_vue_dom_500("pre", 490)}\nFAIL  src/components/Cart.spec.ts > Cart > renders total\nAssertionError: expected '$0.00' to be '$42.00'\nExpected: '$42.00'\nReceived: '$0.00'\n ❯ src/components/Cart.spec.ts:55:29\nTests  1 failed | 10 passed (11)\n"
+    let res2 = bcomp.filter.filter_in_memory(std.bytes.of_str(log2).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out2 = out_text_of(res2)
+    let p2_fail = out2.find("FAIL  src/components/Cart.spec.ts") ?? 999999u64
+    let p2_err = out2.find("AssertionError: expected '$0.00' to be '$42.00'") ?? 999999u64
+    let p2_frm = out2.find("src/components/Cart.spec.ts:55:29") ?? 999999u64
+    let p2_dom = out2.find("[dom dump: folded ") ?? 999999u64
+    if !(p2_fail < p2_err && p2_err < p2_frm && p2_frm < p2_dom) || out2.contains("pre_Item_200") {
+        bad.push("pre-FAIL DOM dump ordering")
+    }
+
+    // 3. Normal small (< 12 lines) HTML snippet / diff preserved 100% verbatim!
+    let log3 = ""
+    for i in 0u64..15u64 { log3.push(" ✓ src/badge.spec.ts > ok_$i (1 ms)\n") }
+    log3.push(" FAIL  src/components/Badge.spec.ts > Badge > renders active status\n")
+    log3.push("AssertionError: expected html to match\n")
+    log3.push("Expected:\n<div class=\"badge\">\n  <span class=\"dot\"></span>\n  <span>Active</span>\n</div>\n")
+    log3.push("Received:\n<div class=\"badge\">\n  <span class=\"dot\"></span>\n  <span>Pending</span>\n</div>\n")
+    log3.push("- <span class=\"status\">Active</span>\n+ <span class=\"status\">Pending</span>\n")
+    log3.push(" ❯ src/components/Badge.spec.ts:18:22\nTests  1 failed | 15 passed (16)\n")
+    let res3 = bcomp.filter.filter_in_memory(std.bytes.of_str(log3).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw: false,
+    })
+    let out3 = out_text_of(res3)
+    if out3.contains("[dom dump: folded") || !out3.contains("<span>Active</span>")
+        || !out3.contains("<span>Pending</span>") || !out3.contains("- <span class=\"status\">Active</span>")
+        || !out3.contains("+ <span class=\"status\">Pending</span>") {
+        bad.push("small HTML diff preserved")
+    }
+
+    // 4. Multi-failure Vitest output: 2 huge DOM failures (D1 + D2) + 1 small HTML diff failure.
+    let log4 = ""
+    for i in 0u64..20u64 { log4.push(" ✓ src/suite.spec.ts > pass_$i (1 ms)\n") }
+    log4.push(" FAIL  src/components/Cart.spec.ts > Cart > pay button\nTestingLibraryElementError: Unable to find role=\"button\"\n${build_vue_dom_500("cart", 250)} ❯ src/components/Cart.spec.ts:31:15\n")
+    log4.push("⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/3]⎯\n")
+    log4.push(" FAIL  src/views/Checkout.spec.ts > Checkout > renders price\nTypeError: Cannot read properties of undefined (reading 'cents')\n${build_vue_dom_500("chk", 250)} ❯ Proxy.render src/views/Checkout.vue:19:12\n ❯ src/views/Checkout.spec.ts:44:9\n")
+    log4.push("⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/3]⎯\n")
+    log4.push(" FAIL  src/components/Tag.spec.ts > Tag > label\nAssertionError: expected label\n- <em>VIP</em>\n+ <em>Guest</em>\n ❯ src/components/Tag.spec.ts:9:11\n")
+    log4.push("Tests  3 failed | 20 passed (23)\n")
+    let res4 = bcomp.filter.filter_bytes(std.bytes.of_str(log4).view_of(), bcomp.filter.FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw_dir: work.clone(),
+        boundary: .ToolResult,
+    })
+    let out4 = out_text_of(res4)
+    let m_f1 = out4.find("Cart.spec.ts:31:15") ?? 999999u64
+    let m_d1 = out4.find("expand: D1]") ?? 999999u64
+    let m_f2 = out4.find("src/views/Checkout.vue:19:12") ?? 999999u64
+    let m_d2 = out4.find("expand: D2]") ?? 999999u64
+    let m_f3 = out4.find("- <em>VIP</em>") ?? 999999u64
+    if !(m_f1 < m_d1 && m_d1 < m_f2 && m_f2 < m_d2 && m_d2 < m_f3)
+        || out4.contains("cart_Item_120") || out4.contains("chk_Item_120")
+        || !out4.contains("+ <em>Guest</em>") || !out4.contains("TypeError: Cannot read properties of undefined") {
+        bad.push("multi-failure ordering")
+    }
+    let d4_1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D1", res4.raw_path, "", true) ?? []).view_of())
+    let d4_2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("D2", res4.raw_path, "", true) ?? []).view_of())
+    if !d4_1.contains("cart_Item_120") || d4_1.contains("chk_Item_120") || !d4_2.contains("chk_Item_120") {
+        bad.push("multi-failure D1/D2 expand")
+    }
+
+    // 5. `--raw` / `--verbatim` parity + exact exit code preservation via wrapped command!
+    let fixture_log = std.path.join(work, "vitest_500.log")
+    let _ = try { std.sys.write_text(fixture_log, log1)?; true } catch { std.sys.IoError { .. } => false }
+    let raw_run = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 7", "_", fixture_log.clone()],
+        save_raw_dir: work.clone(),
+        verbatim: true,
+        pulse_secs: 0,
+    }, false)
+    let raw_text = std.text.from_utf8_lossy(raw_run.stdout.view_of())
+    if raw_run.exit_code != 7 || raw_text != log1 || raw_text.contains("[dom dump:") || raw_text.contains("[bcomp:") {
+        bad.push("--raw parity/exit")
+    }
+    let comp_run = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$1\"; exit 7", "_", fixture_log],
+        save_raw_dir: work.clone(),
+        verbatim: false,
+        pulse_secs: 0,
+    }, false)
+    let comp_text = std.text.from_utf8_lossy(comp_run.stdout.view_of())
+    if comp_run.exit_code != 7 || !comp_text.contains("TestingLibraryElementError: Unable to find")
+        || !comp_text.contains("[dom dump: folded ") || comp_text.contains("order_Item_250") {
+        bad.push("wrapped run exit/trim")
+    }
+
+    TortureCaseResult {
+        id: 29,
+        name: "vue_vitest_dom_assertion_first",
+        passed: bad.is_empty(),
+        detail: if bad.is_empty() {
+            "500-line Vue/Vitest DOM dumps (before/between) assertion-first, <12-line HTML diffs preserved, multi-failure D1/D2, --raw parity"
+        } else { std.text.join(bad, ", ") },
+    }
+}
+
+test "torture 29 vue/vitest assertion-first DOM trimming passes" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let r = run_torture_29_vue_vitest_dom_assertion_first()
+        if !r.passed { dbg(r.detail) }
+        assert r.passed
+    }
+}

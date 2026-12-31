@@ -158,6 +158,7 @@ fn critical_bytes(t: [u8]) -> bool {
             0x73796e => fold_at(t, i, "syntaxerror"),
             0x747261 => fold_at(t, i, "traceback"),
             0x747970 => fold_at(t, i, "typeerror"),
+            0x756e61 => fold_at(t, i, "unable to find "),
             0x756e63 => fold_at(t, i, "uncaught "),
             0x756e64 => fold_at(t, i, "undefined reference"),
             0x756e68 => fold_at(t, i, "unhandled"),
@@ -187,6 +188,7 @@ fn test_detail(t: str) -> bool {
         || str_starts_with_ci(t, "expected") || str_starts_with_ci(t, "actual")
         || str_starts_with_ci(t, "received") || has_file_line_col_pattern(t)
         || t.contains(".py:") || t.contains(".sh:") || t.contains(".ts:") || t.contains(".js:")
+        || t.contains(".vue:") || t.contains(".tsx:") || t.contains(".jsx:")
 }
 
 fn contains_test_noise(raw: [u8]) -> bool {
@@ -195,7 +197,8 @@ fn contains_test_noise(raw: [u8]) -> bool {
         let start = pos
         let end = std.bytes.next_line(raw, mut pos)
         let t = trimmed_bytes(raw[start..end])
-        if passed_row(t) || skipped_row(t) || begins(t, "FAIL:") || begins(t, "FAILED ") { return true }
+        if passed_row(t) || skipped_row(t) || begins(t, "FAIL:") || begins(t, "FAILED ")
+            || begins(t, "TestingLibraryElementError") || begins(t, "Ignored nodes: comments") { return true }
     }
     false
 }
@@ -272,6 +275,10 @@ fn compact_runner(raw: [u8], kind: FilterKind, limit: u64, cmd: str) -> str {
     }
     let prefix = if hidden >= 3 { "[${filter_kind_name(kind)}: collapsed $hidden passing/skipped]\n" } else { "" }
     if omitted >= 3 { prefix.push("... ($omitted lines omitted)\n") }
+    if failed && !slow_block.is_empty() {
+        let sep = if !output.is_empty() && !output.ends_with("\n") { "\n" } else { "" }
+        return "$prefix$output$sep$slow_block"
+    }
     "$prefix$slow_block$output"
 }
 

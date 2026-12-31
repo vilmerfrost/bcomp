@@ -137,7 +137,7 @@ ${FLAGS_TRANSCRIPTS.trim()}
 """
         "mcp" => "--cache-dir PATH | state directory (default ~/.cache/bcomp)\n",
         "gc" => "--raw-dir PATH | directory with full logs (default: temp directory)\n--max-age-hours N | delete logs older than N hours (default 24)\n--json | JSON report\n",
-        "torture-check" => "--all | all 28 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line, v1.8.0\n--json | JSON report\n",
+        "torture-check" => "--all | all 29 checks (default)\n--round1 | output safety\n--round2 | size, binary data, hooks, secrets\n--round3 | providers, snapshots, MCP, turn0-export\n--round4 | shells, storage, sessions, command line, v1.8.0\n--json | JSON report\n",
         _ => "",
     }
 }

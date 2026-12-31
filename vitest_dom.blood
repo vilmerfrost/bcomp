@@ -1,0 +1,671 @@
+namespace bcomp.filter
+
+// Assertion-first Vue / Vitest / Testing-Library / Jest DOM dump trimming.
+//
+// Keeps small (< 12-line) HTML snippets and every assertion/diff/error verbatim,
+// folds large (>= 12-line) serialized HTML DOM dumps (including Vue comments,
+// multiline attribute tags, and Testing Library accessible-roles listings) into
+// a single crisp marker carrying both `--raw` and `expand: D<k>` hints, and
+// surfaces failing test names, error classes, Expected/Received diffs, and
+// first user-code stack frames BEFORE folded DOM dumps and library frames.
+
+priv const DOM_FOLD_MIN_LINES: u64 = 12
+priv const DOM_FOLD_MIN_TAGS: u64 = 4
+priv const DOM_MAX_INNER_GAP: u64 = 24
+
+priv fn is_html_tag_char(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8)
+        || (b >= 65u8 && b <= 90u8)
+        || is_ascii_digit(b)
+        || b == 45u8
+        || b == 58u8
+        || b == 95u8
+}
+
+priv fn is_dom_closing_bracket_bytes(t: [u8]) -> bool {
+    (t.len() == 1 && t[0] == 62u8)
+        || (t.len() == 2 && t[0] == 47u8 && t[1] == 62u8)
+}
+
+priv fn is_html_dom_bytes(t: [u8]) -> bool {
+    if t.is_empty() { return false }
+    if begins(t, "Ignored nodes: comments") || begins(t, "Here are the accessible roles:") {
+        return true
+    }
+    if begins(t, "<!--") { return true }
+    if t[0] != 60u8 || t.len() < 3 { return false }
+    if begins(t, "<anonymous>") || begins(t, "<unknown>") || begins(t, "<frozen")
+        || begins(t, "<ref *") || begins(t, "<function") || begins(t, "<Buffer") {
+        return false
+    }
+    let closing = t[1] == 47u8
+    let idx = if closing { 2u64 } else { 1u64 }
+    if idx >= t.len() { return false }
+    let first = to_ascii_lower_byte(t[idx])
+    if !(first >= 97u8 && first <= 122u8) { return false }
+    let j = idx + 1
+    while j < t.len() && is_html_tag_char(t[j]) { j += 1 }
+    if closing {
+        return j < t.len() && t[j] == 62u8
+    }
+    if j == t.len() { return true }
+    let next = t[j]
+    next == 62u8 || next == 32u8 || next == 9u8
+        || (next == 47u8 && j + 1 < t.len() && t[j + 1] == 62u8)
+}
+
+priv fn is_html_dom_line(line: str) -> bool {
+    is_html_dom_bytes(trimmed_bytes(line))
+}
+
+priv fn is_dom_hard_stop_bytes(t: [u8]) -> bool {
+    if passed_row(t) || skipped_row(t) { return true }
+    begins(t, "FAIL") || begins(t, "Tests ") || begins(t, "Tests:") || begins(t, "Test Files")
+        || begins(t, "Test Suites") || begins(t, "Snapshots:") || begins(t, "Duration ")
+        || begins(t, "Start at ") || begins(t, "❯ ") || begins(t, "at ") || begins(t, "File \"")
+        || begins(t, "___") || begins(t, "===") || begins(t, "⎯")
+        || begins(t, "● ") || begins(t, "× ") || begins(t, "✗ ") || begins(t, "✖ ")
+        || begins(t, "- ") || begins(t, "+ ") || begins(t, "@@")
+        || begins(t, "TestingLibraryElementError") || begins(t, "AssertionError")
+        || begins(t, "TypeError:") || begins(t, "ReferenceError:") || begins(t, "RangeError:")
+        || begins(t, "SyntaxError:") || begins(t, "Error:") || begins(t, "DOMException:")
+        || begins(t, "Expected:") || begins(t, "Received:") || begins(t, "Actual:")
+        || begins(t, "Expected ") || begins(t, "Received ") || begins(t, "expect(")
+        || begins(t, "Unable to find ") || begins(t, "Found multiple elements")
+        || begins(t, "stdout | ") || begins(t, "stderr | ")
+        || begins(t, "exit code") || begins(t, "exit status")
+}
+
+/// True if a non-tag line can appear inside a multi-line rendered DOM dump (indented text/attributes,
+/// multiline closing bracket, or blank line; never a test failure heading, error, assertion, frame, or summary).
+priv fn is_dom_inner_continuation(raw: [u8]) -> bool {
+    let t = trimmed_bytes(raw)
+    if t.is_empty() || is_dom_closing_bracket_bytes(t) { return true }
+    if is_dom_hard_stop_bytes(t) { return false }
+    raw[0] == 32u8 || raw[0] == 9u8
+}
+
+priv fn is_dom_fold_marker(t: str) -> bool {
+    t.starts_with("[dom dump:") || t.starts_with("... [dom dump:")
+}
+
+/// Scan the DOM block starting at `start` and return `(block_end, tag_lines)`.
+priv fn scan_dom_block(lines: Vec<str>, start: u64) -> (u64, u64) {
+    let n = lines.len()
+    let i = start
+    let last_tag = start
+    let tag_lines: u64 = 0
+    let pending: u64 = 0
+    while i < n {
+        let l = lines[i]
+        let t = trimmed_bytes(l)
+        if !t.is_empty() && (is_html_dom_bytes(t) || (tag_lines > 0 && is_dom_closing_bracket_bytes(t))) {
+            tag_lines += 1
+            last_tag = i
+            pending = 0
+            i += 1
+        } else if pending < DOM_MAX_INNER_GAP && is_dom_inner_continuation(l) {
+            pending += 1
+            i += 1
+        } else {
+            break
+        }
+    }
+    (last_tag + 1, tag_lines)
+}
+
+/// True if `lines` contains at least one foldable (>= 12 lines, >= 4 tags) HTML DOM dump.
+priv fn has_foldable_dom_dump(lines: Vec<str>) -> bool {
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        if !is_html_dom_line(lines[i]) {
+            i += 1
+            continue
+        }
+        let (block_end, tag_lines) = scan_dom_block(lines, i)
+        if block_end - i >= DOM_FOLD_MIN_LINES && tag_lines >= DOM_FOLD_MIN_TAGS {
+            return true
+        }
+        i = block_end
+    }
+    false
+}
+
+/// Fold runs of `>= 12` HTML/DOM lines (`>= 4` tag lines, allowing indented attributes/text/blank lines
+/// inside) into a single crisp marker carrying both `--raw` and `expand: D<k>` hints.
+/// Small (`< 12` lines) HTML snippets are preserved verbatim.
+priv fn fold_dom_blocks(lines: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = lines.len()
+    let dom_idx: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if !is_html_dom_line(lines[i]) {
+            out.push(lines[i].clone())
+            i += 1
+            continue
+        }
+        let start = i
+        let (block_end, tag_lines) = scan_dom_block(lines, start)
+        let count = block_end - start
+        if count < DOM_FOLD_MIN_LINES || tag_lines < DOM_FOLD_MIN_TAGS {
+            for k in start..block_end { out.push(lines[k].clone()) }
+            i = block_end
+            continue
+        }
+        let bytes: u64 = 0
+        let buttons: u64 = 0
+        let inputs: u64 = 0
+        let forms: u64 = 0
+        let links: u64 = 0
+        let testids: u64 = 0
+        for k in start..block_end {
+            let l = lines[k]
+            let lo = to_ascii_lower_str(l)
+            bytes += l.len() + 1
+            if lo.contains("<button") { buttons += 1 }
+            if lo.contains("<input") || lo.contains("<textarea") || lo.contains("<select") { inputs += 1 }
+            if lo.contains("<form") { forms += 1 }
+            if lo.contains("<a ") { links += 1 }
+            if lo.contains("data-testid=") { testids += 1 }
+        }
+        dom_idx += 1
+        let tags: Vec<str> = []
+        if buttons > 0 { tags.push("$buttons button${if buttons == 1 { "" } else { "s" }}") }
+        if inputs > 0 { tags.push("$inputs input${if inputs == 1 { "" } else { "s" }}") }
+        if forms > 0 { tags.push("$forms form${if forms == 1 { "" } else { "s" }}") }
+        if links > 0 { tags.push("$links link${if links == 1 { "" } else { "s" }}") }
+        if testids > 0 { tags.push("$testids testid${if testids == 1 { "" } else { "s" }}") }
+        let tag_info = if tags.is_empty() { "" } else { " | ${std.text.join(tags, ", ")}" }
+        out.push("  ... [dom dump: folded $count HTML lines (${fmt_u64_commas(bytes)}B)$tag_info | re-run with --raw or expand: D$dom_idx]")
+        i = block_end
+    }
+    out
+}
+
+// ============================================================================
+// Assertion-First Vitest / Vue / Testing-Library Failure Summarization
+// ============================================================================
+
+priv fn is_vitest_summary_footer(t: str) -> bool {
+    t.starts_with("Test Files ") || t.starts_with("Tests  ") || t.starts_with("Tests ")
+        || t.starts_with("Tests:") || t.starts_with("Test Suites:")
+        || t.starts_with("Snapshots:") || t.starts_with("Start at ")
+        || t.starts_with("Duration ") || t.starts_with("Time:")
+        || t.starts_with("Ran all test suites")
+        || str_starts_with_ci(t, "exit code") || str_starts_with_ci(t, "exit status")
+}
+
+priv fn is_vitest_failure_heading(t: str) -> bool {
+    t.starts_with("FAIL ") || t.starts_with("FAIL\t") || t.starts_with("FAIL:")
+        || t.starts_with("● ")
+        || t.starts_with("× ") || t.starts_with("✗ ") || t.starts_with("✖ ")
+}
+
+priv fn is_vitest_section_banner(t: str) -> bool {
+    t.starts_with("⎯") && (t.contains("Failed Tests") || t.contains("Unhandled Errors"))
+}
+
+priv fn is_vitest_block_separator(t: str) -> bool {
+    t.starts_with("⎯") && !is_vitest_section_banner(t)
+}
+
+priv fn is_js_library_frame(t: str) -> bool {
+    let is_frame = t.starts_with("❯ ") || t.starts_with("at ") || has_file_line_col_pattern(t)
+    if !is_frame { return false }
+    t.contains("node_modules/") || t.contains("node_modules\\")
+        || t.contains("node:internal/") || t.contains("node:events")
+        || t.contains("node:timers") || t.contains("node:vm")
+        || t.contains("/@vitest/") || t.contains("/vitest/dist/")
+        || t.contains("/@testing-library/") || t.contains("/tinypool/")
+        || is_library_frame(t)
+}
+
+priv fn has_js_source_loc(t: str) -> bool {
+    if has_file_line_col_pattern(t) { return true }
+    for ext in [".ts:", ".tsx:", ".js:", ".jsx:", ".vue:", ".mjs:", ".cjs:"] {
+        if (try t.find(ext)) is .Ok(pos) {
+            let after = pos + ext.len()
+            if after < t.len() && is_ascii_digit(t.byte(after)) { return true }
+        }
+    }
+    false
+}
+
+priv fn is_js_user_frame(t: str) -> bool {
+    if t.is_empty() || is_dom_fold_marker(t) || is_js_library_frame(t) || is_vitest_failure_heading(t) { return false }
+    has_js_source_loc(t)
+}
+
+priv fn is_code_frame_line(t: str) -> bool {
+    if t.is_empty() { return false }
+    if t.starts_with("|") || t.starts_with("^") { return true }
+    let s = if t.starts_with("> ") { t[2..t.len()].trim() } else { t }
+    let i: u64 = 0
+    while i < s.len() && is_ascii_digit(s.byte(i)) { i += 1 }
+    if i == 0 || i >= s.len() { return false }
+    if s.byte(i) == 124u8 { return true }
+    i + 1 < s.len() && s.byte(i) == 32u8 && s.byte(i + 1) == 124u8
+}
+
+priv fn is_vitest_error_headline(t: str) -> bool {
+    if t.is_empty() || passed_row(t) || skipped_row(t) { return false }
+    t.starts_with("TestingLibraryElementError") || t.contains("TestingLibraryElementError:")
+        || t.starts_with("AssertionError") || t.contains("AssertionError:")
+        || t.starts_with("TypeError:") || t.starts_with("ReferenceError:")
+        || t.starts_with("RangeError:") || t.starts_with("SyntaxError:")
+        || t.starts_with("URIError:") || t.starts_with("DOMException:")
+        || t.starts_with("Error:") || t.starts_with("[Vue warn]:")
+        || t.starts_with("Unable to find ") || t.starts_with("→ Unable to find ")
+        || t.starts_with("Found multiple elements") || t.starts_with("→ ")
+        || t.starts_with("expect(")
+}
+
+priv fn is_vitest_diff_or_expect_line(t: str) -> bool {
+    t.starts_with("- ") || t.starts_with("+ ") || t.starts_with("@@")
+        || t == "- Expected" || t == "+ Received"
+        || str_starts_with_ci(t, "expected:") || str_starts_with_ci(t, "expected ")
+        || str_starts_with_ci(t, "received:") || str_starts_with_ci(t, "received ")
+        || str_starts_with_ci(t, "actual:") || str_starts_with_ci(t, "got:")
+        || str_starts_with_ci(t, "difference:")
+}
+
+priv fn is_vitest_assertion_or_frame(line: str) -> bool {
+    let t = line.trim()
+    is_vitest_failure_heading(t) || is_vitest_error_headline(t)
+        || is_vitest_diff_or_expect_line(t) || is_js_user_frame(t)
+        || is_code_frame_line(t) || is_dom_fold_marker(t)
+}
+
+priv fn is_stream_label_line(t: str) -> bool {
+    t.starts_with("stdout | ") || t.starts_with("stderr | ")
+        || t.starts_with("console.log") || t.starts_with("console.warn") || t.starts_with("console.error")
+}
+
+priv fn flush_js_lib_frames(mut run: Vec<str>, mut out: Vec<str>) {
+    if run.len() >= 3 {
+        out.push("  ... (${run.len()} library frames)")
+    } else {
+        for f in run { out.push(f.clone()) }
+    }
+    run.clear()
+}
+
+priv fn block_needs_assertion_first(block: Vec<str>) -> bool {
+    let saw_dom_or_lib = false
+    let lib_count: u64 = 0
+    for line in block {
+        let t = line.trim()
+        if is_dom_fold_marker(t) { return true }
+        if t.contains("TestingLibraryElementError") || t.starts_with("Unable to find ") {
+            return true
+        }
+        if is_js_library_frame(t) {
+            saw_dom_or_lib = true
+            lib_count += 1
+            if lib_count >= 3 { return true }
+        } else if saw_dom_or_lib && (is_vitest_error_headline(t) || is_vitest_diff_or_expect_line(t) || is_js_user_frame(t)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reorder a single Vitest/Vue/Testing-Library failure block so that:
+/// 1. Failing test heading
+/// 2. Error class & headline (`TestingLibraryElementError`, `AssertionError`, `TypeError`, `Unable to find ...`)
+/// 3. `Expected` / `Received` / `Actual` / diff lines (including small unfolded HTML diffs)
+/// 4. First user-code stack frames (`src/...`, `tests/...`) + attached code excerpts
+/// always surface BEFORE folded DOM dump markers and library frames.
+priv fn reorder_single_failure_block(block: Vec<str>) -> Vec<str> {
+    if !block_needs_assertion_first(block) { return block.clone() }
+    let headings: Vec<str> = []
+    let errors: Vec<str> = []
+    let diffs: Vec<str> = []
+    let user_frames: Vec<str> = []
+    let dom_and_rest: Vec<str> = []
+    let lib_run: Vec<str> = []
+    let trailing_sep: Vec<str> = []
+
+    let n = block.len()
+    let i: u64 = 0
+    while i < n {
+        let line = block[i]
+        let t = line.trim()
+        if t.is_empty() {
+            i += 1
+            continue
+        }
+        if is_dom_fold_marker(t) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            dom_and_rest.push(line.clone())
+            i += 1
+            continue
+        }
+        if is_vitest_block_separator(t) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            trailing_sep.push(line.clone())
+            i += 1
+            continue
+        }
+        if is_vitest_failure_heading(t) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            headings.push(line.clone())
+            i += 1
+            continue
+        }
+        if is_vitest_error_headline(t) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            errors.push(line.clone())
+            i += 1
+            // Attach 1-2 immediate plain-text explanation lines (e.g. Testing Library hints)
+            // while never pulling DOM markers, diffs, frames, or headers.
+            let extra: u64 = 0
+            while i < n && extra < 2 {
+                let nt = block[i].trim()
+                if nt.is_empty() { break }
+                if is_dom_fold_marker(nt) || is_html_dom_line(block[i])
+                    || is_vitest_failure_heading(nt) || is_vitest_error_headline(nt)
+                    || is_vitest_diff_or_expect_line(nt) || is_js_user_frame(nt)
+                    || is_js_library_frame(nt) || is_vitest_block_separator(nt) {
+                    break
+                }
+                errors.push(block[i].clone())
+                extra += 1
+                i += 1
+            }
+            continue
+        }
+        if is_vitest_diff_or_expect_line(t) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            diffs.push(line.clone())
+            i += 1
+            // Attach immediate indented value / small unfolded HTML snippet belonging to Expected/Received.
+            while i < n {
+                let nl = block[i]
+                let nt = nl.trim()
+                if nt.is_empty() { break }
+                if is_dom_fold_marker(nt) || is_vitest_failure_heading(nt)
+                    || is_vitest_error_headline(nt) || is_js_user_frame(nt)
+                    || is_js_library_frame(nt) || is_vitest_block_separator(nt) {
+                    break
+                }
+                if is_vitest_diff_or_expect_line(nt) {
+                    diffs.push(nl.clone())
+                    i += 1
+                    continue
+                }
+                if nl.starts_with(" ") || nl.starts_with("\t") || is_html_dom_line(nl) {
+                    diffs.push(nl.clone())
+                    i += 1
+                } else {
+                    break
+                }
+            }
+            continue
+        }
+        if is_js_user_frame(t) {
+            flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+            user_frames.push(line.clone())
+            i += 1
+            while i < n && is_code_frame_line(block[i].trim()) {
+                user_frames.push(block[i].clone())
+                i += 1
+            }
+            continue
+        }
+        if is_js_library_frame(t) {
+            lib_run.push(line.clone())
+            i += 1
+            continue
+        }
+        flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+        dom_and_rest.push(line.clone())
+        i += 1
+    }
+    flush_js_lib_frames(mut lib_run, mut dom_and_rest)
+
+    let out: Vec<str> = []
+    for l in headings { out.push(l.clone()) }
+    for l in errors { out.push(l.clone()) }
+    for l in diffs { out.push(l.clone()) }
+    for l in user_frames { out.push(l.clone()) }
+    for l in dom_and_rest { out.push(l.clone()) }
+    for l in trailing_sep { out.push(l.clone()) }
+    out
+}
+
+/// Reorder Vitest / Vue / Testing-Library / Jest lines assertion-first:
+/// - Pre-failure DOM dumps (e.g. `stdout | ...` + folded `<body>...</body>` printed before `FAIL`)
+///   are deferred after the failure summaries so test names, errors, diffs, and user frames appear first.
+/// - Within each failure block, headings, error classes, Expected/Received diffs, and user-code frames
+///   surface before folded DOM markers and library frames.
+/// - Trailing test summary lines (`Test Files`, `Tests`, `Duration`) always remain at the end.
+priv fn reorder_vitest_assertion_first(lines: Vec<str>) -> Vec<str> {
+    if lines.is_empty() { return [] }
+
+    // 1. Peel trailing summary lines (`Test Files`, `Tests`, `Start at`, `Duration`, `exit code`)
+    let body_end = lines.len()
+    while body_end > 0 {
+        let t = lines[body_end - 1].trim()
+        if t.is_empty() || is_vitest_summary_footer(t) {
+            body_end -= 1
+        } else {
+            break
+        }
+    }
+    let footer: Vec<str> = []
+    for k in body_end..lines.len() { footer.push(lines[k].clone()) }
+
+    // 2. Partition body into preamble + failure blocks (preserving section banners).
+    let has_heading = for k in 0u64..body_end {
+        if is_vitest_failure_heading(lines[k].trim()) { break true }
+    } else { false }
+
+    if !has_heading {
+        let body: Vec<str> = []
+        for k in 0u64..body_end { body.push(lines[k].clone()) }
+        let ordered = reorder_single_failure_block(body)
+        for f in footer { ordered.push(f.clone()) }
+        return ordered
+    }
+
+    let preamble: Vec<str> = []
+    let pending_dom: Vec<str> = []
+    let blocks: Vec<(str, Vec<str>)> = []
+    let cur_banner = ""
+    let cur_block: Vec<str> = []
+    let cur_attached_dom: Vec<str> = []
+    let in_failures = false
+    let after_sep = false
+
+    let i: u64 = 0
+    while i < body_end {
+        let line = lines[i]
+        let t = line.trim()
+        if is_vitest_section_banner(t) {
+            if in_failures && !cur_block.is_empty() {
+                for dl in cur_attached_dom { cur_block.push(dl.clone()) }
+                cur_attached_dom.clear()
+                blocks.push((cur_banner.clone(), move cur_block))
+                cur_block = []
+                in_failures = false
+            }
+            cur_banner = line.clone()
+            after_sep = false
+            i += 1
+            continue
+        }
+        if is_vitest_failure_heading(t) {
+            if in_failures && !cur_block.is_empty() {
+                for dl in cur_attached_dom { cur_block.push(dl.clone()) }
+                cur_attached_dom.clear()
+                blocks.push((cur_banner.clone(), move cur_block))
+                cur_block = []
+                cur_banner = ""
+            }
+            in_failures = true
+            after_sep = false
+            cur_attached_dom = move pending_dom
+            pending_dom = []
+            cur_block.push(line.clone())
+            i += 1
+            continue
+        }
+        if !in_failures {
+            // Defer pre-failure folded DOM dumps (and their `stdout |` / `console.log` header)
+            // so the failing test name, error class, diff, and user stack frame surface first.
+            if is_dom_fold_marker(t) {
+                while !preamble.is_empty() && preamble[preamble.len() - 1].trim().is_empty() {
+                    let _ = preamble.pop() ?? ""
+                }
+                if !preamble.is_empty() && is_stream_label_line(preamble[preamble.len() - 1].trim()) {
+                    let lbl = preamble.pop() ?? ""
+                    pending_dom.push(move lbl)
+                }
+                pending_dom.push(line.clone())
+            } else if after_sep && is_stream_label_line(t) {
+                pending_dom.push(line.clone())
+            } else {
+                preamble.push(line.clone())
+            }
+            i += 1
+            continue
+        }
+        cur_block.push(line.clone())
+        if is_vitest_block_separator(t) {
+            for dl in cur_attached_dom { cur_block.push(dl.clone()) }
+            cur_attached_dom.clear()
+            blocks.push((cur_banner.clone(), move cur_block))
+            cur_block = []
+            cur_banner = ""
+            in_failures = false
+            after_sep = true
+        }
+        i += 1
+    }
+    if in_failures && !cur_block.is_empty() {
+        for dl in cur_attached_dom { cur_block.push(dl.clone()) }
+        blocks.push((cur_banner.clone(), move cur_block))
+    }
+
+    let out: Vec<str> = []
+    for l in preamble { out.push(l.clone()) }
+    for (banner, blk) in blocks {
+        if !banner.is_empty() { out.push(banner.clone()) }
+        for l in reorder_single_failure_block(blk) { out.push(l.clone()) }
+    }
+    for l in pending_dom { out.push(l.clone()) }
+    for f in footer { out.push(f.clone()) }
+    out
+}
+
+test "vitest 500-line Vue DOM dump between error and stack frame surfaces assertion first" {
+    let raw = ""
+    for i in 0u64..25u64 { raw.push(" ✓ src/fast.spec.ts > ok_$i (2 ms)\n") }
+    raw.push(" FAIL  src/components/CheckoutForm.spec.ts > CheckoutForm > submits\n")
+    raw.push("TestingLibraryElementError: Unable to find an accessible element with the role \"button\" and name \"Pay Now\"\n")
+    raw.push("Ignored nodes: comments, script, style\n<body>\n  <article\n    id=\"app\"\n    data-v-123456=\"\"\n    class=\"shell\"\n    role=\"main\"\n    aria-label=\"Checkout\"\n    tabindex=\"0\"\n    data-step=\"2\"\n    data-env=\"test\"\n  >\n    <!--v-if-->\n    <div class=\"alert error-box\">Permission denied</div>\n")
+    for i in 0u64..485u64 {
+        raw.push("    <div class=\"row_$i\"><span>Row_$i</span></div>\n")
+    }
+    raw.push("    <!---->\n    <button type=\"button\">Cancel</button>\n  </article>\n</body>\n")
+    raw.push(" ❯ Object.getElementError node_modules/@testing-library/dom/dist/config.js:37:19\n")
+    raw.push(" ❯ node_modules/@testing-library/dom/dist/query-helpers.js:76:38\n")
+    raw.push(" ❯ node_modules/@testing-library/dom/dist/query-helpers.js:52:17\n")
+    raw.push(" ❯ src/components/CheckoutForm.spec.ts:42:23\n")
+    raw.push("     42|     screen.getByRole('button', { name: 'Pay Now' })\n")
+    raw.push("       |            ^\n")
+    raw.push("Expected: \"Pay Now\"\nReceived: \"Cancel\"\nTests  1 failed | 25 passed (26)\n")
+
+    let res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    assert res.kind is .Vitest
+    assert res.compressed
+    assert out.len() < 1600
+    assert !out.contains("Row_250")
+    assert !out.contains("Permission denied")
+    assert !out.contains("<!--v-if-->")
+    assert out.contains("... [dom dump: folded ")
+    assert out.contains("re-run with --raw")
+    assert out.contains("expand: D1]")
+    assert out.contains("... (3 library frames)")
+    let p_fail = out.find("FAIL  src/components/CheckoutForm.spec.ts") ?? 999999u64
+    let p_err = out.find("TestingLibraryElementError: Unable to find") ?? 999999u64
+    let p_exp = out.find("Expected: \"Pay Now\"") ?? 999999u64
+    let p_rec = out.find("Received: \"Cancel\"") ?? 999999u64
+    let p_frm = out.find("src/components/CheckoutForm.spec.ts:42:23") ?? 999999u64
+    let p_dom = out.find("... [dom dump: folded ") ?? 999999u64
+    assert p_fail < p_err && p_err < p_exp && p_exp < p_rec && p_rec < p_frm && p_frm < p_dom
+}
+
+test "bare DOM dump before TestingLibraryElementError with no FAIL heading surfaces assertion first" {
+    let raw = "<body>\n  <div id=\"app\">\n"
+    for i in 0u64..100u64 { raw.push("    <p>Paragraph $i</p>\n") }
+    raw.push("  </div>\n</body>\n")
+    raw.push("TestingLibraryElementError: Unable to find an element with the text: Save\n")
+    raw.push("Expected: \"Save\"\nReceived: \"Cancel\"\n")
+    raw.push(" ❯ tests/Form.spec.ts:18:12\n")
+
+    let res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        cmd_hint: "",
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    assert res.kind is .Vitest
+    assert !out.contains("Paragraph 50")
+    let p_err = out.find("TestingLibraryElementError: Unable to find") ?? 999999u64
+    let p_exp = out.find("Expected: \"Save\"") ?? 999999u64
+    let p_frm = out.find("tests/Form.spec.ts:18:12") ?? 999999u64
+    let p_dom = out.find("... [dom dump: folded ") ?? 999999u64
+    assert p_err < p_exp && p_exp < p_frm && p_frm < p_dom
+}
+
+test "small HTML snippets under 12 lines and unified HTML diffs are preserved verbatim" {
+    // 11-line HTML snippet (< 12) must NOT be folded
+    let small = ""
+    for i in 0u64..10u64 { small.push(" ✓ src/card.spec.ts > ok_$i (1 ms)\n") }
+    small.push(" FAIL  src/card.spec.ts > Card > renders compact html\n")
+    small.push("AssertionError: expected html\n")
+    small.push("Expected:\n<div class=\"card\">\n  <header>\n    <h2>Title</h2>\n  </header>\n  <main>\n    <p>Body</p>\n    <span>Meta</span>\n  </main>\n  <footer>Ok</footer>\n</div>\n")
+    small.push("- <button>Save</button>\n+ <button>Draft</button>\n")
+    small.push(" ❯ src/card.spec.ts:12:9\nTests  1 failed | 10 passed (11)\n")
+
+    let res = filter_in_memory(std.bytes.of_str(small).view_of(), FilterOptions {
+        cmd_hint: "vitest run",
+        save_raw: false,
+    })
+    let out = bytes_to_lossy_str(res.output.view_of())
+    assert !out.contains("[dom dump: folded")
+    assert out.contains("<h2>Title</h2>")
+    assert out.contains("<footer>Ok</footer>")
+    assert out.contains("- <button>Save</button>")
+    assert out.contains("+ <button>Draft</button>")
+}
+
+test "explicit --kind test and --verbatim parity on Vue DOM dumps" {
+    let raw = " FAIL  src/App.spec.ts > App > mounts\nTestingLibraryElementError: Unable to find role=\"dialog\"\n<body>\n  <div>\n"
+    for i in 0u64..60u64 { raw.push("    <span>Node_$i</span>\n") }
+    raw.push("  </div>\n</body>\n ❯ src/App.spec.ts:15:7\nTests  1 failed (1)\n")
+
+    let t_res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        kind: .Test,
+        save_raw: false,
+    })
+    let t_out = bytes_to_lossy_str(t_res.output.view_of())
+    assert !t_out.contains("Node_30")
+    assert t_out.contains("... [dom dump: folded ")
+    assert (t_out.find("src/App.spec.ts:15:7") ?? 999999u64) < (t_out.find("... [dom dump: folded ") ?? 999999u64)
+
+    let v_res = filter_in_memory(std.bytes.of_str(raw).view_of(), FilterOptions {
+        kind: .Vitest,
+        verbatim: true,
+        save_raw: false,
+    })
+    assert !v_res.compressed
+    assert bytes_to_lossy_str(v_res.output.view_of()) == raw
+}

@@ -2209,6 +2209,7 @@ pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
     cases.push(run_torture_24_f63_cwd_pulses_hints_sigint_summarize())
     cases.push(run_torture_25_d11_cli_help_contract())
     analysis_checks(mut cases)
+    cases.push(run_torture_29_vue_vitest_dom_assertion_first())
     build_torture_report(move cases)
 }
 
@@ -2240,6 +2241,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_24_f63_cwd_pulses_hints_sigint_summarize())
     cases.push(run_torture_25_d11_cli_help_contract())
     analysis_checks(mut cases)
+    cases.push(run_torture_29_vue_vitest_dom_assertion_first())
     build_torture_report(move cases)
 }
 

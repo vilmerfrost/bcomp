@@ -53,7 +53,8 @@ fn rerun_for(name: str, script: str) -> str {
     if name.contains(".py") || name.contains("::") { return "btest pytest ${shell_arg(name)}" }
     if name.starts_with("test_") { return "btest pytest -k ${shell_arg(name)}" }
     let file = before(name, " > ")
-    if file.contains(".test.") || file.contains(".spec.") || file.ends_with(".ts") || file.ends_with(".js") {
+    if file.contains(".test.") || file.contains(".spec.") || file.ends_with(".ts") || file.ends_with(".js")
+        || file.ends_with(".tsx") || file.ends_with(".jsx") || file.ends_with(".vue") {
         let title = if name.len() > file.len() + 3 { name[file.len() + 3..name.len()].trim() } else { "" }
         let target = if title.is_empty() { "" } else { " -t ${shell_arg(title.replace(" > ", " "))}" }
         return "vitest run ${shell_arg(file)}$target"
@@ -89,6 +90,7 @@ fn project_frame(t: str) -> bool {
         || t.contains("/site-packages/") || t.contains("/dist-packages/") || t.contains("/.venv/") { return false }
     is_frame_head(t) || has_file_line_col_pattern(t) || t.starts_with("❯ ")
         || t.contains(".py:") || t.contains(".sh:") || t.contains(".ts:") || t.contains(".js:")
+        || t.contains(".tsx:") || t.contains(".jsx:") || t.contains(".vue:")
 }
 
 fn diff_row(t: str) -> bool {
@@ -142,7 +144,7 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64) {
 }
 
 fn finish_dom_range(mut scan: FailureScan) {
-    if scan.dom_start is .Some(a) && scan.dom_lines >= 8 && scan.dom_tag_lines >= 4 && scan.dom_end > a {
+    if scan.dom_start is .Some(a) && scan.dom_lines >= DOM_FOLD_MIN_LINES && scan.dom_tag_lines >= DOM_FOLD_MIN_TAGS && scan.dom_end > a {
         scan.dom_ranges.push((a, scan.dom_end))
     }
     scan.dom_start = .None
@@ -189,7 +191,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     if t.starts_with("Run ./") && t.ends_with(".sh") { scan.script = t[4..t.len()].clone() }
     let name = failure_title(t)
     if !name.is_empty() {
-        if t.starts_with("FAIL ") && !name.contains(" > ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx")) {
+        if t.starts_with("FAIL ") && !name.contains(" > ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx") || name.ends_with(".jsx") || name.ends_with(".vue")) {
             finish_suite(mut scan)
             scan.suite = name.clone()
             scan.pending_suite = .Some((start, end))
@@ -225,6 +227,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         return
     }
     let assertion = t.starts_with("E ") || fold_at(t, 0, "assert ") || t.contains("AssertionError")
+        || t.contains("TestingLibraryElementError") || t.starts_with("Unable to find ")
         || t.starts_with("Error:") || t.starts_with("error:") || t.starts_with("TypeError:")
         || fold_at(t, 0, "assertion failed") || t.starts_with("ERROR:") || t.starts_with("expect(")
     if scan.pending_suite.is_some() && (assertion || diff_row(t) || project_frame(t)) { finish_suite(mut scan) }
@@ -255,7 +258,8 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
         let raw = data[start..end]
         let t = trimmed_bytes(raw)
         // Track rendered HTML/DOM dump runs (including multi-line indented text/blank lines) for `expand D1`.
-        if !t.is_empty() && (t[0] == 60u8 || begins(t, "Ignored nodes: comments")) && is_html_dom_bytes(t) {
+        let is_dom_tag = !t.is_empty() && (is_html_dom_bytes(t) || (scan.dom_start.is_some() && is_dom_closing_bracket_bytes(t)))
+        if is_dom_tag {
             if scan.dom_start.is_none() { scan.dom_start = .Some(scan.offset + start) }
             scan.dom_end = scan.offset + at
             scan.dom_lines += scan.dom_pending_lines + 1
@@ -267,7 +271,7 @@ fn scan_failures(mut scan: FailureScan, data: [u8]) {
             continue
         }
         if scan.dom_start.is_some() {
-            if scan.dom_pending_lines < 6 && is_dom_inner_continuation(raw) {
+            if scan.dom_pending_lines < DOM_MAX_INNER_GAP && is_dom_inner_continuation(raw) {
                 scan.dom_pending_lines += 1
                 continue
             }

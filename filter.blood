@@ -1382,7 +1382,9 @@ priv fn fold_library_frames(text: str) -> str {
 }
 
 priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
-    let n = lines.len()
+    let has_dom = has_foldable_dom_dump(lines)
+    let work_lines = if has_dom { fold_dom_blocks(lines) } else { lines }
+    let n = work_lines.len()
     let keep = Vec.filled(n, false)
     let must_keep = Vec.filled(n, false)
     let passing_collapsed: u64 = 0
@@ -1390,7 +1392,7 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     let blank_streak: u64 = 0
 
     for i in 0..n {
-        let line = lines[i]
+        let line = work_lines[i]
         let t = trim_ascii_str(line)
         if t.is_empty() {
             blank_streak = blank_streak + 1
@@ -1409,6 +1411,12 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
         if is_unambiguous_passing_test_line(t) {
             in_failure_block = false
             passing_collapsed = passing_collapsed + 1
+            continue
+        }
+
+        if is_dom_fold_marker(t) {
+            keep[i] = true
+            must_keep[i] = true
             continue
         }
 
@@ -1445,7 +1453,7 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
                 passing_collapsed = passing_collapsed + 1
             } else {
                 keep[i] = true
-                if is_diagnostic_continuation(line) || test_detail(t) {
+                if is_diagnostic_continuation(line) || test_detail(t) || is_vitest_assertion_or_frame(line) {
                     must_keep[i] = true
                 }
             }
@@ -1467,7 +1475,7 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     let idx = n
     while idx > 0 && tail_kept < 3 {
         idx = idx - 1
-        let t = trim_ascii_str(lines[idx])
+        let t = trim_ascii_str(work_lines[idx])
         if !t.is_empty() {
             keep[idx] = true
             must_keep[idx] = true
@@ -1478,33 +1486,48 @@ priv fn compress_test(lines: Vec<str>, max_lines: u64) -> str {
     let out = std.bytes.Bytes.new()
     let hidden: u64 = 0
     for i in 0..n {
-        if !keep[i] && !trim_ascii_str(lines[i]).is_empty() { hidden = hidden + 1 }
+        if !keep[i] && !trim_ascii_str(work_lines[i]).is_empty() { hidden = hidden + 1 }
     }
     if passing_collapsed > 0 && hidden < 3 {
-        for i in 0..n { if !trim_ascii_str(lines[i]).is_empty() { keep[i] = true } }
+        for i in 0..n { if !trim_ascii_str(work_lines[i]).is_empty() { keep[i] = true } }
     } else if hidden > 0 {
         out.push_str("[test: collapsed ")
         out.push_u64(hidden)
         out.push_str(" passing/progress lines]\n")
     }
 
+    let body_lines: Vec<str> = []
     let emitted: u64 = 0
     let fold = new_fold()
     for i in 0..n {
         if !keep[i] {
             continue
         }
-        let line = lines[i]
+        let line = work_lines[i]
         if must_keep[i] || emitted < max_lines {
-            fold_end(mut fold, mut out, "", "lines omitted")
-            out.push_str(line)
-            out.push_byte(10u8)
+            if fold.count > 0 {
+                let marker = std.bytes.Bytes.new()
+                fold_end(mut fold, mut marker, "", "lines omitted")
+                for ml in (marker.to_str() ?? "").lines() { body_lines.push(ml.clone()) }
+            }
+            body_lines.push(line.clone())
             emitted = emitted + 1
         } else {
             fold_line(mut fold, line)
         }
     }
-    fold_end(mut fold, mut out, "", "lines omitted")
+    if fold.count > 0 {
+        let marker = std.bytes.Bytes.new()
+        fold_end(mut fold, mut marker, "", "lines omitted")
+        for ml in (marker.to_str() ?? "").lines() { body_lines.push(ml.clone()) }
+    }
+    if has_dom {
+        body_lines = reorder_vitest_assertion_first(body_lines)
+    }
+    for bl in body_lines {
+        out.push_str(bl)
+        out.push_byte(10u8)
+    }
     fold_library_frames(out.to_str() ?? "")
 }
 
