@@ -1844,3 +1844,47 @@ test "cold stress 4 vitest multi-segment identity, grouped durations, expand tra
         assert !exp1.contains("second failure")
     }
 }
+
+test "expand F1 preserves unindented trailing context and stops before summary or next FAIL" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-unindented-ctx-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let prefix = "PASS ok\n".repeat(20)
+        let block = " FAIL  a.test.ts > A > test\nAssertionError: mismatch\n- expected\n+ actual\ncontext\n"
+        let log = "${prefix}${block} Tests  1 failed\n"
+        let res = filter_bytes(std.bytes.of_str(log).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let out = std.text.from_utf8_lossy(res.output.view_of())
+        assert !res.raw_path.is_empty()
+        assert out.contains("context")
+        assert out.contains("[F1] a.test.ts > A > test\n")
+        let exp1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+        assert exp1 == block
+        assert exp1.contains("context\n")
+        assert !exp1.contains("Tests  1 failed")
+
+        // Verify both indented and unindented trailing context stop cleanly before next FAIL,
+        // separators (`⎯`/`===`), and test-runner summaries (`Test Files`, `Duration`, `Start at`, `PASS`).
+        let multi_f1 = " FAIL  a.test.ts > A > first\nAssertionError: mismatch\n- expected\n+ actual\n  indented_ctx\ncontext\n"
+        let multi_f2 = " FAIL  a.test.ts > A > second\nAssertionError: boom\nsecond_ctx\n"
+        let multi = "${prefix}${multi_f1}${multi_f2}⎯⎯⎯⎯⎯\n Test Files  1 failed\n Tests  2 failed\n Start at  12:00:00\n Duration  1.2s\nPASS ok\n"
+        let mres = filter_bytes(std.bytes.of_str(multi).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let mexp1 = std.text.from_utf8_lossy((expand_failure("F1", mres.raw_path) ?? []).view_of())
+        let mexp2 = std.text.from_utf8_lossy((expand_failure("F2", mres.raw_path) ?? []).view_of())
+        assert mexp1 == multi_f1
+        assert mexp2 == multi_f2
+        assert !mexp2.contains("⎯") && !mexp2.contains("Test Files") && !mexp2.contains("Tests  2 failed")
+            && !mexp2.contains("Duration") && !mexp2.contains("Start at") && !mexp2.contains("PASS ok")
+    }
+}

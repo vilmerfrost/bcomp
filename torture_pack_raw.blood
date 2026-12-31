@@ -1075,6 +1075,21 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
         bad.push("cs4 vitest multi-seg/1,200ms/expand/jsx")
     }
 
+    // 5b. Unindented trailing context preserved in `expand F1` and terminated before ` Tests  1 failed`
+    let u_dir = std.path.join(work, "cs4_unindented_ctx_raw")
+    let u_blk = " FAIL  a.test.ts > A > test\nAssertionError: mismatch\n- expected\n+ actual\ncontext\n"
+    let u_log = "${"PASS ok\n".repeat(20)}${u_blk} Tests  1 failed\n"
+    let ures = bcomp.filter.filter_bytes(std.bytes.of_str(u_log).view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        boundary: .ToolResult,
+        save_raw: true,
+        save_raw_dir: u_dir,
+    })
+    let uexp1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", ures.raw_path) ?? []).view_of())
+    if uexp1 != u_blk || !uexp1.contains("context\n") || uexp1.contains("Tests  1 failed") {
+        bad.push("cs4 vitest unindented context expand")
+    }
+
     // 6. Live CLI checks for Stress #4 repros + new conflicting flags (`exit 2`)
     let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
     let self_leaf = std.path.file_name(self_bin) ?? ""

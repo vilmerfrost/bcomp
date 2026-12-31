@@ -282,6 +282,16 @@ fn finish_suite(mut scan: FailureScan) {
     }
 }
 
+fn is_numeric_verdict(t: str) -> bool {
+    if t.is_empty() || !is_ascii_digit(t.byte(0)) { return false }
+    let i: u64 = 0
+    while i < t.len() && is_ascii_digit(t.byte(i)) { i += 1 }
+    if i >= t.len() { return false }
+    let rest = t[i..t.len()]
+    rest.starts_with(" failed") || rest.starts_with(" passed") || rest.starts_with(" skipped")
+        || rest.starts_with(" failing") || rest.starts_with(" passing")
+}
+
 fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     let (job, _, payload) = ci_payload(line)
     if job != scan.job {
@@ -296,19 +306,33 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     if t.starts_with("::error::") { t = t[9..t.len()].trim() }
     if t.is_empty() { return }
     if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
-        || t.starts_with("##[endgroup]") || t.starts_with("Post job cleanup")
-        || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Test Suites:")
-        || t.starts_with("Duration ") || t.starts_with("Start at ") || t.starts_with("Snapshots:")
-        || t.starts_with("Time:") || t.starts_with("Ran all test suites")
+        || t == "PASS" || t == "FAIL"
+        || t.starts_with("##[endgroup]") || t.starts_with("##[group]") || t.starts_with("Post job cleanup")
+        || t.starts_with("Test Files ") || t.starts_with("Tests ") || t.starts_with("Tests:")
+        || t.starts_with("Test Suites:") || t.starts_with("Duration ") || t.starts_with("Start at ")
+        || t.starts_with("Snapshots:") || t.starts_with("Time:") || t.starts_with("Ran all test suites")
+        || (t.starts_with("Ran ") && t.contains(" test")) || t.starts_with("FAILED (")
+        || t.starts_with("test result:") || t.starts_with("tests: pass=")
+        || is_numeric_verdict(t)
         || t.starts_with("⎯") || t.starts_with("===") {
         scan.current = .None
         return
     }
     if (try t.find("bash ")) is .Ok(at) {
         let path = before(t[at + 5..t.len()].trim(), " ")
-        if path.ends_with(".sh") { scan.script = path }
+        if path.ends_with(".sh") {
+            scan.script = path
+            if t.starts_with("Run ") {
+                scan.current = .None
+                return
+            }
+        }
     }
-    if t.starts_with("Run ./") && t.ends_with(".sh") { scan.script = t[4..t.len()].clone() }
+    if t.starts_with("Run ./") && t.ends_with(".sh") {
+        scan.script = t[4..t.len()].clone()
+        scan.current = .None
+        return
+    }
     let (name, raw_name, is_progress) = failure_title_parts(t)
     if !name.is_empty() {
         if t.starts_with("FAIL ") && !name.contains(" > ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx") || name.ends_with(".jsx") || name.ends_with(".vue")) {
@@ -402,8 +426,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         || t.starts_with("exit ") || t.starts_with("Process completed with exit code") || t.starts_with("^")
         || t.starts_with("\\ No newline")
         || is_jsx_block_end_bytes(t_bytes) || is_html_dom_bytes(t_bytes)
-        || ((payload.starts_with(" ") || payload.starts_with("\t")) && !t.contains(" | ") && !t.contains("LOG:"))
-        || (t.contains(" | ") && !t.contains("LOG:")) {
+        || (!t.contains("LOG:") && !t.starts_with("-----")) {
         if scan.capture { scan.ranges[i] = (scan.ranges[i].0, end) }
     }
 }

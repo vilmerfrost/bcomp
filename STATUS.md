@@ -2,7 +2,7 @@
 
 - **Version:** `1.8.0`
 - **Toolchain:** Blood `0.0.28`
-- **Status:** `140/140` unit tests (`blood test`), `30/30` torture checks, `0` `blood lint` findings, `0` `bsynth` hazards (`PACK_CACHE_VERSION = 9`). The 30 torture checks cover test comparisons, concurrent repeats, CPU profiles, failure priority, indexed CI logs, capture, redaction (including multiline `=` env assignments, Bicep typed defaults, Markdown headings, YAML block-scalar content-indent termination, and quoted `$ENV_VAR`/`${ENV_VAR}` placeholders), diagnostic retention, session changes, slice budgets, Vitest DOM trimming & JSX diff ordering, CLI flag conflicts, pack binary cache invalidation, raw stdio fidelity, hooks and MCP.
+- **Status:** `141/141` unit tests (`blood test`), `30/30` torture checks, `0` `blood lint` findings, `0` `bsynth` hazards (`PACK_CACHE_VERSION = 9`). The 30 torture checks cover test comparisons, concurrent repeats, CPU profiles, failure priority, indexed CI logs, capture, redaction (including multiline `=` env assignments, Bicep typed defaults, Markdown headings, YAML block-scalar content-indent termination, and quoted `$ENV_VAR`/`${ENV_VAR}` placeholders), diagnostic retention, session changes, slice budgets, Vitest DOM trimming & JSX diff ordering, CLI flag conflicts, pack binary cache invalidation, raw stdio fidelity, hooks and MCP.
 - **Working directory:** `pack --repo .` and `read-check` resolve relative paths from the OS working directory, never from `$PWD`
 
 ## Milestones
