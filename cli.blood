@@ -176,6 +176,11 @@ Exit codes: 0 done · 1 cannot write output, a failed summarize gate, a failed c
 Off switch: BCOMP_OFF=1 prints everything unchanged, prints no rules and makes the hook do nothing.
 """
 
+const HELP_EXIT_HOOK: str = """
+Exit codes: 0 always (fail-open; unknown flags, missing paths, and bad stdin never block the agent)
+Off switch: BCOMP_OFF=1 makes the hook do nothing and exit 0.
+"""
+
 pub fn usage_text() -> str {
     """
 bcomp — use this instead of reading raw command output, long logs and whole files. Three commands to copy:
@@ -224,7 +229,8 @@ fn command_help(sub: str) -> str {
         while left.len() < 26 { left.push(" ") }
         out.push("  $left ${line.split(" | ")[1]}\n")
     }
-    out.push("\n${HELP_EXIT.trim_start()}\n")
+    let exit_footer = if sub == "hook" { HELP_EXIT_HOOK.trim_start() } else { HELP_EXIT.trim_start() }
+    out.push("\n${exit_footer}\n")
     out
 }
 
@@ -550,4 +556,15 @@ test "contradictory flag pairs are rejected in either order while child flags re
     assert check_args(["run", "--raw", "--", "tool", "--force-compress", "--no-strip-ansi", "--project", "id"]).is_ok()
     assert check_args(["run", "--boundary", "pipeline", "--", "tool", "--force-compress"]).is_ok()
     assert check_args(["run", "--strip-ansi", "--", "tool", "--no-strip-ansi"]).is_ok()
+}
+
+test "hook help exit-code footer matches its always-exit-0 contract" {
+    let hook_help = command_help("hook")
+    assert hook_help.contains("Always exits 0.")
+    assert hook_help.contains("Exit codes: 0 always")
+    assert !hook_help.contains("2 bad flag")
+    assert !hook_help.contains("1 cannot write output")
+    // Non-hook subcommands keep the standard exit-code footer.
+    let run_help = command_help("run")
+    assert run_help.contains("2 bad flag")
 }

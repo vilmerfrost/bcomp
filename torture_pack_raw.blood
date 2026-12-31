@@ -1288,6 +1288,120 @@ priv fn check_cold_stress_5_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    // 1. Duplicate pytest function names across files (`a.py::test_x`, `b.py::test_x`):
+    //    distinct F1/F2 entries, exact diff separation, exact `expand F1` / `expand F2`, and `bcomp run`.
+    let dup_dir = std.path.join(work, "cs6_dup_fn")
+    let dup_fn = "___ test_x ___\nE   first\n___ test_x ___\nE   second\n- Expected\n+ Received\nFAILED a.py::test_x - first\nFAILED b.py::test_x - second\n"
+    let ci_dup = bcomp.filter.ci_report(std.bytes.of_str(dup_fn).view_of(), true, dup_dir) ?? ""
+    if !ci_dup.contains("\"id\":\"F1\",\"name\":\"a.py::test_x\",\"assertion\":\"E   first\",\"frame\":\"\",\"diff\":[],\"rerun\":\"btest pytest a.py::test_x\"")
+        || !ci_dup.contains("\"id\":\"F2\",\"name\":\"b.py::test_x\",\"assertion\":\"E   second\",\"frame\":\"\",\"diff\":[\"- Expected\",\"+ Received\"],\"rerun\":\"btest pytest b.py::test_x\"")
+        || ci_dup.contains("\"F3\"")
+    {
+        bad.push("cs6 dup pytest fn ci --json")
+    }
+    let dup_e1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", dup_dir, true) ?? []).view_of())
+    let dup_e2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", dup_dir, true) ?? []).view_of())
+    if dup_e1 != "___ test_x ___\nE   first\n" || dup_e2 != "___ test_x ___\nE   second\n- Expected\n+ Received\n" {
+        bad.push("cs6 dup pytest fn expand")
+    }
+
+    let run_dir = std.path.join(work, "cs6_dup_run")
+    let run_input = std.path.join(work, "cs6_dup_pytest.log")
+    let padded_dup = "${"a.py::test_ok PASSED\n".repeat(20)}${dup_fn}=== 2 failed, 20 passed ===\n"
+    let _ = try { std.sys.write_text(run_input, padded_dup)?; true } catch { std.sys.IoError { .. } => false }
+    let r_dup = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$$1\"; exit 1", "_", run_input],
+        save_raw_dir: run_dir.clone(),
+        pulse_secs: 0,
+    }, false)
+    let r_out = std.text.from_utf8_lossy(r_dup.stdout.view_of())
+    let re1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", r_dup.raw_path) ?? []).view_of())
+    let re2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F2", r_dup.raw_path) ?? []).view_of())
+    if r_dup.exit_code != 1 || !r_out.contains("[F1] a.py::test_x\n") || !r_out.contains("[F2] b.py::test_x\n")
+        || r_out.contains("[F3]")
+        || re1 != "___ test_x ___\nE   first\n"
+        || re2 != "___ test_x ___\nE   second\n- Expected\n+ Received\n"
+    {
+        bad.push("cs6 dup pytest fn run+expand")
+    }
+
+    // 2. Single pytest class method + duplicate class methods + nested class + parameterized `[a.b]`
+    let cls_dir = std.path.join(work, "cs6_cls_single")
+    let single_cls = "_____ TestA.test_x _____\nE   AssertionError: lost\nFAILED a.py::TestA::test_x - AssertionError: lost\n"
+    let ci_cls = bcomp.filter.ci_report(std.bytes.of_str(single_cls).view_of(), true, cls_dir) ?? ""
+    if !ci_cls.contains("\"id\":\"F1\",\"name\":\"a.py::TestA::test_x\"")
+        || !ci_cls.contains("\"rerun\":\"btest pytest a.py::TestA::test_x\"")
+        || ci_cls.contains("\"F2\"") || ci_cls.contains("vitest")
+    {
+        bad.push("cs6 single pytest class method")
+    }
+    let cls_e1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", cls_dir, true) ?? []).view_of())
+    if cls_e1 != "_____ TestA.test_x _____\nE   AssertionError: lost\n" {
+        bad.push("cs6 single pytest class expand")
+    }
+
+    let dup_cls_dir = std.path.join(work, "cs6_cls_dup")
+    let dup_cls = "_____ TestA.test_x _____\nE   c1\n_____ TestA.test_x _____\nE   c2\n- e1\n+ r1\n_____ Outer.Inner.test_p[a.b] _____\nE   c3\nFAILED a.py::TestA::test_x - c1\nFAILED b.py::TestA::test_x - c2\nFAILED c.py::Outer::Inner::test_p[a.b] - c3\n"
+    let ci_dup_cls = bcomp.filter.ci_report(std.bytes.of_str(dup_cls).view_of(), true, dup_cls_dir) ?? ""
+    if !ci_dup_cls.contains("\"id\":\"F1\",\"name\":\"a.py::TestA::test_x\",\"assertion\":\"E   c1\",\"frame\":\"\",\"diff\":[]")
+        || !ci_dup_cls.contains("\"id\":\"F2\",\"name\":\"b.py::TestA::test_x\",\"assertion\":\"E   c2\",\"frame\":\"\",\"diff\":[\"- e1\",\"+ r1\"]")
+        || !ci_dup_cls.contains("\"id\":\"F3\",\"name\":\"c.py::Outer::Inner::test_p[a.b]\"")
+        || ci_dup_cls.contains("\"F4\"") || ci_dup_cls.contains("vitest")
+    {
+        bad.push("cs6 dup+nested+param pytest class")
+    }
+
+    // 3. Jest rerun emits `jest ...` (never `vitest`), while Vitest control preserves `vitest run`
+    let jest_dir = std.path.join(work, "cs6_jest")
+    let jest_log = " FAIL  a.test.js\n  ● saves\n    Error: lost\nTest Suites: 1 failed, 1 total\n"
+    let ci_jest = bcomp.filter.ci_report(std.bytes.of_str(jest_log).view_of(), true, jest_dir) ?? ""
+    if !ci_jest.contains("\"rerun\":\"jest a.test.js -t saves\"") || ci_jest.contains("vitest") {
+        bad.push("cs6 jest rerun")
+    }
+    let vit_dir = std.path.join(work, "cs6_vitest")
+    let vit_log = " FAIL  a.test.ts > saves\nAssertionError: lost\n ❯ src/a.ts:10:3\n Test Files  1 failed (1)\n Tests  1 failed (1)\n"
+    let ci_vit = bcomp.filter.ci_report(std.bytes.of_str(vit_log).view_of(), true, vit_dir) ?? ""
+    if !ci_vit.contains("\"rerun\":\"vitest run a.test.ts -t saves\"") {
+        bad.push("cs6 vitest control rerun")
+    }
+
+    // 4. `hook --help` footer consistency + live CLI checks
+    let hook_h = bcomp.command_help("hook")
+    if !hook_h.contains("Exit codes: 0 always") || hook_h.contains("2 bad flag") || hook_h.contains("1 cannot write output") {
+        bad.push("cs6 hook help footer")
+    }
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let hcmd = std.sys.command(self_bin)
+        hcmd.args = ["hook", "--help"]
+        hcmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(hcmd)) is .Ok(ho) {
+            let code = bcomp.filter.exit_status_to_code(ho.status)
+            if code != 0 || !ho.stdout.contains("Exit codes: 0 always") || ho.stdout.contains("2 bad flag") {
+                bad.push("cs6 cli hook --help code=$code")
+            }
+        } else {
+            bad.push("cs6 cli hook --help spawn failed")
+        }
+        let bcmd = std.sys.command("/bin/sh")
+        bcmd.args = ["-c", "\"$$1\" hook --bad-flag </dev/null", "_", self_bin]
+        bcmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(bcmd)) is .Ok(bo) {
+            let code = bcomp.filter.exit_status_to_code(bo.status)
+            if code != 0 {
+                bad.push("cs6 cli hook --bad-flag code=$code")
+            }
+        } else {
+            bad.push("cs6 cli hook --bad-flag spawn failed")
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1304,6 +1418,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_qa6_yaml_env_and_64k_regressions(work, mut bad)
     check_cold_stress_4_regressions(work, mut bad)
     check_cold_stress_5_regressions(work, mut bad)
+    check_cold_stress_6_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

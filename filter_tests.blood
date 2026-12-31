@@ -2076,3 +2076,151 @@ test "raw capture sidecar index uses 0600 mode and raw-dir normalizes parent seg
         assert expand_failure("F1", "${logs}/../logs/bcomp-evil.log").is_none()
     }
 }
+
+test "pytest duplicate functions and class methods across files reconcile in order without merging" {
+    assert normalize_pytest_heading("test_x") == "test_x"
+    assert normalize_pytest_heading("TestA.test_x") == "TestA::test_x"
+    assert normalize_pytest_heading("Outer.Inner.test_x[a.b]") == "Outer::Inner::test_x[a.b]"
+    assert normalize_pytest_heading("ERROR at setup of TestA.test_x[a.b]") == "TestA::test_x[a.b]"
+    assert normalize_pytest_heading("ERROR at teardown of Outer.Inner.test_x") == "Outer::Inner::test_x"
+    assert pytest_nodeid_qual("a.py::test_x") == "test_x"
+    assert pytest_nodeid_qual("a.py::TestA::test_x") == "TestA::test_x"
+    assert pytest_nodeid_qual("dir/a.py::Outer::Inner::test_x[a.b]") == "Outer::Inner::test_x[a.b]"
+    assert pytest_nodeid_qual("a.py::TestA::()::test_x[1.5]") == "TestA::test_x[1.5]"
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress6-pytest-dup-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        // 1. Duplicate pytest function names across files (`a.py::test_x`, `b.py::test_x`)
+        let dup_fn = "___ test_x ___\nE   first\n___ test_x ___\nE   second\n- Expected\n+ Received\nFAILED a.py::test_x - first\nFAILED b.py::test_x - second\n"
+        let json_fn = ci_report(std.bytes.of_str(dup_fn).view_of(), true, raw_dir) ?? ""
+        assert is_valid_json_stdout(json_fn)
+        let rep_fn = std.json.decode<CiReport>(json_fn)?
+        assert rep_fn.failures.len() == 2
+        assert rep_fn.failures[0].id == "F1"
+        assert rep_fn.failures[0].name == "a.py::test_x"
+        assert rep_fn.failures[0].assertion == "E   first"
+        assert rep_fn.failures[0].diff.is_empty()
+        assert rep_fn.failures[0].rerun == "btest pytest a.py::test_x"
+        assert rep_fn.failures[1].id == "F2"
+        assert rep_fn.failures[1].name == "b.py::test_x"
+        assert rep_fn.failures[1].assertion == "E   second"
+        assert rep_fn.failures[1].diff.len() == 2
+        assert rep_fn.failures[1].diff[0] == "- Expected"
+        assert rep_fn.failures[1].diff[1] == "+ Received"
+        assert rep_fn.failures[1].rerun == "btest pytest b.py::test_x"
+
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", raw_dir, true) ?? []).view_of())
+        let e2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", raw_dir, true) ?? []).view_of())
+        assert e1 == "___ test_x ___\nE   first\n"
+        assert e2 == "___ test_x ___\nE   second\n- Expected\n+ Received\n"
+
+        // 2. Duplicate class methods across files + nested classes + parameterized `[a.b]`
+        let dup_cls = "_____ TestA.test_x _____\nE   first_cls\n_____ TestA.test_x _____\nE   second_cls\n- old_cls\n+ new_cls\n_____ Outer.Inner.test_p[a.b] _____\nE   nested_param\nFAILED a.py::TestA::test_x - first_cls\nFAILED b.py::TestA::test_x - second_cls\nFAILED c.py::Outer::Inner::test_p[a.b] - nested_param\n"
+        let cls_dir = tmp.join("raw_cls")?
+        let json_cls = ci_report(std.bytes.of_str(dup_cls).view_of(), true, cls_dir) ?? ""
+        let rep_cls = std.json.decode<CiReport>(json_cls)?
+        assert rep_cls.failures.len() == 3
+        assert rep_cls.failures[0].name == "a.py::TestA::test_x"
+        assert rep_cls.failures[0].diff.is_empty()
+        assert rep_cls.failures[0].rerun == "btest pytest a.py::TestA::test_x"
+        assert rep_cls.failures[1].name == "b.py::TestA::test_x"
+        assert rep_cls.failures[1].diff.len() == 2
+        assert rep_cls.failures[1].rerun == "btest pytest b.py::TestA::test_x"
+        assert rep_cls.failures[2].name == "c.py::Outer::Inner::test_p[a.b]"
+        assert rep_cls.failures[2].rerun == "btest pytest 'c.py::Outer::Inner::test_p[a.b]'"
+        let c1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", cls_dir, true) ?? []).view_of())
+        let c2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", cls_dir, true) ?? []).view_of())
+        let c3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", cls_dir, true) ?? []).view_of())
+        assert c1 == "_____ TestA.test_x _____\nE   first_cls\n"
+        assert c2 == "_____ TestA.test_x _____\nE   second_cls\n- old_cls\n+ new_cls\n"
+        assert c3 == "_____ Outer.Inner.test_p[a.b] _____\nE   nested_param\n"
+
+        // 3. Verbose pytest progress before duplicate class-method tracebacks
+        let verb = "a.py::TestA::test_x FAILED [ 50%]\nb.py::TestA::test_x FAILED [100%]\n_____ TestA.test_x _____\nE   v_first\n_____ TestA.test_x _____\nE   v_second\n- v_old\n+ v_new\nFAILED a.py::TestA::test_x - v_first\nFAILED b.py::TestA::test_x - v_second\n"
+        let verb_dir = tmp.join("raw_verb")?
+        let json_verb = ci_report(std.bytes.of_str(verb).view_of(), true, verb_dir) ?? ""
+        let rep_verb = std.json.decode<CiReport>(json_verb)?
+        assert rep_verb.failures.len() == 2
+        assert rep_verb.failures[0].name == "a.py::TestA::test_x"
+        assert rep_verb.failures[0].assertion == "E   v_first"
+        assert rep_verb.failures[0].diff.is_empty()
+        assert rep_verb.failures[1].name == "b.py::TestA::test_x"
+        assert rep_verb.failures[1].assertion == "E   v_second"
+        assert rep_verb.failures[1].diff.len() == 2
+        let v1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", verb_dir, true) ?? []).view_of())
+        let v2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", verb_dir, true) ?? []).view_of())
+        assert v1 == "_____ TestA.test_x _____\nE   v_first\n"
+        assert v2 == "_____ TestA.test_x _____\nE   v_second\n- v_old\n+ v_new\n"
+    }
+}
+
+test "pytest single class method and setup error unify to one pytest failure without vitest fallback" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress6-pytest-cls-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Single class method unifies into exactly 1 failure (`F1`)
+        let single_cls = "_____ TestA.test_x _____\nE   AssertionError: lost\nFAILED a.py::TestA::test_x - AssertionError: lost\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(single_cls).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 1
+        assert rep1.failures[0].id == "F1"
+        assert rep1.failures[0].name == "a.py::TestA::test_x"
+        assert rep1.failures[0].assertion == "E   AssertionError: lost"
+        assert rep1.failures[0].rerun == "btest pytest a.py::TestA::test_x"
+        assert !rep1.failures[0].rerun.contains("vitest")
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d1, true) ?? []).view_of())
+        assert e1 == "_____ TestA.test_x _____\nE   AssertionError: lost\n"
+
+        // 2. Setup error heading reconciles with `ERROR a.py::TestA::test_x[a.b]`
+        let setup_err = "___ ERROR at setup of TestA.test_x[a.b] ___\nE   RuntimeError: fixture boom\nERROR a.py::TestA::test_x[a.b] - RuntimeError: fixture boom\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(setup_err).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 1
+        assert rep2.failures[0].name == "a.py::TestA::test_x[a.b]"
+        assert rep2.failures[0].rerun == "btest pytest 'a.py::TestA::test_x[a.b]'"
+
+        // 3. Orphan `_____ TestA.test_x _____` without summary still carries pytest runner identity (never vitest)
+        let orphan = "_____ TestA.test_x _____\nE   AssertionError: orphan\n"
+        let d3 = tmp.join("d3")?
+        let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(orphan).view_of(), true, d3) ?? "")?
+        assert rep3.failures.len() == 1
+        assert rep3.failures[0].rerun == "btest pytest -k TestA.test_x"
+        assert !rep3.failures[0].rerun.contains("vitest")
+    }
+}
+
+test "jest failures emit jest reruns while vitest controls preserve vitest reruns" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-stress6-jest-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Jest test failure (` FAIL  a.test.js`, `  ● saves`, `Test Suites:`)
+        let jest_log = " FAIL  a.test.js\n  ● saves\n    Error: lost\nTest Suites: 1 failed, 1 total\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 1
+        assert rep1.failures[0].name == "a.test.js > saves"
+        assert rep1.failures[0].assertion == "Error: lost"
+        assert rep1.failures[0].rerun == "jest a.test.js -t saves"
+        assert !rep1.failures[0].rerun.contains("vitest")
+
+        // 2. Jest nested describe (`● Cart › calculates discount`) + suite-level crash
+        let jest_nested = " FAIL  cart.test.js\n  ● Cart › calculates discount\n    Expected: 90\n    Received: 100\n FAIL  broken.test.js\n    Error: syntax boom\nTest Suites: 2 failed, 2 total\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_nested).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].rerun == "jest cart.test.js -t 'Cart calculates discount'"
+        assert rep2.failures[1].rerun == "jest broken.test.js"
+
+        // 3. Vitest control still emits `vitest run`
+        let vitest_log = " FAIL  a.test.ts > saves\nAssertionError: lost\n ❯ src/a.ts:10:3\n Test Files  1 failed (1)\n Tests  1 failed (1)\n"
+        let d3 = tmp.join("d3")?
+        let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vitest_log).view_of(), true, d3) ?? "")?
+        assert rep3.failures.len() == 1
+        assert rep3.failures[0].rerun == "vitest run a.test.ts -t saves"
+    }
+}
