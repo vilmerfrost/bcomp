@@ -4311,21 +4311,112 @@ priv fn find_subslice_ascii(raw: [u8], from: u64, limit: u64, needle: str) -> Op
 }
 
 pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
+    if std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len() {
+        let stripped = strip_ansi_only(raw)
+        if !stripped.is_empty() {
+            if redact_if_needed_raw(stripped.view_of()) is .Some(safe) {
+                return safe
+            }
+        }
+        return clone_slice_to_vec(raw)
+    }
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let _ = redact_range_inner(raw, 0, raw.len(), mut out, false)
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Redact `raw` only when at least one secret is present; returns `.None` with zero
-/// full-buffer copy when `raw` is already clean.
-priv fn redact_if_needed(raw: [u8]) -> Option<Vec<u8>> {
+priv fn redact_if_needed_raw(raw: [u8]) -> Option<Vec<u8>> {
+    if raw.is_empty() {
+        return .None
+    }
     let out = std.bytes.Bytes.new()
     let _ = redact_range_inner(raw, 0, raw.len(), mut out, true)
-    if out.is_empty() && !raw.is_empty() {
+    if out.is_empty() {
         .None
     } else {
         .Some(std.bytes.Bytes.into_vec(move out))
     }
+}
+
+/// Redact `raw` only when at least one secret is present; returns `.None` with zero
+/// full-buffer copy when `raw` is already clean (even after stripping ANSI escapes).
+priv fn redact_if_needed(raw: [u8]) -> Option<Vec<u8>> {
+    if std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len() {
+        let stripped = strip_ansi_only(raw)
+        return redact_if_needed_raw(stripped.view_of())
+    }
+    redact_if_needed_raw(raw)
+}
+
+/// Extend an ANSI-containing chunk past `stop` when an open PEM block or indented/continuation
+/// multiline KV secret spans the chunk boundary (bounded to 64 KiB).
+priv fn extend_ansi_multiline_stop(raw: [u8], pos: u64, stop: u64) -> u64 {
+    let n = raw.len()
+    if stop >= n { return stop }
+    let max_ext = std.num.min(stop + 65536u64, n)
+    let eff = stop
+    let search = pos
+    let open_pem = false
+    while find_subslice_ascii(raw, search, eff, "-----BEGIN ") is .Some(bp) {
+        open_pem = true
+        if find_subslice_ascii(raw, bp + 11, eff, "-----END ") is .Some(ep) {
+            open_pem = false
+            search = ep + 9
+        } else {
+            break
+        }
+    }
+    if open_pem {
+        if find_subslice_ascii(raw, eff, max_ext, "-----END ") is .Some(ep) {
+            let end_line = ep
+            let _ = std.bytes.next_line(raw, mut end_line)
+            eff = end_line
+        } else {
+            eff = max_ext
+            while eff < n && raw[eff - 1] != 10u8 {
+                let _ = std.bytes.next_line(raw, mut eff)
+            }
+        }
+        return eff
+    }
+    while eff < max_ext {
+        let line_start = eff
+        let line_end = std.bytes.next_line(raw, mut eff)
+        let stripped_line = strip_ansi_only(raw[line_start..line_end])
+        let sv = stripped_line.view_of()
+        let is_cont = !sv.is_empty() && (sv[0] == 32u8 || sv[0] == 9u8 || sv[0] == 61u8)
+        if !is_cont {
+            return line_start
+        }
+    }
+    eff
+}
+
+/// Redact one newline-aligned stream chunk into `out` and return where to resume.
+/// Strips ANSI CSI/OSC sequences before scanning whenever ESC (`0x1B`) is present so
+/// colored or split tokens (e.g. `\x1b[31mAPI_KEY\x1b[0m=\x1b[32mSECRET\x1b[0m`) never
+/// evade redaction, while preserving clean ANSI captures (such as DOM dumps) verbatim.
+priv fn redact_stream_chunk(raw: [u8], pos: u64, stop: u64, mut out: std.bytes.Bytes) -> u64 {
+    let peek_end = if stop < raw.len() {
+        let p = stop
+        let _ = std.bytes.next_line(raw, mut p)
+        p
+    } else {
+        stop
+    }
+    if std.bytes.find_byte(raw, pos, peek_end, 27u8) == peek_end {
+        return redact_range(raw, pos, stop, mut out)
+    }
+    let eff_stop = extend_ansi_multiline_stop(raw, pos, stop)
+    let stripped = strip_ansi_only(raw[pos..eff_stop])
+    if !stripped.is_empty() {
+        if redact_if_needed_raw(stripped.view_of()) is .Some(safe) {
+            out.push_bytes(safe.view_of())
+            return eff_stop
+        }
+    }
+    out.push_bytes(raw[pos..eff_stop])
+    eff_stop
 }
 
 /// Append the redacted form of `raw[from..stop]` to `out` and return where to resume. A secret that
@@ -5171,11 +5262,11 @@ priv fn save_streams_raw_output_tagged(
                 while stop < primary.len() && primary[stop - 1] != 10 {
                     let _ = std.bytes.next_line(primary, mut stop)
                 }
-                pos = redact_range(primary, pos, stop, mut chunk)
+                pos = redact_stream_chunk(primary, pos, stop, mut chunk)
                 while pos < primary.len() && primary[pos - 1] != 10 {
                     stop = pos
                     let _ = std.bytes.next_line(primary, mut stop)
-                    pos = redact_range(primary, pos, stop, mut chunk)
+                    pos = redact_stream_chunk(primary, pos, stop, mut chunk)
                 }
                 if !chunk.is_empty() {
                     last_byte = chunk.view_of()[chunk.len() - 1]
@@ -5205,11 +5296,11 @@ priv fn save_streams_raw_output_tagged(
                     while stop < secondary.len() && secondary[stop - 1] != 10 {
                         let _ = std.bytes.next_line(secondary, mut stop)
                     }
-                    pos2 = redact_range(secondary, pos2, stop, mut chunk)
+                    pos2 = redact_stream_chunk(secondary, pos2, stop, mut chunk)
                     while pos2 < secondary.len() && secondary[pos2 - 1] != 10 {
                         stop = pos2
                         let _ = std.bytes.next_line(secondary, mut stop)
-                        pos2 = redact_range(secondary, pos2, stop, mut chunk)
+                        pos2 = redact_stream_chunk(secondary, pos2, stop, mut chunk)
                     }
                     scan_failures(mut failures, chunk.view_of())
                     af.write_all(chunk.view_of())?

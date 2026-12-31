@@ -1359,13 +1359,13 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     let jest_dir = std.path.join(work, "cs6_jest")
     let jest_log = " FAIL  a.test.js\n  ● saves\n    Error: lost\nTest Suites: 1 failed, 1 total\n"
     let ci_jest = bcomp.filter.ci_report(std.bytes.of_str(jest_log).view_of(), true, jest_dir) ?? ""
-    if !ci_jest.contains("\"rerun\":\"jest a.test.js -t saves\"") || ci_jest.contains("vitest") {
+    if !ci_jest.contains("\"rerun\":\"jest a.test.js -t '^saves$'\"") || ci_jest.contains("vitest") {
         bad.push("cs6 jest rerun")
     }
     let vit_dir = std.path.join(work, "cs6_vitest")
     let vit_log = " FAIL  a.test.ts > saves\nAssertionError: lost\n ❯ src/a.ts:10:3\n Test Files  1 failed (1)\n Tests  1 failed (1)\n"
     let ci_vit = bcomp.filter.ci_report(std.bytes.of_str(vit_log).view_of(), true, vit_dir) ?? ""
-    if !ci_vit.contains("\"rerun\":\"vitest run a.test.ts -t saves\"") {
+    if !ci_vit.contains("\"rerun\":\"vitest run a.test.ts -t '^ ?saves$'\"") {
         bad.push("cs6 vitest control rerun")
     }
 
@@ -1397,7 +1397,7 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     let jv_dir = std.path.join(work, "cs6_qa_jest_vitest")
     let jv_log = " FAIL  a.test.js\n  ● saves\nTest Suites: 1 failed, 1 total\n FAIL  b.test.ts\nError: crashed\n ❯ src/b.ts:1:2\n Test Files  1 failed (1)\n"
     let ci_jv = bcomp.filter.ci_report(std.bytes.of_str(jv_log).view_of(), true, jv_dir) ?? ""
-    if !ci_jv.contains("\"name\":\"a.test.js > saves\",\"assertion\":\"\",\"frame\":\"\",\"diff\":[],\"rerun\":\"jest a.test.js -t saves\"")
+    if !ci_jv.contains("\"name\":\"a.test.js > saves\",\"assertion\":\"\",\"frame\":\"\",\"diff\":[],\"rerun\":\"jest a.test.js -t '^saves$'\"")
         || !ci_jv.contains("\"name\":\"b.test.ts\",\"assertion\":\"Error: crashed\",\"frame\":\"❯ src/b.ts:1:2\",\"diff\":[],\"rerun\":\"vitest run b.test.ts\"")
     {
         bad.push("cs6 qa jest->vitest isolation")
@@ -1406,7 +1406,7 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     let py_t_dir = std.path.join(work, "cs6_qa_py_title")
     let py_t_log = " FAIL  a.test.js\n  ● loads foo.py\n    Error: bad parse\nTest Suites: 1 failed, 1 total\n"
     let ci_py_t = bcomp.filter.ci_report(std.bytes.of_str(py_t_log).view_of(), true, py_t_dir) ?? ""
-    if !ci_py_t.contains("\"rerun\":\"jest a.test.js -t 'loads foo\\\\.py'\"") || ci_py_t.contains("pytest") {
+    if !ci_py_t.contains("\"rerun\":\"jest a.test.js -t '^loads foo\\\\.py$'\"") || ci_py_t.contains("pytest") {
         bad.push("cs6 qa py-in-jest-title")
     }
 
@@ -1450,8 +1450,8 @@ priv fn check_cold_stress_7_regressions(work: str, mut bad: Vec<str>)
     let vit_dir = std.path.join(work, "cs7_vitest")
     let vit_log = " ❯ ui.test.js (2 tests | 2 failed) 5ms\n   ❯ Cart (2)\n     ❯ Desktop (1)\n       × renders 2ms\n     ❯ Mobile (1)\n       × renders 1ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  ui.test.js > Cart > Desktop > renders\nAssertionError: expected 'desktop' to be 'ok'\n ❯ ui.test.js:2:77\n\n⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯\n\n FAIL  ui.test.js > Cart > Mobile > renders\nAssertionError: expected 'mobile' to be 'ok'\n ❯ ui.test.js:3:75\n\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n"
     let ci_vit = bcomp.filter.ci_report(std.bytes.of_str(vit_log).view_of(), true, vit_dir) ?? ""
-    if !ci_vit.contains("\"id\":\"F1\",\"name\":\"ui.test.js > Cart > Desktop > renders\",\"assertion\":\"AssertionError: expected 'desktop' to be 'ok'\",\"frame\":\"❯ ui.test.js:2:77\",\"diff\":[],\"rerun\":\"vitest run ui.test.js -t 'Cart > Desktop > renders'\"")
-        || !ci_vit.contains("\"id\":\"F2\",\"name\":\"ui.test.js > Cart > Mobile > renders\",\"assertion\":\"AssertionError: expected 'mobile' to be 'ok'\",\"frame\":\"❯ ui.test.js:3:75\",\"diff\":[],\"rerun\":\"vitest run ui.test.js -t 'Cart > Mobile > renders'\"")
+    if !ci_vit.contains("\"id\":\"F1\",\"name\":\"ui.test.js > Cart > Desktop > renders\",\"assertion\":\"AssertionError: expected 'desktop' to be 'ok'\",\"frame\":\"❯ ui.test.js:2:77\",\"diff\":[],\"rerun\":\"vitest run ui.test.js -t '^ ?Cart (?:> )?Desktop (?:> )?renders$'\"")
+        || !ci_vit.contains("\"id\":\"F2\",\"name\":\"ui.test.js > Cart > Mobile > renders\",\"assertion\":\"AssertionError: expected 'mobile' to be 'ok'\",\"frame\":\"❯ ui.test.js:3:75\",\"diff\":[],\"rerun\":\"vitest run ui.test.js -t '^ ?Cart (?:> )?Mobile (?:> )?renders$'\"")
         || ci_vit.contains("❯ Mobile (1)")
     {
         bad.push("cs7 vitest nested rerun or tree frame")
@@ -1545,7 +1545,7 @@ priv fn check_qa7_regressions(work: str, mut bad: Vec<str>)
     let re_dir = std.path.join(work, "qa7_regex")
     let re_log = " FAIL  paren.test.js > Cart > Desktop > renders (empty)\nAssertionError: expected 1 to be 2\n ❯ paren.test.js:3:45\n Test Files  1 failed (1)\n"
     let ci_re = bcomp.filter.ci_report(std.bytes.of_str(re_log).view_of(), true, re_dir) ?? ""
-    if !ci_re.contains("\"rerun\":\"vitest run paren.test.js -t 'Cart > Desktop > renders \\\\(empty\\\\)'\"") {
+    if !ci_re.contains("\"rerun\":\"vitest run paren.test.js -t '^ ?Cart (?:> )?Desktop (?:> )?renders \\\\(empty\\\\)$'\"") {
         bad.push("qa7 vitest regex escape")
     }
 
@@ -1563,7 +1563,7 @@ priv fn check_qa7_regressions(work: str, mut bad: Vec<str>)
         {
             let vit_bin = vp.stdout.trim()
             let vcmd = std.sys.command(vit_bin)
-            vcmd.args = ["run", "paren.test.js", "-t", "Cart > Desktop > renders \\(empty\\)"]
+            vcmd.args = ["run", "paren.test.js", "-t", "^ ?Cart (?:> )?Desktop (?:> )?renders \\(empty\\)$"]
             vcmd.cwd = vit_live.clone()
             vcmd.timeout_ns = 20000000000
             if (try std.sys.Process.run_status(vcmd)) is .Ok(vo) {
@@ -1748,6 +1748,181 @@ priv fn check_cold_stress_8_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_9_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    // 1. ANSI-colored & split-ANSI secrets redact cleanly across ci/filter/run/raw/expand
+    //    both at byte 0 and after 16 MiB of clean lines, with exact `.log.idx` offsets.
+    let c_ansi = "CANARY_ANSI_912354"
+    let c_split = "CANARY_SPLIT_912354"
+    let secret_tail = " FAIL  group.test.js > example > sample\r\nAssertionError: expected red to be green\r\n\x1b[31mAPI_KEY=${c_ansi}\x1b[0m\r\n\x1b[31mAPI_KEY\x1b[0m=\x1b[32m${c_split}\x1b[0m\r\n      Tests  1 failed (1)\r\n"
+
+    // 1a. Byte 0 via `ci`
+    let d_ci0 = std.path.join(work, "cs9_ansi_ci0")
+    let ci0 = bcomp.filter.ci_report(std.bytes.of_str(secret_tail).view_of(), true, d_ci0) ?? ""
+    let r_ci0 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", d_ci0, false) ?? []).view_of())
+    let e_ci0 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", d_ci0, true) ?? []).view_of())
+    if ci0.contains(c_ansi) || ci0.contains(c_split)
+        || r_ci0.contains(c_ansi) || r_ci0.contains(c_split) || !r_ci0.contains("API_KEY=[REDACTED]\r\n")
+        || e_ci0.contains(c_ansi) || e_ci0.contains(c_split) || !e_ci0.contains("API_KEY=[REDACTED]\r\n")
+        || !e_ci0.contains("FAIL  group.test.js > example > sample\r\n")
+    {
+        bad.push("cs9 ansi secret byte0 ci/raw/expand")
+    }
+
+    // 1b. After 16 MiB of clean lines across `ci`, `filter`, and `run`
+    let big16 = std.bytes.Bytes.with_capacity(16842752u64)
+    let pad = "       ✓ clean_suite_line_0123456789abcdefghijklmnopqrstuvwxyz0123456789 1ms\n"
+    let chunk64 = std.bytes.Bytes.with_capacity(65536u64)
+    while chunk64.len() < 65536u64 { chunk64.push_str(pad) }
+    for _ in 0u64..256u64 { big16.push_bytes(chunk64.view_of()) }
+    big16.push_str(secret_tail)
+
+    let d_ci16 = std.path.join(work, "cs9_ansi_ci16")
+    let ci16 = bcomp.filter.ci_report(big16.view_of(), true, d_ci16) ?? ""
+    let r_ci16 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", d_ci16, false) ?? []).view_of())
+    let e_ci16 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", d_ci16, true) ?? []).view_of())
+    if ci16.contains(c_ansi) || ci16.contains(c_split)
+        || r_ci16.contains(c_ansi) || r_ci16.contains(c_split) || !r_ci16.contains("API_KEY=[REDACTED]\r\n")
+        || e_ci16.contains(c_ansi) || e_ci16.contains(c_split) || !e_ci16.contains("API_KEY=[REDACTED]\r\n")
+        || !e_ci16.contains("AssertionError: expected red to be green\r\n")
+    {
+        bad.push("cs9 ansi secret 16MiB ci/raw/expand")
+    }
+
+    let d_f16 = std.path.join(work, "cs9_ansi_f16")
+    let f16 = bcomp.filter.filter_bytes(big16.view_of(), bcomp.filter.FilterOptions {
+        kind: .Vitest,
+        save_raw_dir: d_f16.clone(),
+        save_raw: true,
+        boundary: .ToolResult,
+        force_compress: true,
+    })
+    let f16_out = std.text.from_utf8_lossy(f16.output.view_of())
+    let r_f16 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", d_f16, false) ?? []).view_of())
+    let e_f16 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", d_f16, true) ?? []).view_of())
+    if f16_out.contains(c_ansi) || f16_out.contains(c_split)
+        || r_f16.contains(c_ansi) || r_f16.contains(c_split) || !r_f16.contains("API_KEY=[REDACTED]\r\n")
+        || e_f16.contains(c_ansi) || e_f16.contains(c_split) || !e_f16.contains("API_KEY=[REDACTED]\r\n")
+    {
+        bad.push("cs9 ansi secret 16MiB filter/raw/expand")
+    }
+
+    let d_r16 = std.path.join(work, "cs9_ansi_r16")
+    let big16_path = std.path.join(work, "cs9_big16.log")
+    if (try { std.sys.Fs.write(big16_path, std.bytes.Bytes.into_vec(move big16))?; true } catch { std.sys.IoError { .. } => false }) {
+        let r16 = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+            kind: .Vitest,
+            save_raw_dir: d_r16.clone(),
+            program: "/bin/sh",
+            args: ["-c", "cat \"$$1\"; exit 1", "_", big16_path],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        let r16_out = std.text.from_utf8_lossy(r16.stdout.view_of())
+        let r_r16 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", d_r16, false) ?? []).view_of())
+        let e_r16 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", d_r16, true) ?? []).view_of())
+        if r16.exit_code != 1 || r16_out.contains(c_ansi) || r16_out.contains(c_split)
+            || r_r16.contains(c_ansi) || r_r16.contains(c_split) || !r_r16.contains("API_KEY=[REDACTED]\r\n")
+            || e_r16.contains(c_ansi) || e_r16.contains(c_split) || !e_r16.contains("API_KEY=[REDACTED]\r\n")
+        {
+            bad.push("cs9 ansi secret 16MiB run/raw/expand")
+        }
+    } else {
+        bad.push("cs9 write big16 fixture")
+    }
+
+    // 2. Exact-title anchoring for Vitest & Jest `-t` reruns (`basket > total` vs `basket > total with tax`,
+    //    nested `renders (empty)` / `saves [a+b]?`, and top-level `total`).
+    let d_anch_v = std.path.join(work, "cs9_anch_v")
+    let anch_v_log = " FAIL  order.test.js > basket > total\nAssertionError: expected 1 to be 2\n ❯ order.test.js:2:33\n FAIL  order.test.js > basket > total with tax\nAssertionError: expected 3 to be 4\n ❯ order.test.js:3:42\n Test Files  1 failed (1)\n      Tests  2 failed (2)\n"
+    let ci_av = bcomp.filter.ci_report(std.bytes.of_str(anch_v_log).view_of(), true, d_anch_v) ?? ""
+    if !ci_av.contains("\"rerun\":\"vitest run order.test.js -t '^ ?basket (?:> )?total$'\"")
+        || !ci_av.contains("\"rerun\":\"vitest run order.test.js -t '^ ?basket (?:> )?total with tax$'\"")
+    {
+        bad.push("cs9 anchored vitest rerun")
+    }
+
+    let d_anch_j = std.path.join(work, "cs9_anch_j")
+    let anch_j_log = " FAIL  ./order.test.js\n  ● basket › total\n    Expected: 2\n    Received: 1\n  ● basket › total with tax\n    Expected: 4\n    Received: 3\nTest Suites: 1 failed, 1 total\nTests:       2 failed, 2 total\n"
+    let ci_aj = bcomp.filter.ci_report(std.bytes.of_str(anch_j_log).view_of(), true, d_anch_j) ?? ""
+    if !ci_aj.contains("\"rerun\":\"jest ./order.test.js -t '^basket total$'\"")
+        || !ci_aj.contains("\"rerun\":\"jest ./order.test.js -t '^basket total with tax$'\"")
+    {
+        bad.push("cs9 anchored jest rerun")
+    }
+
+    // Live-verify exact 1-test selection in real `vitest` and real `jest` when installed locally.
+    let js_live = std.path.join(work, "cs9_js_live")
+    let _ = try { std.sys.Fs.make_dir_all(js_live)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(std.path.join(js_live, "package.json"), "{}\n")?; true } catch { std.sys.IoError { .. } => false }
+    let vit_live_js = std.path.join(js_live, "order.vitest.test.js")
+    let vit_live_src = "import { describe, test, expect } from 'vitest';\ndescribe('basket', () => {\n  test('total', () => expect(1).toBe(2));\n  test('total with tax', () => expect(3).toBe(4));\n});\ndescribe('Card', () => {\n  describe('details', () => {\n    test('renders (empty)', () => expect(1).toBe(2));\n  });\n  describe('preview', () => {\n    test('saves [a+b]?', () => expect(1).toBe(2));\n  });\n});\ntest('total', () => expect(5).toBe(6));\n"
+    let jest_live_js = std.path.join(js_live, "order.jest.test.js")
+    let jest_live_src = "describe('basket', () => {\n  test('total', () => expect(1).toBe(2));\n  test('total with tax', () => expect(3).toBe(4));\n});\ndescribe('Card', () => {\n  describe('details', () => {\n    test('renders (empty)', () => expect(1).toBe(2));\n  });\n  describe('preview', () => {\n    test('saves [a+b]?', () => expect(1).toBe(2));\n  });\n});\ntest('total', () => expect(5).toBe(6));\n"
+    if (try { std.sys.write_text(vit_live_js, vit_live_src)?; true } catch { std.sys.IoError { .. } => false }) {
+        let vprobe = std.sys.command("/bin/sh")
+        vprobe.args = ["-c", r#"VIT=$(command -v vitest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/vitest 2>/dev/null | head -n 1); [ -n "$VIT" ] && [ -x "$VIT" ] && printf '%s' "$VIT""#]
+        vprobe.timeout_ns = 5000000000
+        if (try std.sys.Process.run_status(vprobe)) is .Ok(vp)
+            && bcomp.filter.exit_status_to_code(vp.status) == 0 && !vp.stdout.trim().is_empty()
+        {
+            let vit_bin = vp.stdout.trim()
+            for pat in [
+                "^ ?basket (?:> )?total$",
+                "^ ?basket (?:> )?total with tax$",
+                "^ ?Card (?:> )?details (?:> )?renders \\(empty\\)$",
+                "^ ?Card (?:> )?preview (?:> )?saves \\[a\\+b\\]\\?$",
+                "^ ?total$",
+            ] {
+                let vcmd = std.sys.command(vit_bin)
+                vcmd.args = ["run", "order.vitest.test.js", "-t", pat.clone()]
+                vcmd.cwd = js_live.clone()
+                vcmd.timeout_ns = 20000000000
+                if (try std.sys.Process.run_status(vcmd)) is .Ok(vo) {
+                    let code = bcomp.filter.exit_status_to_code(vo.status)
+                    if code != 1 || !vo.stdout.contains("1 failed") || vo.stdout.contains("2 failed") {
+                        bad.push("cs9 live vitest exact -t '$pat' code=$code")
+                    }
+                } else {
+                    bad.push("cs9 live vitest spawn failed")
+                }
+            }
+        }
+    }
+    if (try { std.sys.write_text(jest_live_js, jest_live_src)?; true } catch { std.sys.IoError { .. } => false }) {
+        let jprobe = std.sys.command("/bin/sh")
+        jprobe.args = ["-c", r#"JST=$(command -v jest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/jest 2>/dev/null | head -n 1); [ -n "$JST" ] && [ -x "$JST" ] && printf '%s' "$JST""#]
+        jprobe.timeout_ns = 5000000000
+        if (try std.sys.Process.run_status(jprobe)) is .Ok(jp)
+            && bcomp.filter.exit_status_to_code(jp.status) == 0 && !jp.stdout.trim().is_empty()
+        {
+            let jest_bin = jp.stdout.trim()
+            for pat in [
+                "^basket total$",
+                "^basket total with tax$",
+                "^Card details renders \\(empty\\)$",
+                "^Card preview saves \\[a\\+b\\]\\?$",
+                "^total$",
+            ] {
+                let jcmd = std.sys.command(jest_bin)
+                jcmd.args = ["./order.jest.test.js", "-t", pat.clone()]
+                jcmd.cwd = js_live.clone()
+                jcmd.timeout_ns = 20000000000
+                if (try std.sys.Process.run_status(jcmd)) is .Ok(jo) {
+                    let code = bcomp.filter.exit_status_to_code(jo.status)
+                    let combined = "${jo.stdout}\n${jo.stderr}"
+                    if code != 1 || !combined.contains("1 failed") || combined.contains("2 failed") {
+                        bad.push("cs9 live jest exact -t '$pat' code=$code")
+                    }
+                } else {
+                    bad.push("cs9 live jest spawn failed")
+                }
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1768,6 +1943,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_7_regressions(work, mut bad)
     check_qa7_regressions(work, mut bad)
     check_cold_stress_8_regressions(work, mut bad)
+    check_cold_stress_9_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

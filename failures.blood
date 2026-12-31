@@ -244,6 +244,30 @@ priv fn escape_regex_pattern(s: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+/// Build an exact-title anchored JS regex pattern for Vitest or Jest `-t`.
+/// - Jest matches `getTestID(test)` (`ancestorTitles + [title]` joined by `" "`),
+///   so `^<escaped>$` matches only that exact test title.
+/// - Vitest v5 matches `fullTestName` (`" > "`-joined), Vitest v3/v4 matches
+///   `getTaskFullName` (`" "`-joined), and Vitest v1/v2 may prepend a leading `" "`,
+///   so `^ ?<seg1> (?:> )?<seg2>$` matches the exact test across all Vitest versions
+///   without prefix-matching sibling tests such as `total with tax`.
+priv fn js_exact_test_pattern(title: str, is_jest: bool) -> str {
+    let norm = title.replace(" › ", " > ")
+    if is_jest {
+        let flat = norm.replace(" > ", " ")
+        return "^${escape_regex_pattern(flat)}$"
+    }
+    let parts = norm.split(" > ")
+    let out = std.bytes.Bytes.with_capacity(norm.len() + 16)
+    out.push_str("^ ?")
+    for i in 0u64..parts.len() {
+        if i > 0 { out.push_str(" (?:> )?") }
+        out.push_str(escape_regex_pattern(parts[i]))
+    }
+    out.push_byte(36u8)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
     if runner is .Unittest {
         let target = unittest_target_from_body(name)
@@ -265,7 +289,7 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         return "btest pytest ${shell_arg(name)}"
     }
     if name.starts_with("-") {
-        let pat = escape_regex_pattern(name)
+        let pat = js_exact_test_pattern(name, runner is .Jest)
         return if runner is .Jest { "jest -t ${shell_arg(pat)}" } else { "vitest run -t ${shell_arg(pat)}" }
     }
     if name.starts_with("test_") && !(runner is .Jest) && !(runner is .Vitest) {
@@ -274,12 +298,11 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
     let file = before(name, " > ")
     if is_js_test_file(file) {
         let title = if name.len() > file.len() + 3 { name[file.len() + 3..name.len()].trim() } else { "" }
-        let clean_title = if runner is .Jest {
-            title.replace(" > ", " ").replace(" › ", " ")
+        let target = if title.is_empty() {
+            ""
         } else {
-            title.replace(" › ", " > ")
+            " -t ${shell_arg(js_exact_test_pattern(title, runner is .Jest))}"
         }
-        let target = if clean_title.is_empty() { "" } else { " -t ${shell_arg(escape_regex_pattern(clean_title))}" }
         return if runner is .Jest {
             "jest ${shell_arg(file)}$target"
         } else {
@@ -287,16 +310,14 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         }
     }
     if runner is .Jest {
-        let clean = name.replace(" > ", " ").replace(" › ", " ")
-        return "jest -t ${shell_arg(escape_regex_pattern(clean))}"
+        return "jest -t ${shell_arg(js_exact_test_pattern(name, true))}"
     }
     if runner is .Vitest {
-        let clean = name.replace(" › ", " > ")
-        return "vitest run -t ${shell_arg(escape_regex_pattern(clean))}"
+        return "vitest run -t ${shell_arg(js_exact_test_pattern(name, false))}"
     }
     if !script.is_empty() && !script.starts_with("-") { return "bash ${shell_arg(script)}" }
     if file.ends_with(".sh") { return "bash ${shell_arg(file)}" }
-    "vitest run -t ${shell_arg(escape_regex_pattern(name))}"
+    "vitest run -t ${shell_arg(js_exact_test_pattern(name, false))}"
 }
 
 /// Strip trailing test duration annotations (` 3ms`, ` 1,200ms`, ` 12,345ms`, ` 1.5s`, ` 12.34ms`,
@@ -667,6 +688,35 @@ fn match_vitest_fail_target(scan: FailureScan, name: str) -> Option<u64> {
                     return .Some(i)
                 }
                 if (try scan.progress_raw.get(suffix)) is .Ok(i) && scan.progress_only[i] {
+                    return .Some(i)
+                }
+            }
+        }
+        pos = next
+    }
+    .None
+}
+
+fn match_jest_fail_target(scan: FailureScan, suite: str, name: str) -> Option<u64> {
+    if (try scan.names.get(name)) is .Ok(i) {
+        return .Some(i)
+    }
+    if (try scan.progress_raw.get(name)) is .Ok(i) && scan.progress_only[i] {
+        return .Some(i)
+    }
+    let pos: u64 = 0
+    while pos < name.len() {
+        let rest = name[pos..name.len()]
+        let .Ok(rel) = (try rest.find(" › ")) else { break }
+        let next = pos + rel + 5
+        if next < name.len() {
+            let suffix = name[next..name.len()].trim()
+            if !suffix.is_empty() {
+                let cand = if !suite.is_empty() { "$suite > $suffix" } else { suffix.clone() }
+                if (try scan.names.get(cand)) is .Ok(i) && scan.progress_only[i] {
+                    return .Some(i)
+                }
+                if (try scan.progress_raw.get(cand)) is .Ok(i) && scan.progress_only[i] {
                     return .Some(i)
                 }
             }
@@ -1069,8 +1119,16 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         }
         if t.starts_with("● ") {
             mark_job_jest(mut scan)
-            if (try scan.names.get(name)) is .Ok(i) {
+            if match_jest_fail_target(scan, scan.suite, name) is .Some(i) {
+                let prev = scan.rows[i].name.clone()
                 scan.row_runner[i] = .Jest
+                if prev != name {
+                    if (try scan.names.get(prev)) is .Ok(prev_i) && prev_i == i {
+                        let _ = scan.names.remove(prev)
+                    }
+                    scan.rows[i].name = name.clone()
+                    scan.names.insert(name.clone(), i)
+                }
                 scan.rows[i].rerun = rerun_for(scan.rows[i].name, scan.script, .Jest)
                 if scan.progress_only[i] {
                     scan.progress_only[i] = false

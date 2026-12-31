@@ -2205,7 +2205,7 @@ test "jest failures emit jest reruns while vitest controls preserve vitest rerun
         assert rep1.failures.len() == 1
         assert rep1.failures[0].name == "a.test.js > saves"
         assert rep1.failures[0].assertion == "Error: lost"
-        assert rep1.failures[0].rerun == "jest a.test.js -t saves"
+        assert rep1.failures[0].rerun == "jest a.test.js -t '^saves$'"
         assert !rep1.failures[0].rerun.contains("vitest")
 
         // 2. Jest nested describe (`● Cart › calculates discount`) + suite-level crash
@@ -2213,7 +2213,7 @@ test "jest failures emit jest reruns while vitest controls preserve vitest rerun
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_nested).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 2
-        assert rep2.failures[0].rerun == "jest cart.test.js -t 'Cart calculates discount'"
+        assert rep2.failures[0].rerun == "jest cart.test.js -t '^Cart calculates discount$'"
         assert rep2.failures[1].rerun == "jest broken.test.js"
 
         // 3. Vitest control still emits `vitest run`
@@ -2221,7 +2221,7 @@ test "jest failures emit jest reruns while vitest controls preserve vitest rerun
         let d3 = tmp.join("d3")?
         let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vitest_log).view_of(), true, d3) ?? "")?
         assert rep3.failures.len() == 1
-        assert rep3.failures[0].rerun == "vitest run a.test.ts -t saves"
+        assert rep3.failures[0].rerun == "vitest run a.test.ts -t '^ ?saves$'"
     }
 }
 
@@ -2307,7 +2307,7 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(seq).view_of(), true, d1) ?? "")?
         assert rep1.failures.len() == 2
         assert rep1.failures[0].name == "a.test.js > saves"
-        assert rep1.failures[0].rerun == "jest a.test.js -t saves"
+        assert rep1.failures[0].rerun == "jest a.test.js -t '^saves$'"
         assert rep1.failures[1].name == "b.test.ts"
         assert rep1.failures[1].rerun == "vitest run b.test.ts"
 
@@ -2316,7 +2316,7 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(no_boundary).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 2
-        assert rep2.failures[0].rerun == "jest a.test.js -t saves"
+        assert rep2.failures[0].rerun == "jest a.test.js -t '^saves$'"
         assert rep2.failures[1].rerun == "vitest run b.test.ts"
 
         // 3. `.py` inside Jest or Vitest test titles never switches rerun to `btest pytest`
@@ -2324,9 +2324,9 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let d3 = tmp.join("d3")?
         let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(py_titles).view_of(), true, d3) ?? "")?
         assert rep3.failures.len() == 2
-        assert rep3.failures[0].rerun == "jest a.test.js -t 'loads foo\\.py'"
+        assert rep3.failures[0].rerun == "jest a.test.js -t '^loads foo\\.py$'"
         assert !rep3.failures[0].rerun.contains("pytest")
-        assert rep3.failures[1].rerun == "vitest run b.test.ts -t 'loads bar\\.py'"
+        assert rep3.failures[1].rerun == "vitest run b.test.ts -t '^ ?loads bar\\.py$'"
         assert !rep3.failures[1].rerun.contains("pytest")
     }
 }
@@ -2357,18 +2357,18 @@ test "vitest rerun preserves > separators and rejects suite tree headings as fra
         assert rep.failures[0].id == "F1"
         assert rep.failures[0].name == "ui.test.js > Cart > Desktop > renders"
         assert rep.failures[0].frame == "❯ ui.test.js:2:77"
-        assert rep.failures[0].rerun == "vitest run ui.test.js -t 'Cart > Desktop > renders'"
+        assert rep.failures[0].rerun == "vitest run ui.test.js -t '^ ?Cart (?:> )?Desktop (?:> )?renders$'"
         assert rep.failures[1].id == "F2"
         assert rep.failures[1].name == "ui.test.js > Cart > Mobile > renders"
         assert rep.failures[1].frame == "❯ ui.test.js:3:75"
-        assert rep.failures[1].rerun == "vitest run ui.test.js -t 'Cart > Mobile > renders'"
+        assert rep.failures[1].rerun == "vitest run ui.test.js -t '^ ?Cart (?:> )?Mobile (?:> )?renders$'"
 
         // Jest nested describe still normalizes ` › ` to spaces.
         let jest_log = " FAIL  cart.test.js\n  ● Cart › Desktop › renders\n    Error: mismatch\nTest Suites: 1 failed, 1 total\n"
         let d2 = tmp.join("d2")?
         let rep_j = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d2) ?? "")?
         assert rep_j.failures.len() == 1
-        assert rep_j.failures[0].rerun == "jest cart.test.js -t 'Cart Desktop renders'"
+        assert rep_j.failures[0].rerun == "jest cart.test.js -t '^Cart Desktop renders$'"
     }
 }
 
@@ -2493,13 +2493,13 @@ test "vitest and jest reruns regex-escape metacharacters while keeping plain tit
         let d1 = tmp.join("d1")?
         let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vitest_log).view_of(), true, d1) ?? "")?
         assert rep1.failures.len() == 1
-        assert rep1.failures[0].rerun == "vitest run paren.test.js -t 'Cart > Desktop > renders \\(empty\\)'"
+        assert rep1.failures[0].rerun == "vitest run paren.test.js -t '^ ?Cart (?:> )?Desktop (?:> )?renders \\(empty\\)$'"
 
         let jest_log = " FAIL  price.test.js\n  ● Cart › total ($5 + tax? [US|EU] {v1})\n    Error: mismatch\nTest Suites: 1 failed, 1 total\n"
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 1
-        assert rep2.failures[0].rerun == "jest price.test.js -t 'Cart total \\(\\$5 \\+ tax\\? \\[US\\|EU\\] \\{v1\\}\\)'"
+        assert rep2.failures[0].rerun == "jest price.test.js -t '^Cart total \\(\\$5 \\+ tax\\? \\[US\\|EU\\] \\{v1\\}\\)$'"
     }
 }
 
@@ -2742,4 +2742,114 @@ test "redact_if_needed and compress_domain_bytes match full-copy baselines with 
     let blood_in = "Compiling a\nCompiling b\nCompiling c\nCompiling d\nstep 1\nstep 2\nstep 3\nstep 4\nerror[E001]: bad\n  --> src/a.blood:1:1\n"
     assert compress_domain_bytes(.Blood, std.bytes.of_str(blood_in).view_of(), 1)
         == compress_domain(.Blood, split_lines_fast(blood_in), 1)
+}
+
+test "ansi-colored and split-ansi secrets are redacted across ci filter run raw expand and past 1 MiB" {
+    let c1 = "CANARY_ANSI_912354"
+    let c2 = "CANARY_SPLIT_912354"
+    let c3 = "CANARY_OSC_912354"
+
+    let ansi_line = "\x1b[31mAPI_KEY=${c1}\x1b[0m\r\n"
+    let split_line = "\x1b[31mAPI_KEY\x1b[0m=\x1b[32m${c2}\x1b[0m\r\n"
+    let osc_line = "\x1b]8;;https://example.com\x07API_KEY=${c3}\x1b]8;;\x07\n"
+    let clean_ansi = "\x1b[36m<body>\x1b[39m\n  \x1b[36m<p>\x1b[39mhello\x1b[36m</p>\x1b[39m\n\x1b[36m</body>\x1b[39m\n"
+
+    assert std.text.from_utf8_lossy(redact_secrets(std.bytes.of_str(ansi_line).view_of()).view_of()) == "API_KEY=[REDACTED]\r\n"
+    assert std.text.from_utf8_lossy(redact_secrets(std.bytes.of_str(split_line).view_of()).view_of()) == "API_KEY=[REDACTED]\r\n"
+    assert std.text.from_utf8_lossy(redact_secrets(std.bytes.of_str(osc_line).view_of()).view_of()) == "API_KEY=[REDACTED]\n"
+    assert std.text.from_utf8_lossy(redact_secrets(std.bytes.of_str(clean_ansi).view_of()).view_of()) == clean_ansi
+    assert redact_if_needed(std.bytes.of_str(clean_ansi).view_of()).is_none()
+    assert redact_if_needed(std.bytes.of_str(ansi_line).view_of()) == .Some(std.bytes.of_str("API_KEY=[REDACTED]\r\n"))
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs9-ansi-sec-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let tail_log = " FAIL  group.test.js > example > sample\r\nAssertionError: expected red to be green\r\n${ansi_line}${split_line}      Tests  1 failed (1)\r\n"
+
+        // 1. `ci --json` + `raw latest` + `expand F1` at byte 0
+        let d_ci = tmp.join("ci")?
+        let ci_out = ci_report(std.bytes.of_str(tail_log).view_of(), true, d_ci) ?? ""
+        assert !ci_out.contains(c1) && !ci_out.contains(c2)
+        let raw_ci = std.text.from_utf8_lossy((read_raw_capture("latest", d_ci, false) ?? []).view_of())
+        let exp_ci = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_ci, true) ?? []).view_of())
+        assert !raw_ci.contains(c1) && !raw_ci.contains(c2) && raw_ci.contains("API_KEY=[REDACTED]\r\n")
+        assert !exp_ci.contains(c1) && !exp_ci.contains(c2)
+        assert exp_ci.contains("FAIL  group.test.js > example > sample\r\n")
+        assert exp_ci.contains("API_KEY=[REDACTED]\r\n")
+
+        // 2. `filter` + `raw latest` + `expand F1` after > 1 MiB of clean lines
+        let big = std.bytes.Bytes.with_capacity(1200000)
+        let row = "       ✓ clean_row_padding_0123456789abcdefghijklmnopqrstuvwxyz 1ms\n"
+        for _ in 0u64..17000u64 { big.push_str(row) }
+        big.push_str(tail_log)
+        let d_filt = tmp.join("filt")?
+        let fres = filter_bytes(big.view_of(), FilterOptions {
+            kind: .Vitest,
+            save_raw_dir: d_filt.clone(),
+            save_raw: true,
+            boundary: .ToolResult,
+            force_compress: true,
+        })
+        let ft = out_str(fres)
+        let raw_f = std.text.from_utf8_lossy((read_raw_capture("latest", d_filt, false) ?? []).view_of())
+        let exp_f = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_filt, true) ?? []).view_of())
+        assert !ft.contains(c1) && !ft.contains(c2)
+        assert !raw_f.contains(c1) && !raw_f.contains(c2) && raw_f.contains("API_KEY=[REDACTED]\r\n")
+        assert !exp_f.contains(c1) && !exp_f.contains(c2)
+        assert exp_f.contains("AssertionError: expected red to be green\r\n")
+        assert exp_f.contains("API_KEY=[REDACTED]\r\n")
+
+        // 3. `run` + `raw latest` + `expand F1`
+        let d_run = tmp.join("run")?
+        let inp_f = tmp.join("in.log")?
+        std.sys.Fs.write(inp_f, std.bytes.Bytes.into_vec(move big))?
+        let rres = run_wrapped_command_captured(RunOptions {
+            kind: .Vitest,
+            save_raw_dir: d_run.clone(),
+            program: "/bin/sh",
+            args: ["-c", "cat \"$$1\"; exit 1", "_", inp_f],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        let rt = std.text.from_utf8_lossy(rres.stdout.view_of())
+        let raw_r = std.text.from_utf8_lossy((read_raw_capture("latest", d_run, false) ?? []).view_of())
+        let exp_r = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_run, true) ?? []).view_of())
+        assert rres.exit_code == 1
+        assert !rt.contains(c1) && !rt.contains(c2)
+        assert !raw_r.contains(c1) && !raw_r.contains(c2) && raw_r.contains("API_KEY=[REDACTED]\r\n")
+        assert !exp_r.contains(c1) && !exp_r.contains(c2) && exp_r.contains("API_KEY=[REDACTED]\r\n")
+    }
+}
+
+test "vitest and jest reruns anchor exact test titles without prefix-matching siblings" {
+    assert js_exact_test_pattern("basket > total", false) == "^ ?basket (?:> )?total$"
+    assert js_exact_test_pattern("basket > total with tax", false) == "^ ?basket (?:> )?total with tax$"
+    assert js_exact_test_pattern("total", false) == "^ ?total$"
+    assert js_exact_test_pattern("Card > details > renders (empty)", false) == "^ ?Card (?:> )?details (?:> )?renders \\(empty\\)$"
+    assert js_exact_test_pattern("Card > preview > saves [a+b]?", false) == "^ ?Card (?:> )?preview (?:> )?saves \\[a\\+b\\]\\?$"
+    assert js_exact_test_pattern("basket > total", true) == "^basket total$"
+    assert js_exact_test_pattern("basket › total with tax", true) == "^basket total with tax$"
+    assert js_exact_test_pattern("total", true) == "^total$"
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs9-anchor-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let vit_log = " FAIL  order.test.js > basket > total\nAssertionError: expected 1 to be 2\n ❯ order.test.js:2:33\n FAIL  order.test.js > basket > total with tax\nAssertionError: expected 3 to be 4\n ❯ order.test.js:3:42\n FAIL  order.test.js > total\nAssertionError: expected 5 to be 6\n ❯ order.test.js:5:31\n Test Files  1 failed (1)\n      Tests  3 failed (3)\n"
+        let d_v = tmp.join("v")?
+        let rv = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vit_log).view_of(), true, d_v) ?? "")?
+        assert rv.failures.len() == 3
+        assert rv.failures[0].rerun == "vitest run order.test.js -t '^ ?basket (?:> )?total$'"
+        assert rv.failures[1].rerun == "vitest run order.test.js -t '^ ?basket (?:> )?total with tax$'"
+        assert rv.failures[2].rerun == "vitest run order.test.js -t '^ ?total$'"
+
+        let jest_log = " FAIL  ./order.test.js\n  basket\n    ✕ total (2 ms)\n    ✕ total with tax\n  ✕ total\n\n  ● basket › total\n    Expected: 2\n    Received: 1\n  ● basket › total with tax\n    Expected: 4\n    Received: 3\n  ● total\n    Expected: 6\n    Received: 5\nTest Suites: 1 failed, 1 total\nTests:       3 failed, 3 total\n"
+        let d_j = tmp.join("j")?
+        let rj = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d_j) ?? "")?
+        assert rj.failures.len() == 3
+        assert rj.failures[0].rerun == "jest ./order.test.js -t '^basket total$'"
+        assert rj.failures[1].rerun == "jest ./order.test.js -t '^basket total with tax$'"
+        assert rj.failures[2].rerun == "jest ./order.test.js -t '^total$'"
+    }
 }

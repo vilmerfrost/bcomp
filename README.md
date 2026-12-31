@@ -37,7 +37,7 @@ Every command has its own `--help` with an example you can copy, for example `bc
 - **A read-only `TMPDIR` is fine.** The raw log is skipped, with no extra noise, and the exit code is unchanged. Where raw logs can be saved, secrets are redacted and the file mode is `0600`.
 - **`BCOMP_OFF=1`** passes the wrapped command through untouched.
 
-`./bcomp torture-check --all` runs 30 adversarial checks (`161/161` unit tests via `blood test`) on these promises.
+`./bcomp torture-check --all` runs 30 adversarial checks (`163/163` unit tests via `blood test`) on these promises.
 
 ## Compare reports, reproduce failures and find hotspots
 
