@@ -51,6 +51,7 @@ struct FailureScan {
     job_js_runner: RunnerKind = .Unknown,
     job_row_start: u64 = 0,
     suite_row_start: u64 = 0,
+    unittest_run_occ: Map<str, u64> = Map.new(),
 }
 
 fn before(s: str, separator: str) -> str {
@@ -116,6 +117,7 @@ priv fn is_pytest_error_heading(heading: str) -> bool {
 }
 
 priv fn has_pytest_progress_status(t: str, status: str) -> bool {
+    if t.starts_with("FAILED ") || t.starts_with("ERROR ") { return false }
     if t.ends_with(status) { return true }
     let .Ok(at) = (try t.find(status)) else { return false }
     let after = t[(at + status.len())..t.len()].trim()
@@ -163,8 +165,9 @@ priv fn is_py_dotted_path(s: str, require_dot: bool) -> bool {
 }
 
 /// Extract the dotted unittest target from a Python `unittest` failure/error header body
-/// (`test_y (u.Store.test_y)`, `test_x (u.Store.test_x) (i=0)`, `setUpClass (u.Store)`,
-/// or `test_x (u.Store.test_x) trailing description`). Returns `""` if not a unittest header.
+/// (`test_y (u.Store.test_y)`, Python 3.9 `test_y (u.Store)`, `test_x (u.Store.test_x) (i=0)`,
+/// `setUpClass (u.Store)`, or `test_x (u.Store.test_x) trailing description`).
+/// Returns `""` if not a unittest header.
 priv fn unittest_target_from_body(body: str) -> str {
     let t = body.trim()
     let .Ok(open) = (try t.find(" (")) else { return "" }
@@ -183,6 +186,9 @@ priv fn unittest_target_from_body(body: str) -> str {
     let is_fixture_hook = head == "setUpModule" || head == "tearDownModule"
         || head == "setUpClass" || head == "tearDownClass"
     if !is_py_dotted_path(inside, !is_fixture_hook) { return "" }
+    if !is_fixture_hook && is_py_ident_segment(head) && !inside.ends_with(".$head") {
+        return "$inside.$head"
+    }
     inside.clone()
 }
 
@@ -217,6 +223,27 @@ priv fn pytest_name_key(name: str, is_error: bool) -> str {
     if is_error { "pytest:ERROR:$name" } else { "pytest:FAILED:$name" }
 }
 
+priv fn is_regex_meta(b: u8) -> bool {
+    b == 92u8 || b == 46u8 || b == 42u8 || b == 43u8 || b == 63u8 || b == 94u8 || b == 36u8
+        || b == 40u8 || b == 41u8 || b == 91u8 || b == 93u8 || b == 123u8 || b == 125u8 || b == 124u8
+}
+
+/// Escape JS regex metacharacters (`\ . * + ? ^ $ ( ) [ ] { } |`) so
+/// Vitest and Jest `-t` patterns match the failing test title literally.
+priv fn escape_regex_pattern(s: str) -> str {
+    let needs_escape = for i in 0u64..s.len() {
+        if is_regex_meta(s.byte(i)) { break true }
+    } else { false }
+    if !needs_escape { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0u64..s.len() {
+        let b = s.byte(i)
+        if is_regex_meta(b) { out.push_byte(92u8) }
+        out.push_byte(b)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
 fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
     if runner is .Unittest {
         let target = unittest_target_from_body(name)
@@ -234,7 +261,8 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         return "btest pytest ${shell_arg(name)}"
     }
     if name.starts_with("-") {
-        return if runner is .Jest { "jest -t ${shell_arg(name)}" } else { "vitest run -t ${shell_arg(name)}" }
+        let pat = escape_regex_pattern(name)
+        return if runner is .Jest { "jest -t ${shell_arg(pat)}" } else { "vitest run -t ${shell_arg(pat)}" }
     }
     if name.starts_with("test_") && !(runner is .Jest) && !(runner is .Vitest) {
         return "btest pytest -k ${shell_arg(name)}"
@@ -247,7 +275,7 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         } else {
             title.replace(" › ", " > ")
         }
-        let target = if clean_title.is_empty() { "" } else { " -t ${shell_arg(clean_title)}" }
+        let target = if clean_title.is_empty() { "" } else { " -t ${shell_arg(escape_regex_pattern(clean_title))}" }
         return if runner is .Jest {
             "jest ${shell_arg(file)}$target"
         } else {
@@ -256,15 +284,15 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
     }
     if runner is .Jest {
         let clean = name.replace(" > ", " ").replace(" › ", " ")
-        return "jest -t ${shell_arg(clean)}"
+        return "jest -t ${shell_arg(escape_regex_pattern(clean))}"
     }
     if runner is .Vitest {
         let clean = name.replace(" › ", " > ")
-        return "vitest run -t ${shell_arg(clean)}"
+        return "vitest run -t ${shell_arg(escape_regex_pattern(clean))}"
     }
     if !script.is_empty() && !script.starts_with("-") { return "bash ${shell_arg(script)}" }
     if file.ends_with(".sh") { return "bash ${shell_arg(file)}" }
-    "vitest run -t ${shell_arg(name)}"
+    "vitest run -t ${shell_arg(escape_regex_pattern(name))}"
 }
 
 /// Strip trailing test duration annotations (` 3ms`, ` 1,200ms`, ` 12,345ms`, ` 1.5s`, ` 12.34ms`,
@@ -566,7 +594,10 @@ priv fn mark_suite_vitest(mut scan: FailureScan) {
 }
 
 priv fn start_unittest_failure(mut scan: FailureScan, name: str, is_error: bool, start: u64, end: u64) {
-    let key = if is_error { "unittest:ERROR:$name" } else { "unittest:FAIL:$name" }
+    let base = if is_error { "unittest:ERROR:$name" } else { "unittest:FAIL:$name" }
+    let occ = match try scan.unittest_run_occ.get(base) { .Ok(v) => v, .Err(_) => 0u64 }
+    scan.unittest_run_occ.insert(base.clone(), occ + 1)
+    let key = "$base#$occ"
     if (try scan.names.get(key)) is .Ok(i) {
         scan.row_runner[i] = .Unittest
         scan.rows[i].rerun = rerun_for(scan.rows[i].name, scan.script, .Unittest)
@@ -876,6 +907,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         scan.job_js_runner = .Unknown
         scan.job_row_start = scan.rows.len()
         scan.suite_row_start = scan.rows.len()
+        scan.unittest_run_occ = Map.new()
     }
     let t = payload.trim()
     if t.starts_with("##[error]") { t = t[9..t.len()].trim() }
@@ -894,13 +926,18 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         reset_js_suite_state(mut scan)
         return
     }
+    if is_unittest_ran_summary(t) {
+        scan.current = .None
+        scan.unittest_run_occ = Map.new()
+        return
+    }
     if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
         || t == "PASS" || t == "FAIL"
         || t.starts_with("##[endgroup]") || t.starts_with("##[group]") || t.starts_with("Post job cleanup")
         || is_labeled_tests_summary(t)
         || t.starts_with("Duration ") || t.starts_with("Start at ")
         || t.starts_with("Snapshots:") || t.starts_with("Time:") || t.starts_with("Ran all test suites")
-        || is_unittest_ran_summary(t) || t.starts_with("FAILED (")
+        || t.starts_with("FAILED (")
         || t.starts_with("test result:") || t.starts_with("tests: pass=")
         || is_numeric_verdict(t)
         || t.starts_with("⎯") || t.starts_with("===") {
@@ -1061,7 +1098,9 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     }
     let frame = project_frame(t)
     let diff = diff_row(t)
-    if assertion && (scan.rows[i].assertion.is_empty() || t.starts_with("E   assert ")) {
+    if assertion && (scan.rows[i].assertion.is_empty() || t.starts_with("E   assert ")
+        || ((scan.row_runner[i] is .Pytest) && t.starts_with("E ") && scan.rows[i].assertion.starts_with("> "))
+        || ((scan.row_runner[i] is .Unittest) && scan.capture && is_exception_assertion_line(t))) {
         scan.rows[i].assertion = t.clone()
     }
     if frame && scan.rows[i].frame.is_empty() { scan.rows[i].frame = t.clone() }

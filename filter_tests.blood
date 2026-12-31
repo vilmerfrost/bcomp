@@ -2324,9 +2324,9 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let d3 = tmp.join("d3")?
         let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(py_titles).view_of(), true, d3) ?? "")?
         assert rep3.failures.len() == 2
-        assert rep3.failures[0].rerun == "jest a.test.js -t 'loads foo.py'"
+        assert rep3.failures[0].rerun == "jest a.test.js -t 'loads foo\\.py'"
         assert !rep3.failures[0].rerun.contains("pytest")
-        assert rep3.failures[1].rerun == "vitest run b.test.ts -t 'loads bar.py'"
+        assert rep3.failures[1].rerun == "vitest run b.test.ts -t 'loads bar\\.py'"
         assert !rep3.failures[1].rerun.contains("pytest")
     }
 }
@@ -2412,8 +2412,9 @@ test "python unittest ERROR and FAIL blocks emit unittest reruns and exception a
         assert rep.failures[1].rerun == "python3 -m unittest u.Store.test_x"
 
         // Module path containing `.test.` still uses python3 -m unittest (never vitest),
-        // and same-test FAIL + ERROR stay separate while duplicate ERROR deduplicates.
-        let dual_u = "======================================================================\nFAIL: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 10, in test_a\n    self.assertEqual(1, 2)\nAssertionError: 1 != 2\n======================================================================\nERROR: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 15, in tearDown\n    raise RuntimeError(\"TEARDOWN\")\nRuntimeError: TEARDOWN\n======================================================================\nERROR: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 15, in tearDown\n    raise RuntimeError(\"TEARDOWN\")\nRuntimeError: TEARDOWN\nRan 1 test in 0.001s\nFAILED (failures=1, errors=1)\n"
+        // same-test FAIL + ERROR stay separate, and identical repeated runs deduplicate after `Ran N test`.
+        let dual_u_one = "======================================================================\nFAIL: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 10, in test_a\n    self.assertEqual(1, 2)\nAssertionError: 1 != 2\n======================================================================\nERROR: test_a (pkg.test.store.TestStore.test_a)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"store.py\", line 15, in tearDown\n    raise RuntimeError(\"TEARDOWN\")\nRuntimeError: TEARDOWN\nRan 1 test in 0.001s\nFAILED (failures=1, errors=1)\n"
+        let dual_u = "${dual_u_one}${dual_u_one}"
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(dual_u).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 2
@@ -2475,5 +2476,112 @@ test "pytest FAILED and ERROR at teardown on the same test stay distinct while i
         let rep4 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(rep_dual).view_of(), true, d4) ?? "")?
         assert rep4.failures.len() == 2
         assert expand_failure_opts("F3", "", d4, true).is_none()
+    }
+}
+
+test "vitest and jest reruns regex-escape metacharacters while keeping plain titles unchanged" {
+    assert escape_regex_pattern("saves") == "saves"
+    assert escape_regex_pattern("Cart > Desktop > renders") == "Cart > Desktop > renders"
+    assert escape_regex_pattern("Cart > Desktop > renders (empty)") == "Cart > Desktop > renders \\(empty\\)"
+    assert escape_regex_pattern(r#"\.*+?^$()[]{}|"#) == r#"\\\.\*\+\?\^\$\(\)\[\]\{\}\|"#
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa7-regex-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let vitest_log = " ❯ paren.test.js (2 tests | 1 failed) 4ms\n   ❯ Cart (2)\n     ❯ Desktop (2)\n       × renders (empty) 2ms\n\n⎯⎯⎯⎯⎯⎯⎯ Failed Tests 1 ⎯⎯⎯⎯⎯⎯⎯\n\n FAIL  paren.test.js > Cart > Desktop > renders (empty)\nAssertionError: expected 1 to be 2\n ❯ paren.test.js:3:45\n\n Test Files  1 failed (1)\n      Tests  1 failed | 1 passed (2)\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(vitest_log).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 1
+        assert rep1.failures[0].rerun == "vitest run paren.test.js -t 'Cart > Desktop > renders \\(empty\\)'"
+
+        let jest_log = " FAIL  price.test.js\n  ● Cart › total ($5 + tax? [US|EU] {v1})\n    Error: mismatch\nTest Suites: 1 failed, 1 total\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 1
+        assert rep2.failures[0].rerun == "jest price.test.js -t 'Cart total \\(\\$5 \\+ tax\\? \\[US\\|EU\\] \\{v1\\}\\)'"
+    }
+}
+
+test "unittest chained exceptions report final exception, python 3.9 headers include method, and call plus teardown errors stay separate" {
+    assert unittest_target_from_body("test_y (u.Store)") == "u.Store.test_y"
+    assert unittest_target_from_body("test_y (u.Store) (i=0)") == "u.Store.test_y"
+    assert unittest_target_from_body("test_y (u.Store) docstring") == "u.Store.test_y"
+    assert unittest_target_from_body("test_y (u.Store.test_y)") == "u.Store.test_y"
+    assert unittest_target_from_body("setUpClass (u.Store)") == "u.Store"
+    assert unittest_target_from_body("tearDownClass (u.Store)") == "u.Store"
+    assert unittest_target_from_body("setUpModule (u)") == "u"
+    assert unittest_target_from_body("tearDownModule (u)") == "u"
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa7-unittest-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Chained exception reports the final exception (`AssertionError: StoreC`), not the caught `ValueError`.
+        let chained = "======================================================================\nFAIL: test_chained (u.Store.test_chained)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 6, in test_chained\n    int(\"abc\")\nValueError: invalid literal for int() with base 10: 'abc'\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"u.py\", line 8, in test_chained\n    self.fail(\"StoreC\")\nAssertionError: StoreC\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(chained).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 1
+        assert rep1.failures[0].assertion == "AssertionError: StoreC"
+        assert rep1.failures[0].rerun == "python3 -m unittest u.Store.test_chained"
+
+        // 2. Call + tearDown errors on the same test stay separate (`F1` + `F2`), both expandable.
+        let both_err = "======================================================================\nERROR: test_x (u.Store.test_x)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 4, in test_x\n    raise ValueError(\"CALL_BROKEN\")\nValueError: CALL_BROKEN\n\n======================================================================\nERROR: test_x (u.Store.test_x)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 6, in tearDown\n    raise RuntimeError(\"CLEANUP_BROKEN\")\nRuntimeError: CLEANUP_BROKEN\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=2)\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(both_err).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].id == "F1"
+        assert rep2.failures[0].assertion == "ValueError: CALL_BROKEN"
+        assert rep2.failures[0].rerun == "python3 -m unittest u.Store.test_x"
+        assert rep2.failures[1].id == "F2"
+        assert rep2.failures[1].assertion == "RuntimeError: CLEANUP_BROKEN"
+        assert rep2.failures[1].rerun == "python3 -m unittest u.Store.test_x"
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d2, true) ?? []).view_of())
+        let e2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d2, true) ?? []).view_of())
+        assert e1.contains("CALL_BROKEN") && !e1.contains("CLEANUP_BROKEN")
+        assert e2.contains("CLEANUP_BROKEN") && !e2.contains("CALL_BROKEN")
+        assert expand_failure_opts("F3", "", d2, true).is_none()
+
+        // 3. Python 3.9 header `ERROR: test_y (u.Store)` emits `python3 -m unittest u.Store.test_y`.
+        let py39 = "======================================================================\nERROR: test_y (u.Store)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 10, in test_y\n    raise ValueError(\"py39\")\nValueError: py39\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=1)\n"
+        let d3 = tmp.join("d3")?
+        let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(py39).view_of(), true, d3) ?? "")?
+        assert rep3.failures.len() == 1
+        assert rep3.failures[0].rerun == "python3 -m unittest u.Store.test_y"
+        assert rep3.failures[0].assertion == "ValueError: py39"
+    }
+}
+
+test "pytest summary lines ending in ERROR or FAILED are never misparsed as progress rows" {
+    assert !has_pytest_progress_status("FAILED message.py::test_both - AssertionError: unexpected ERROR", " ERROR")
+    assert !has_pytest_progress_status("ERROR message.py::test_both - RuntimeError: step FAILED", " FAILED")
+    assert !has_pytest_progress_status("FAILED message.py::test_both - AssertionError: unexpected ERROR [1]", " ERROR")
+    assert has_pytest_progress_status("message.py::test_both FAILED                                             [100%]", " FAILED")
+    assert has_pytest_progress_status("message.py::test_both ERROR                                              [100%]", " ERROR")
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa7-pytest-err-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let msg_log = "F                                                                        [100%]\n=================================== FAILURES ===================================\n__________________________________ test_both ___________________________________\n\n    def test_both():\n>       raise AssertionError(\"unexpected ERROR\")\nE       AssertionError: unexpected ERROR\n\nmessage.py:2: AssertionError\n=========================== short test summary info ============================\nFAILED message.py::test_both - AssertionError: unexpected ERROR\n1 failed in 0.01s\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(msg_log).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 1
+        assert rep1.failures[0].id == "F1"
+        assert rep1.failures[0].name == "message.py::test_both"
+        assert rep1.failures[0].assertion == "E       AssertionError: unexpected ERROR"
+        assert rep1.failures[0].rerun == "btest pytest message.py::test_both"
+
+        // Summary-only log (no traceback section) also preserves clean nodeid and assertion.
+        let sum_only = "FAILED message.py::test_both - AssertionError: unexpected ERROR\nERROR message.py::test_other - RuntimeError: step FAILED\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(sum_only).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].name == "message.py::test_both"
+        assert rep2.failures[0].assertion == "AssertionError: unexpected ERROR"
+        assert rep2.failures[0].rerun == "btest pytest message.py::test_both"
+        assert rep2.failures[1].name == "message.py::test_other"
+        assert rep2.failures[1].assertion == "RuntimeError: step FAILED"
+        assert rep2.failures[1].rerun == "btest pytest message.py::test_other"
     }
 }

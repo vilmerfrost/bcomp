@@ -1406,7 +1406,7 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     let py_t_dir = std.path.join(work, "cs6_qa_py_title")
     let py_t_log = " FAIL  a.test.js\n  ● loads foo.py\n    Error: bad parse\nTest Suites: 1 failed, 1 total\n"
     let ci_py_t = bcomp.filter.ci_report(std.bytes.of_str(py_t_log).view_of(), true, py_t_dir) ?? ""
-    if !ci_py_t.contains("\"rerun\":\"jest a.test.js -t 'loads foo.py'\"") || ci_py_t.contains("pytest") {
+    if !ci_py_t.contains("\"rerun\":\"jest a.test.js -t 'loads foo\\\\.py'\"") || ci_py_t.contains("pytest") {
         bad.push("cs6 qa py-in-jest-title")
     }
 
@@ -1527,6 +1527,122 @@ priv fn check_cold_stress_7_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_qa7_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys }
+{
+    // 1. Chained unittest exception reports the FINAL exception (`AssertionError: StoreC`).
+    let ch_dir = std.path.join(work, "qa7_chained")
+    let ch_log = "======================================================================\nFAIL: test_chained (u.Store.test_chained)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 6, in test_chained\n    int(\"abc\")\nValueError: invalid literal for int() with base 10: 'abc'\n\nDuring handling of the above exception, another exception occurred:\n\nTraceback (most recent call last):\n  File \"u.py\", line 8, in test_chained\n    self.fail(\"StoreC\")\nAssertionError: StoreC\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (failures=1)\n"
+    let ci_ch = bcomp.filter.ci_report(std.bytes.of_str(ch_log).view_of(), true, ch_dir) ?? ""
+    if !ci_ch.contains("\"assertion\":\"AssertionError: StoreC\"")
+        || ci_ch.contains("\"assertion\":\"ValueError:")
+        || !ci_ch.contains("\"rerun\":\"python3 -m unittest u.Store.test_chained\"")
+    {
+        bad.push("qa7 chained unittest final exception")
+    }
+
+    // 2. Vitest/Jest regex metacharacters in `-t` titles are escaped so reruns never false-green exit 0.
+    let re_dir = std.path.join(work, "qa7_regex")
+    let re_log = " FAIL  paren.test.js > Cart > Desktop > renders (empty)\nAssertionError: expected 1 to be 2\n ❯ paren.test.js:3:45\n Test Files  1 failed (1)\n"
+    let ci_re = bcomp.filter.ci_report(std.bytes.of_str(re_log).view_of(), true, re_dir) ?? ""
+    if !ci_re.contains("\"rerun\":\"vitest run paren.test.js -t 'Cart > Desktop > renders \\\\(empty\\\\)'\"") {
+        bad.push("qa7 vitest regex escape")
+    }
+
+    // Live-verify escaped Vitest `-t` against real `vitest` when installed locally.
+    let vit_live = std.path.join(work, "qa7_vitest_live")
+    let _ = try { std.sys.Fs.make_dir_all(vit_live)?; true } catch { std.sys.IoError { .. } => false }
+    let vit_js = std.path.join(vit_live, "paren.test.js")
+    let vit_src = "import { describe, it, expect } from 'vitest';\ndescribe('Cart', () => {\n  describe('Desktop', () => {\n    it('renders (empty)', () => { expect(1).toBe(2); });\n    it('renders', () => { expect(1).toBe(1); });\n  });\n});\n"
+    if (try { std.sys.write_text(vit_js, vit_src)?; true } catch { std.sys.IoError { .. } => false }) {
+        let vprobe = std.sys.command("/bin/sh")
+        vprobe.args = ["-c", r#"VIT=$(command -v vitest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/vitest 2>/dev/null | head -n 1); [ -n "$VIT" ] && [ -x "$VIT" ] && printf '%s' "$VIT""#]
+        vprobe.timeout_ns = 5000000000
+        if (try std.sys.Process.run_status(vprobe)) is .Ok(vp)
+            && bcomp.filter.exit_status_to_code(vp.status) == 0 && !vp.stdout.trim().is_empty()
+        {
+            let vit_bin = vp.stdout.trim()
+            let vcmd = std.sys.command(vit_bin)
+            vcmd.args = ["run", "paren.test.js", "-t", "Cart > Desktop > renders \\(empty\\)"]
+            vcmd.cwd = vit_live.clone()
+            vcmd.timeout_ns = 20000000000
+            if (try std.sys.Process.run_status(vcmd)) is .Ok(vo) {
+                let code = bcomp.filter.exit_status_to_code(vo.status)
+                if code != 1 || !vo.stdout.contains("renders (empty)") {
+                    bad.push("qa7 live vitest escaped -t code=$code")
+                }
+            } else {
+                bad.push("qa7 live vitest spawn failed")
+            }
+        }
+    }
+
+    // 3. Distinct unittest call + tearDown errors on the same test stay separate (`F1`, `F2`, both expandable).
+    let td_dir = std.path.join(work, "qa7_unittest_td")
+    let td_log = "======================================================================\nERROR: test_x (u.Store.test_x)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 4, in test_x\n    raise ValueError(\"CALL_BROKEN\")\nValueError: CALL_BROKEN\n\n======================================================================\nERROR: test_x (u.Store.test_x)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 6, in tearDown\n    raise RuntimeError(\"CLEANUP_BROKEN\")\nRuntimeError: CLEANUP_BROKEN\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=2)\n"
+    let ci_td = bcomp.filter.ci_report(std.bytes.of_str(td_log).view_of(), true, td_dir) ?? ""
+    let tde1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", td_dir, true) ?? []).view_of())
+    let tde2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", td_dir, true) ?? []).view_of())
+    if !ci_td.contains("\"id\":\"F1\",\"name\":\"test_x (u.Store.test_x)\",\"assertion\":\"ValueError: CALL_BROKEN\"")
+        || !ci_td.contains("\"id\":\"F2\",\"name\":\"test_x (u.Store.test_x)\",\"assertion\":\"RuntimeError: CLEANUP_BROKEN\"")
+        || ci_td.contains("\"F3\"")
+        || !tde1.contains("CALL_BROKEN") || tde1.contains("CLEANUP_BROKEN")
+        || !tde2.contains("CLEANUP_BROKEN") || tde2.contains("CALL_BROKEN")
+        || bcomp.filter.expand_failure_opts("F3", "", td_dir, true).is_some()
+    {
+        bad.push("qa7 unittest call+teardown collapse")
+    }
+
+    // Live-verify python3 -m unittest chained exception + call/tearDown dual errors end-to-end.
+    let ulive = std.path.join(work, "qa7_u_live")
+    let _ = try { std.sys.Fs.make_dir_all(ulive)?; true } catch { std.sys.IoError { .. } => false }
+    let upy = std.path.join(ulive, "u.py")
+    let usrc = "import unittest\nclass Chained(unittest.TestCase):\n    def test_c(self):\n        try:\n            int('abc')\n        except ValueError:\n            self.fail('StoreC')\nclass Both(unittest.TestCase):\n    def test_x(self):\n        raise ValueError('CALL_BROKEN')\n    def tearDown(self):\n        raise RuntimeError('CLEANUP_BROKEN')\n"
+    if (try { std.sys.write_text(upy, usrc)?; true } catch { std.sys.IoError { .. } => false }) {
+        let ucmd = std.sys.command("/bin/sh")
+        ucmd.args = ["-c", "BTEST_OFF=1 python3 -m unittest -v u"]
+        ucmd.cwd = ulive.clone()
+        ucmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(ucmd)) is .Ok(uo) {
+            let code = bcomp.filter.exit_status_to_code(uo.status)
+            if code == 1 {
+                let u_ci_dir = std.path.join(work, "qa7_u_live_ci")
+                let ci_ul = bcomp.filter.ci_report(std.bytes.of_str(uo.stderr).view_of(), true, u_ci_dir) ?? ""
+                let ule1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", u_ci_dir, true) ?? []).view_of())
+                let ule2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", u_ci_dir, true) ?? []).view_of())
+                let ule3 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F3", "", u_ci_dir, true) ?? []).view_of())
+                if !ci_ul.contains("\"assertion\":\"ValueError: CALL_BROKEN\"")
+                    || !ci_ul.contains("\"assertion\":\"RuntimeError: CLEANUP_BROKEN\"")
+                    || !ci_ul.contains("\"assertion\":\"AssertionError: StoreC\"")
+                    || ci_ul.contains("\"F4\"")
+                    || !ule1.contains("CALL_BROKEN") || !ule2.contains("CLEANUP_BROKEN") || !ule3.contains("StoreC")
+                {
+                    bad.push("qa7 live unittest chained+teardown ci")
+                }
+            }
+        }
+    }
+
+    // 4. Python 3.9 unittest header `(u.Store)` appends `.test_y` so rerun runs 1 test.
+    let py39_dir = std.path.join(work, "qa7_py39")
+    let py39_log = "======================================================================\nERROR: test_y (u.Store)\n----------------------------------------------------------------------\nTraceback (most recent call last):\n  File \"u.py\", line 10, in test_y\n    raise ValueError(\"py39\")\nValueError: py39\n\n----------------------------------------------------------------------\nRan 1 test in 0.000s\n\nFAILED (errors=1)\n"
+    let ci_py39 = bcomp.filter.ci_report(std.bytes.of_str(py39_log).view_of(), true, py39_dir) ?? ""
+    if !ci_py39.contains("\"rerun\":\"python3 -m unittest u.Store.test_y\"") {
+        bad.push("qa7 py39 unittest method append")
+    }
+
+    // 5. Pytest summary line ending in `ERROR` is never misparsed as a progress row.
+    let pe_dir = std.path.join(work, "qa7_pytest_msg_err")
+    let pe_log = "___ test_both ___\nE   AssertionError: unexpected ERROR\nFAILED message.py::test_both - AssertionError: unexpected ERROR\n1 failed in 0.01s\n"
+    let ci_pe = bcomp.filter.ci_report(std.bytes.of_str(pe_log).view_of(), true, pe_dir) ?? ""
+    if !ci_pe.contains("\"id\":\"F1\",\"name\":\"message.py::test_both\"")
+        || !ci_pe.contains("\"rerun\":\"btest pytest message.py::test_both\"")
+        || ci_pe.contains("\"F2\"")
+    {
+        bad.push("qa7 pytest summary ending in ERROR")
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -1545,6 +1661,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_5_regressions(work, mut bad)
     check_cold_stress_6_regressions(work, mut bad)
     check_cold_stress_7_regressions(work, mut bad)
+    check_qa7_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
