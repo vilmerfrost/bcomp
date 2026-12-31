@@ -750,6 +750,11 @@ priv fn check_cold_stress_3_regressions(work: str, mut bad: Vec<str>)
             ("cs3 yaml filter", "printf 'password: |-\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", yaml_want.clone()),
             ("cs3 yaml run", "printf 'password: |-\\n  MOCKGREEN123\\n' | \"$$1\" run -- cat", yaml_want.clone()),
             ("cs3 json run --force-compress", "printf '{\"token\":\\n  \"MOCKGREEN123\"}\\n' | \"$$1\" run --force-compress -- cat", json_want.clone()),
+            ("yaml5 plain", "printf 'password:\\n  first\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", "password:\n  [REDACTED]\n  [REDACTED]\n"),
+            ("yaml5 quoted", "printf 'password:\\n  \"first\\n  MOCKGREEN123\"\\n' | \"$$1\" filter --boundary tool-result", "password:\n  \"[REDACTED]\"\n"),
+            ("yaml5 comma", "printf 'password:\\n  first,MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", "password:\n  [REDACTED]\n"),
+            ("yaml5 redacted-prefix", "printf 'password: |\\n  [REDACTED] MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", "password: |\n  [REDACTED]\n"),
+            ("yaml5 html-span", "printf 'password: |\\n  <span>first</span>\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", "password: |\n  [REDACTED]\n  [REDACTED]\n"),
         ]
         for (label, script, want) in exact_cases {
             let cmd = std.sys.command("/bin/sh")
@@ -762,6 +767,45 @@ priv fn check_cold_stress_3_regressions(work: str, mut bad: Vec<str>)
                 }
             } else {
                 bad.push("cli $label spawn failed")
+            }
+        }
+
+        // Vitest `wait 1s` duration identity preservation across both progress forms
+        let wdir = std.path.join(work, "cs3_wait1s_cli")
+        let wcases: Vec<(str, str)> = [
+            ("wait1s-3ms", "PASS ok\\nPASS ok\\n × a.test.js > wait 1s 3ms\\n FAIL  a.test.js > wait 1s\\nAssertionError: expected 1 to be 2\\n"),
+            ("wait1s-bare", "PASS ok\\nPASS ok\\n × a.test.js > wait 1s\\n FAIL  a.test.js > wait 1s\\nAssertionError: expected 1 to be 2\\n"),
+        ]
+        for (wlabel, wpayload) in wcases {
+            let wsub = std.path.join(wdir, wlabel)
+            let wcmd = std.sys.command("/bin/sh")
+            wcmd.args = [
+                "-c",
+                "printf \"$wpayload\" | \"$$1\" filter --kind vitest --boundary tool-result --save-raw-dir \"$$2\"",
+                "_",
+                self_bin.clone(),
+                wsub.clone(),
+            ]
+            wcmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(wcmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || !po.stdout.contains("[F1] a.test.js > wait 1s\n") || po.stdout.contains("[F2]") {
+                    bad.push("cli $wlabel filter: code=$code out='${po.stdout}'")
+                } else {
+                    let ecmd = std.sys.command(self_bin)
+                    ecmd.args = ["expand", "F1", "--raw-dir", wsub]
+                    ecmd.timeout_ns = 10000000000
+                    if (try std.sys.Process.run_status(ecmd)) is .Ok(epo) {
+                        let ecode = bcomp.filter.exit_status_to_code(epo.status)
+                        if ecode != 0 || !epo.stdout.contains("AssertionError: expected 1 to be 2") {
+                            bad.push("cli $wlabel expand: code=$ecode out='${epo.stdout}'")
+                        }
+                    } else {
+                        bad.push("cli $wlabel expand spawn failed")
+                    }
+                }
+            } else {
+                bad.push("cli $wlabel filter spawn failed")
             }
         }
 

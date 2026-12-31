@@ -4518,7 +4518,7 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                                     val_end = val_end + 1
                                 }
                             }
-                            if val_end > val_start && !slice_starts_with_ascii(raw, val_start, val_end, "[REDACTED") {
+                            if val_end > val_start && !is_exact_redacted_placeholder(raw, val_start, val_end) {
                                 out.push_bytes(raw[run..val_start])
                                 out.push_str("[REDACTED]")
                                 if val_end < n && raw[val_end] == q {
@@ -4530,18 +4530,28 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                                 run = i
                                 continue
                             }
-                        } else if !slice_starts_with_ascii(raw, sep_end, n, "[REDACTED") {
+                        } else {
                             let val_start = sep_end
                             let val_end = val_start
                             while val_end < n {
                                 let vb = raw[val_end]
-                                if vb == 32u8 || vb == 9u8 || vb == 10u8 || vb == 13u8 || vb == 44u8 || vb == 59u8 || vb == 41u8 || vb == 93u8 || vb == 125u8 || vb == 34u8 || vb == 39u8 {
+                                if vb == 32u8 || vb == 9u8 || vb == 10u8 || vb == 13u8 || vb == 44u8 || vb == 59u8 || vb == 41u8 || vb == 125u8 || vb == 34u8 || vb == 39u8 {
+                                    break
+                                }
+                                if vb == 93u8 {
+                                    if val_end > val_start && slice_starts_with_ascii(raw, val_start, val_end, "[REDACTED")
+                                        && is_exact_redacted_placeholder(raw, val_start, val_end + 1)
+                                    {
+                                        val_end = val_end + 1
+                                        continue
+                                    }
                                     break
                                 }
                                 val_end = val_end + 1
                             }
                             let vlen = val_end - val_start
-                            let is_trivial = (vlen == 4 && (slice_starts_with_ci(raw, val_start, val_end, "null") || slice_starts_with_ci(raw, val_start, val_end, "true")))
+                            let is_trivial = is_exact_redacted_placeholder(raw, val_start, val_end)
+                                || (vlen == 4 && (slice_starts_with_ci(raw, val_start, val_end, "null") || slice_starts_with_ci(raw, val_start, val_end, "true")))
                                 || (vlen == 5 && slice_starts_with_ci(raw, val_start, val_end, "false"))
                             if vlen >= 1 && !is_trivial {
                                 out.push_bytes(raw[run..val_start])
@@ -4872,10 +4882,10 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         if !(kind is .Git || kind is .Search || (kind is .Build &&
             (str_contains_ci(eff_cmd_hint, "ruff") || str_contains_ci(eff_cmd_hint, "eslint")))) {
             let inner_comp = if kind is .Test || kind is .Vitest {
-                let all = strip_ansi_and_cr(body_slice)
+                let all = redact_secrets(strip_ansi_and_cr(body_slice).view_of())
                 compact_runner(all.view_of(), kind, max_lines, eff_cmd_hint)
             } else if domain_active(kind, eff_cmd_hint) {
-                let all = strip_ansi_and_cr(body_slice)
+                let all = redact_secrets(strip_ansi_and_cr(body_slice).view_of())
                 compress_domain(kind, split_lines_fast(bytes_to_lossy_str(all.view_of())), max_lines)
             } else { compress_large_streaming(body_slice, kind, max_lines) }
             let compressed_str = if env.unwrapped {
@@ -4900,8 +4910,12 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
         opts.kind
     }
 
+    // Redact before DOM/HTML folding and compression so multiline YAML secrets (including
+    // block scalars containing HTML tags like `<span>`) cannot be split from their keys.
+    let safe_clean_bytes = redact_secrets(clean_bytes.view_of())
+    let safe_clean_str = bytes_to_lossy_str(safe_clean_bytes.view_of())
     let runner = kind is .Test || kind is .Vitest
-    let lines = if runner { [] } else { split_lines_fast(clean_str) }
+    let lines = if runner { [] } else { split_lines_fast(safe_clean_str) }
 
     // Exact-context edit-target heuristic: pass through verbatim when reading a source file
     // or a single non-lockfile git diff target in Auto mode.
@@ -4911,21 +4925,21 @@ pub fn filter_in_memory(raw: [u8], opts: FilterOptions) -> FilterResult {
 
     let inner_compressed = match kind {
         .Tsc | .Ci | .Docker | .Blood | .Lint | .Affected => compress_domain(kind, lines, max_lines),
-        .Test | .Vitest => compact_runner(clean_bytes.view_of(), kind, max_lines, eff_cmd_hint),
+        .Test | .Vitest => compact_runner(safe_clean_bytes.view_of(), kind, max_lines, eff_cmd_hint),
         .Git => compress_git(lines, max_lines, eff_cmd_hint),
         .Build => compress_build(lines, max_lines),
-        .Json => compress_json(clean_str, lines, max_lines),
+        .Json => compress_json(safe_clean_str, lines, max_lines),
         .Snapshot => compress_snapshot(lines, max_lines),
         .Search => compress_search(lines, max_lines),
-        .Mcp => compress_mcp(clean_str, lines, max_lines),
+        .Mcp => compress_mcp(safe_clean_str, lines, max_lines),
         .Generic => compress_generic(lines, max_lines),
         .Auto => compress_generic(lines, max_lines),
     }
 
-    if has_any_critical_line(clean_bytes.view_of())
+    if has_any_critical_line(safe_clean_bytes.view_of())
         && !(kind is .Json || kind is .Snapshot || kind is .Search || kind is .Mcp || kind is .Affected)
     {
-        inner_compressed = ensure_assertion_and_verdict(clean_str, move inner_compressed)
+        inner_compressed = ensure_assertion_and_verdict(safe_clean_str, move inner_compressed)
     }
 
     let compressed_str = if env.unwrapped {

@@ -1389,3 +1389,182 @@ test "vitest trailing duration deduplication collapses timed summary and detaile
         }
     }
 }
+
+test "all five multiline yaml secret forms redact across filter run log raw expand dom and 256k chunks" {
+    let secret = "MOCKGREEN123"
+    let cases: Vec<(str, str)> = [
+        ("password:\n  first\n  $secret\n", "password:\n  [REDACTED]\n  [REDACTED]\n"),
+        ("password:\n  first\n\n  $secret\nuser: alice\n", "password:\n  [REDACTED]\n\n  [REDACTED]\nuser: alice\n"),
+        ("password:\n  \"first\n  $secret\"\n", "password:\n  \"[REDACTED]\"\n"),
+        ("password:\n  'first\n  $secret'\n", "password:\n  '[REDACTED]'\n"),
+        ("password: \"first\n  $secret\"\nuser: alice\n", "password: \"[REDACTED]\"\nuser: alice\n"),
+        ("password:\n  first,$secret\n", "password:\n  [REDACTED]\n"),
+        ("password:\n  first, $secret\n", "password:\n  [REDACTED]\n"),
+        ("password:\n  [first, $secret]\n", "password:\n  [REDACTED]\n"),
+        ("password: |\n  [REDACTED] $secret\n", "password: |\n  [REDACTED]\n"),
+        ("password:\n  [REDACTED] $secret\n", "password:\n  [REDACTED]\n"),
+        ("password:\n  [REDACTED]\n  $secret\n", "password:\n  [REDACTED]\n  [REDACTED]\n"),
+        ("password: \"[REDACTED] $secret\"\n", "password: \"[REDACTED]\"\n"),
+        ("password: |\n  <span>first</span>\n  $secret\n", "password: |\n  [REDACTED]\n  [REDACTED]\n"),
+        ("<pre>\npassword: |\n  <span>first</span>\n  $secret\n  </pre>\n", "<pre>\npassword: |\n  [REDACTED]\n  [REDACTED]\n  </pre>\n"),
+        ("password: \"\"\n", "password: \"\"\n"),
+        ("password: null\n", "password: null\n"),
+        ("password:\n  []\n", "password:\n  []\n"),
+        ("password:\n  [REDACTED]\n", "password:\n  [REDACTED]\n"),
+    ]
+    for (inp, want) in cases {
+        let s_stream = std.text.from_utf8_lossy(redact_secrets(inp).view_of())
+        let s_pack = redact_safe_text(inp)
+        assert s_stream == want && !s_stream.contains(secret)
+        assert s_pack == want && !s_pack.contains(secret)
+        assert std.text.from_utf8_lossy(redact_secrets(s_stream).view_of()) == want
+        assert redact_safe_text(s_pack) == want
+    }
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-yaml5-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // Redaction runs BEFORE Vitest DOM/HTML folding even when block scalar holds 14+ HTML lines
+        let dom_dir = tmp.join("dom_raw")?
+        let html_yaml = "FAIL  a.test.js > yaml html\nAssertionError: mismatch\npassword: |\n"
+        for i in 0u64..14u64 { html_yaml.push("  <span>row_$i</span>\n") }
+        html_yaml.push("  $secret\n")
+        let hres = filter_bytes(std.bytes.of_str(html_yaml).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            force_compress: true,
+            save_raw: true,
+            save_raw_dir: dom_dir.clone(),
+        })
+        let hout = std.text.from_utf8_lossy(hres.output.view_of())
+        assert !hout.contains(secret) && !hout.contains("row_7")
+        if !hres.raw_path.is_empty() {
+            let hdisk = std.sys.Fs.read_text(hres.raw_path)?
+            let hraw = std.text.from_utf8_lossy((read_raw_capture(hres.raw_path, dom_dir, true) ?? []).view_of())
+            let hexp = std.text.from_utf8_lossy((expand_failure("F1", hres.raw_path) ?? []).view_of())
+            assert !hdisk.contains(secret) && !hraw.contains(secret) && !hexp.contains(secret)
+        }
+
+        // All 5 YAML repros through `run`, saved 0600 log, `raw`, and `expand F1`
+        let run_dir = tmp.join("run_raw")?
+        let suite = ""
+        for i in 1u64..35u64 { suite.push("PASS: ok_$i\n") }
+        suite.push("FAIL  a.test.js > yaml_cases\nAssertionError: leaked\n")
+        suite.push("    password:\n      first\n      $secret\n")
+        suite.push("    password:\n      \"first\n      $secret\"\n")
+        suite.push("    password:\n      first,$secret\n")
+        suite.push("    password: |\n      [REDACTED] $secret\n")
+        suite.push("    password: |\n      <span>first</span>\n      $secret\n")
+        let suite_file = tmp.join("yaml5.log")?
+        std.sys.write_text(suite_file, suite)?
+        let cap = run_wrapped_command_captured(RunOptions {
+            program: "/bin/cat",
+            args: [suite_file],
+            save_raw_dir: run_dir.clone(),
+            pulse_secs: 0,
+        }, false)
+        let rout = std.text.from_utf8_lossy(cap.stdout.view_of())
+        assert cap.exit_code == 0 && !cap.raw_path.is_empty() && !rout.contains(secret)
+        let rdisk = std.sys.Fs.read_text(cap.raw_path)?
+        let rraw = std.text.from_utf8_lossy((read_raw_capture(cap.raw_path, run_dir, true) ?? []).view_of())
+        let rexp = std.text.from_utf8_lossy((expand_failure("F1", cap.raw_path) ?? []).view_of())
+        assert (std.sys.Fs.stat(cap.raw_path)?.mode & 511) == 384
+        for surf in [rdisk, rraw, rexp] {
+            assert !surf.contains(secret)
+            assert surf.contains("    password:\n      [REDACTED]\n      [REDACTED]\n")
+            assert surf.contains("    password:\n      \"[REDACTED]\"\n")
+            assert surf.contains("    password: |\n      [REDACTED]\n")
+        }
+
+        // 256 KiB chunk boundary landing between line 1 and line 2 of each multiline YAML form
+        let chk_dir = tmp.join("chk_raw")?
+        let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+        let split_cases: Vec<(str, str)> = [
+            ("password:\n  first\n", "  $secret\n"),
+            ("password:\n  \"first\n", "  $secret\"\n"),
+            ("password:\n", "  first,$secret\n"),
+            ("password: |\n", "  [REDACTED] $secret\n"),
+            ("password: |\n  <span>first</span>\n", "  $secret\n"),
+        ]
+        let cbuf = std.bytes.Bytes.with_capacity(1600000)
+        for idx in 0u64..split_cases.len() {
+            let (head, tail) = split_cases[idx]
+            let boundary = (idx + 1) * 262144u64
+            let target = boundary - head.len()
+            while cbuf.len() + pad_row.len() <= target { cbuf.push_str(pad_row) }
+            let rem = target - cbuf.len()
+            if rem > 0 {
+                for _ in 1u64..rem { cbuf.push_byte(120u8) }
+                cbuf.push_byte(10u8)
+            }
+            assert cbuf.len() + head.len() == boundary
+            cbuf.push_str(head)
+            cbuf.push_str(tail)
+        }
+        for _ in 0u64..20u64 { cbuf.push_str(pad_row) }
+        let cres = filter_bytes(cbuf.view_of(), FilterOptions {
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: chk_dir,
+        })
+        assert cres.compressed && !cres.raw_path.is_empty()
+        let cdisk = std.sys.Fs.read_text(cres.raw_path)?
+        assert !cdisk.contains(secret)
+    }
+}
+
+test "vitest FAIL header never strips duration tokens and preserves wait 1s identity" {
+    assert failure_title_parts("FAIL  a.test.js > wait 1s") == ("a.test.js > wait 1s", "a.test.js > wait 1s", false)
+    assert failure_title_parts("× a.test.js > wait 1s 3ms") == ("a.test.js > wait 1s", "a.test.js > wait 1s 3ms", true)
+    assert failure_title_parts("× a.test.js > wait 1s [3ms]") == ("a.test.js > wait 1s", "a.test.js > wait 1s [3ms]", true)
+    assert failure_title_parts("× a.test.js > wait 1s (3ms)") == ("a.test.js > wait 1s", "a.test.js > wait 1s (3ms)", true)
+    assert failure_title_parts("× a.test.js > wait 1s 1.2s") == ("a.test.js > wait 1s", "a.test.js > wait 1s 1.2s", true)
+
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-vitest-wait1s-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let raw_dir = tmp.join("raw")?
+
+        let samples: Vec<str> = [
+            "PASS ok\nPASS ok\n × a.test.js > wait 1s 3ms\n FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n × a.test.js > wait 1s\n FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n × a.test.js > wait 1s [3ms]\n FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n × a.test.js > wait 1s (1.2s)\n FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n × wait 1s 3ms\n FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n",
+            "PASS ok\nPASS ok\n × wait 1s\n FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n",
+        ]
+        let want_exp = " FAIL  a.test.js > wait 1s\nAssertionError: expected 1 to be 2\n"
+        for sample in samples {
+            let res = filter_bytes(std.bytes.of_str(sample).view_of(), FilterOptions {
+                kind: .Vitest,
+                boundary: .ToolResult,
+                save_raw: true,
+                save_raw_dir: raw_dir.clone(),
+            })
+            let out_txt = std.text.from_utf8_lossy(res.output.view_of())
+            assert res.compressed && !res.raw_path.is_empty()
+            assert out_txt.contains("[F1] a.test.js > wait 1s\n")
+            assert !out_txt.contains("[F2]")
+            let exp1 = std.text.from_utf8_lossy((expand_failure("F1", res.raw_path) ?? []).view_of())
+            assert exp1 == want_exp
+            assert expand_failure("F2", res.raw_path).is_none()
+        }
+
+        // Distinct tests named `wait 1s` and `wait` remain separate F1 and F2
+        let both = "PASS ok\nPASS ok\n × a.test.js > wait 1s 3ms\n × a.test.js > wait 2ms\n FAIL  a.test.js > wait 1s\nAssertionError: one\n FAIL  a.test.js > wait\nAssertionError: two\n"
+        let bres = filter_bytes(std.bytes.of_str(both).view_of(), FilterOptions {
+            kind: .Vitest,
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: raw_dir.clone(),
+        })
+        let bout = std.text.from_utf8_lossy(bres.output.view_of())
+        assert bout.contains("[F1] a.test.js > wait 1s\n")
+        assert bout.contains("[F2] a.test.js > wait\n")
+        assert !bout.contains("[F3]")
+        let be1 = std.text.from_utf8_lossy((expand_failure("F1", bres.raw_path) ?? []).view_of())
+        let be2 = std.text.from_utf8_lossy((expand_failure("F2", bres.raw_path) ?? []).view_of())
+        assert be1.contains("AssertionError: one") && be2.contains("AssertionError: two")
+    }
+}

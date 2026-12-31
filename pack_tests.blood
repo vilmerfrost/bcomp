@@ -931,3 +931,40 @@ test "pack_redacts_multiline_yaml_block_scalars_and_multiline_json_secrets" {
         }
     }
 }
+
+test "pack_redacts_all_five_multiline_yaml_secret_forms" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-yaml5-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "yaml5_repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let secret = "MOCKGREEN123"
+        let yaml = "# receipt yaml5\nplain:\n  password:\n    first\n    $secret\nquoted:\n  password:\n    \"first\n    $secret\"\nflow:\n  password:\n    first,$secret\nprefix:\n  password: |\n    [REDACTED] $secret\nhtml:\n  password: |\n    <span>first</span>\n    $secret\ncontrols:\n  empty_pw: \"\"\n  null_pw: null\n"
+        std.sys.write_text(std.path.join(repo, "secrets.yaml"), yaml)?
+
+        let red = bcomp.pack.redact_pack_text(yaml)
+        assert(!red.contains(secret))
+        assert(red.contains("  password:\n    [REDACTED]\n    [REDACTED]\n"))
+        assert(red.contains("  password:\n    \"[REDACTED]\"\n"))
+        assert(red.contains("  password:\n    [REDACTED]\n"))
+        assert(red.contains("  password: |\n    [REDACTED]\n"))
+        assert(red.contains("  empty_pw: \"\""))
+        assert(red.contains("  null_pw: null"))
+
+        for pass_name in ["cold", "warm"] {
+            let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+                repo: repo.clone(),
+                task: "receipt yaml5 password",
+                budget: 4000,
+                cache_dir: cache_dir.clone(),
+                as_json: true,
+            })
+            let jout = bcomp.pack.format_json_result(res)
+            assert(res.ok && res.cache_status == pass_name)
+            assert(!res.capsule.contains(secret) && !jout.contains(secret))
+        }
+    }
+}

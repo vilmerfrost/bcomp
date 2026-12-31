@@ -24,6 +24,8 @@ struct FailureScan {
     dom_diff: DiffHunkState = DiffHunkState {},
     dom_ctx: DomContextState = DomContextState {},
     names: Map<str, u64> = Map.new(),
+    progress_raw: Map<str, u64> = Map.new(),
+    progress_only: Vec<bool> = [],
     offset: u64 = 0,
     current: Option<u64> = .None,
     capture: bool = false,
@@ -113,31 +115,37 @@ fn strip_trailing_duration(s: str) -> str {
     if base.is_empty() { t } else { base }
 }
 
-fn failure_title(t: str) -> str {
+fn failure_title_parts(t: str) -> (str, str, bool) {
     if t.starts_with("___") && t.ends_with("___") {
         let title = t.trim_matches("_ ")
-        if title.contains("Captured ") { return "" }
-        return title
+        if title.contains("Captured ") { return ("", "", false) }
+        return (title.clone(), title, false)
     }
-    if t.contains("::") && (t.ends_with(" FAILED") || t.contains(" FAILED [")) { return before(t, " FAILED") }
+    if t.contains("::") && (t.ends_with(" FAILED") || t.contains(" FAILED [")) {
+        let name = before(t, " FAILED")
+        return (name.clone(), name, false)
+    }
     for prefix in ["--- FAIL:", "FAIL:", "FAIL ", "FAIL\t", "FAILED ", "ERROR tests/", "LIVE-FAIL ", "● ", "× ", "✕ ", "✗ ", "✖ ", "not ok "] {
         if t.starts_with(prefix) {
             let name = t[prefix.len()..t.len()].trim()
-            if prefix == "ERROR tests/" { return "tests/${before(name, " - ")}" }
+            if prefix == "ERROR tests/" {
+                let full = "tests/${before(name, " - ")}"
+                return (full.clone(), full, false)
+            }
             if prefix == "FAILED " {
-                if name.starts_with("(") { return "" }
-                return before(name, " - ")
+                if name.starts_with("(") { return ("", "", false) }
+                let full = before(name, " - ")
+                return (full.clone(), full, false)
             }
-            if prefix == "× " || prefix == "✕ " || prefix == "✗ " || prefix == "✖ "
-                || prefix == "● " || prefix == "FAIL " || prefix == "FAIL\t"
-                || prefix == "FAIL:" || prefix == "--- FAIL:"
-            {
-                return strip_trailing_duration(name)
+            // Strip at most one trailing Vitest/Jest duration token ONLY from progress rows (`×`/`✕`/`✗`/`✖`).
+            // Detailed `FAIL ` headers carry the exact canonical test name and never strip duration tokens.
+            if prefix == "× " || prefix == "✕ " || prefix == "✗ " || prefix == "✖ " {
+                return (strip_trailing_duration(name), name, true)
             }
-            return name
+            return (name.clone(), name, false)
         }
     }
-    ""
+    ("", "", false)
 }
 
 fn project_frame(t: str) -> bool {
@@ -165,8 +173,31 @@ fn start_failure(mut scan: FailureScan, name: str, start: u64, end: u64) {
     scan.names.insert(name.clone(), i)
     scan.rows.push(IndexedFailure { id: "F${i + 1}", name: name.clone(), rerun: rerun_for(name, scan.script) })
     scan.ranges.push((start, end))
+    scan.progress_only.push(false)
     scan.current = .Some(i)
     scan.capture = true
+}
+
+fn match_vitest_fail_target(scan: FailureScan, name: str) -> Option<u64> {
+    if (try scan.names.get(name)) is .Ok(i) && scan.rows[i].name == name {
+        return .Some(i)
+    }
+    if (try scan.progress_raw.get(name)) is .Ok(i) && scan.progress_only[i] {
+        return .Some(i)
+    }
+    if name.contains(" > ") {
+        let at = name.find(" > ") ?? 0u64
+        let short = name[at + 3..name.len()].trim()
+        if !short.is_empty() {
+            if (try scan.names.get(short)) is .Ok(i) && scan.rows[i].name == short && scan.progress_only[i] {
+                return .Some(i)
+            }
+            if (try scan.progress_raw.get(short)) is .Ok(i) && scan.progress_only[i] {
+                return .Some(i)
+            }
+        }
+    }
+    .None
 }
 
 // Pytest may print three headings for one test: a verbose progress row,
@@ -245,7 +276,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         if path.ends_with(".sh") { scan.script = path }
     }
     if t.starts_with("Run ./") && t.ends_with(".sh") { scan.script = t[4..t.len()].clone() }
-    let name = failure_title(t)
+    let (name, raw_name, is_progress) = failure_title_parts(t)
     if !name.is_empty() {
         if t.starts_with("FAIL ") && !name.contains(" > ") && (name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".tsx") || name.ends_with(".jsx") || name.ends_with(".vue")) {
             finish_suite(mut scan)
@@ -254,35 +285,52 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
             scan.current = .None
             return
         }
-        if (t.starts_with("● ") || t.starts_with("× ") || t.starts_with("✕ ")) && !scan.suite.is_empty() {
+        if (t.starts_with("● ") || is_progress) && !scan.suite.is_empty() {
             scan.pending_suite = .None
             name = "${scan.suite} > $name"
+            raw_name = "${scan.suite} > $raw_name"
         } else {
             finish_suite(mut scan)
             scan.suite = ""
         }
         if t.starts_with("FAIL ") {
-            // Vitest progress rows can contain the file or only the title, with optional duration.
-            // Keep the first ID but capture the later diagnostic section.
-            let key = if scan.names.contains(name) {
-                name.clone()
-            } else if name.contains(" > ") {
-                let at = name.find(" > ") ?? 0u64
-                name[at + 3..name.len()].trim()
-            } else {
-                ""
-            }
-            if !key.is_empty() && (try scan.names.get(key)) is .Ok(i) && scan.rows[i].name == key {
-                if key != name {
+            // Vitest progress rows can contain the file or only the title, with or without a trailing duration.
+            // Keep the first ID, promote to the exact canonical FAIL title, and capture the detail section.
+            if match_vitest_fail_target(scan, name) is .Some(i) {
+                let prev = scan.rows[i].name.clone()
+                if prev != name {
+                    if (try scan.names.get(prev)) is .Ok(prev_i) && prev_i == i {
+                        let _ = scan.names.remove(prev)
+                    }
                     scan.rows[i].name = name.clone()
                     scan.rows[i].rerun = rerun_for(name, scan.script)
                     scan.names.insert(name.clone(), i)
                 }
+                scan.progress_only[i] = false
                 scan.current = .Some(i)
                 scan.capture = true
                 scan.ranges[i] = (start, end)
                 return
             }
+        }
+        if is_progress {
+            // If an exact canonical `FAIL ` title already matches the unstripped progress title
+            // (e.g. `wait 1s`), prefer the exact match over duration-stripped deduplication.
+            if raw_name != name && scan.names.contains(raw_name) {
+                start_test(mut scan, raw_name, t, start, end)
+                return
+            }
+            let prev_len = scan.rows.len()
+            start_test(mut scan, name, t, start, end)
+            if scan.current is .Some(i) {
+                if scan.rows.len() > prev_len {
+                    scan.progress_only[i] = true
+                }
+                if raw_name != name && !scan.progress_raw.contains(raw_name) {
+                    scan.progress_raw.insert(raw_name, i)
+                }
+            }
+            return
         }
         start_test(mut scan, name, t, start, end)
         return
