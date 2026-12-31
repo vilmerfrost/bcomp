@@ -39,7 +39,7 @@ fn flag_table(sub: str) -> str {
 --pulse-secs N | stderr liveness pulse interval in seconds when quiet (default 15, 0 disables)
 --session ID | show what changed since the last run with this ID ignoring timing changes (kept 24 hours)
 ${FLAGS_SHAPE.trim()}
---force-compress | also compress tiny (<=8 lines, <=512B), JSON, NDJSON, binary and --porcelain output
+--force-compress | also compress tiny (<=8 lines, <=512B), JSON, NDJSON and --porcelain output (binary NUL-byte streams always pass through unaltered with zero captures written)
 --max-capture-bytes N | memory cap per stream (default 33554432)
 """
         "ci" => "--json | return a JSON object with a failures array\n",
@@ -369,6 +369,9 @@ fn flag_conflict(sub: str, own_flags: Vec<(str, str)>, hint: str) -> Option<str>
     if boundary_pipeline && has_force {
         return .Some("$sub: conflicting flags --boundary pipeline and --force-compress. $hint")
     }
+    if boundary_pipeline && has_project {
+        return .Some("$sub: conflicting flags --boundary pipeline and --project. $hint")
+    }
     if has_strip && has_no_strip {
         return .Some("$sub: conflicting flags --strip-ansi and --no-strip-ansi. $hint")
     }
@@ -546,6 +549,11 @@ test "contradictory flag pairs are rejected in either order while child flags re
     assert refused(["run", "--boundary", "pipeline", "--force-compress", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --force-compress")
     assert refused(["run", "--force-compress", "--boundary", "pipeline", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --force-compress")
     assert refused(["run", "--boundary=pipeline", "--force-compress", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --force-compress")
+    assert refused(["run", "--boundary", "pipeline", "--project", "id", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --project")
+    assert refused(["run", "--project", "id", "--boundary", "pipeline", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --project")
+    assert refused(["run", "--boundary=pipeline", "--project=id", "--", "echo", "ok"], "conflicting flags --boundary pipeline and --project")
+    assert refused(["filter", "--boundary", "pipeline", "--project", "id"], "conflicting flags --boundary pipeline and --project")
+    assert refused(["filter", "--project", "id", "--boundary", "pipeline"], "conflicting flags --boundary pipeline and --project")
     assert refused(["run", "--raw", "--project", "id", "--", "echo", "ok"], "conflicting flags --raw and --project")
     assert refused(["run", "--project", "id", "--raw", "--", "echo", "ok"], "conflicting flags --raw and --project")
     assert refused(["filter", "--raw", "--project", "id"], "conflicting flags --raw and --project")
@@ -555,8 +563,9 @@ test "contradictory flag pairs are rejected in either order while child flags re
     // Valid boundary combinations and child flags after `--` must never trigger bcomp's own conflict checks
     assert check_args(["run", "--boundary", "tool-result", "--force-compress", "--", "echo", "ok"]).is_ok()
     assert check_args(["run", "--boundary", "auto", "--force-compress", "--", "echo", "ok"]).is_ok()
+    assert check_args(["run", "--boundary", "tool-result", "--project", "id", "--", "echo", "ok"]).is_ok()
     assert check_args(["run", "--raw", "--", "tool", "--force-compress", "--no-strip-ansi", "--project", "id"]).is_ok()
-    assert check_args(["run", "--boundary", "pipeline", "--", "tool", "--force-compress"]).is_ok()
+    assert check_args(["run", "--boundary", "pipeline", "--", "tool", "--force-compress", "--project", "id"]).is_ok()
     assert check_args(["run", "--strip-ansi", "--", "tool", "--no-strip-ansi"]).is_ok()
 }
 
@@ -593,4 +602,5 @@ test "hook help exit-code footer matches its always-exit-0 contract" {
     // Non-hook subcommands keep the standard exit-code footer.
     let run_help = command_help("run")
     assert run_help.contains("2 bad flag")
+    assert run_help.contains("binary NUL-byte streams always pass through unaltered with zero captures written")
 }

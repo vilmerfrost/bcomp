@@ -1017,8 +1017,8 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
         }
         if !idx_f.is_empty() {
             if (try std.sys.Fs.read(idx_f)) is .Ok(ib) {
-                if ib.len() >= 8 && ib[4] == 9u8 {
-                    ib[4] = 8u8
+                if ib.len() >= 8 && ib[4] == 10u8 {
+                    ib[4] = 9u8
                     let _ = try { std.sys.Fs.write_atomic(idx_f, ib.view_of())?; true } catch { std.sys.IoError { .. } => false }
                     let up = bcomp.pack.run_pack(bcomp.pack.PackOptions {
                         repo: p_repo.clone(),
@@ -1028,10 +1028,10 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
                         as_json: true,
                     })
                     if !up.ok || up.cache_status != "cold" {
-                        bad.push("cs4 v8 cache invalidation")
+                        bad.push("cs4 v9 cache invalidation")
                     }
                 } else {
-                    bad.push("cs4 pack cache version != 9")
+                    bad.push("cs4 pack cache version != 10")
                 }
             }
         }
@@ -1356,11 +1356,11 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
         bad.push("cs6 dup+nested+param pytest class")
     }
 
-    // 3. Jest rerun emits `jest ...` (never `vitest`), while Vitest control preserves `vitest run`
+    // 3. Jest rerun emits `jest --runTestsByPath ...` (never `vitest`), while Vitest control preserves `vitest run`
     let jest_dir = std.path.join(work, "cs6_jest")
     let jest_log = " FAIL  a.test.js\n  ● saves\n    Error: lost\nTest Suites: 1 failed, 1 total\n"
     let ci_jest = bcomp.filter.ci_report(std.bytes.of_str(jest_log).view_of(), true, jest_dir) ?? ""
-    if !ci_jest.contains("\"rerun\":\"jest a.test.js -t '^saves$'\"") || ci_jest.contains("vitest") {
+    if !ci_jest.contains("\"rerun\":\"jest --runTestsByPath a.test.js -t '^saves$'\"") || ci_jest.contains("vitest") {
         bad.push("cs6 jest rerun")
     }
     let vit_dir = std.path.join(work, "cs6_vitest")
@@ -1398,7 +1398,7 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     let jv_dir = std.path.join(work, "cs6_qa_jest_vitest")
     let jv_log = " FAIL  a.test.js\n  ● saves\nTest Suites: 1 failed, 1 total\n FAIL  b.test.ts\nError: crashed\n ❯ src/b.ts:1:2\n Test Files  1 failed (1)\n"
     let ci_jv = bcomp.filter.ci_report(std.bytes.of_str(jv_log).view_of(), true, jv_dir) ?? ""
-    if !ci_jv.contains("\"name\":\"a.test.js > saves\",\"assertion\":\"\",\"frame\":\"\",\"diff\":[],\"rerun\":\"jest a.test.js -t '^saves$'\"")
+    if !ci_jv.contains("\"name\":\"a.test.js > saves\",\"assertion\":\"\",\"frame\":\"\",\"diff\":[],\"rerun\":\"jest --runTestsByPath a.test.js -t '^saves$'\"")
         || !ci_jv.contains("\"name\":\"b.test.ts\",\"assertion\":\"Error: crashed\",\"frame\":\"❯ src/b.ts:1:2\",\"diff\":[],\"rerun\":\"vitest run b.test.ts\"")
     {
         bad.push("cs6 qa jest->vitest isolation")
@@ -1407,7 +1407,7 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
     let py_t_dir = std.path.join(work, "cs6_qa_py_title")
     let py_t_log = " FAIL  a.test.js\n  ● loads foo.py\n    Error: bad parse\nTest Suites: 1 failed, 1 total\n"
     let ci_py_t = bcomp.filter.ci_report(std.bytes.of_str(py_t_log).view_of(), true, py_t_dir) ?? ""
-    if !ci_py_t.contains("\"rerun\":\"jest a.test.js -t '^loads foo\\\\.py$'\"") || ci_py_t.contains("pytest") {
+    if !ci_py_t.contains("\"rerun\":\"jest --runTestsByPath a.test.js -t '^loads foo\\\\.py$'\"") || ci_py_t.contains("pytest") {
         bad.push("cs6 qa py-in-jest-title")
     }
 
@@ -1852,8 +1852,8 @@ priv fn check_cold_stress_9_anchoring_pure(work: str, mut bad: Vec<str>)
     let d_anch_j = std.path.join(work, "cs9_anch_j")
     let anch_j_log = " FAIL  ./order.test.js\n  ● basket › total\n    Expected: 2\n    Received: 1\n  ● basket › total with tax\n    Expected: 4\n    Received: 3\nTest Suites: 1 failed, 1 total\nTests:       2 failed, 2 total\n"
     let ci_aj = bcomp.filter.ci_report(std.bytes.of_str(anch_j_log).view_of(), true, d_anch_j) ?? ""
-    if !ci_aj.contains("\"rerun\":\"jest ./order.test.js -t '^basket total$'\"")
-        || !ci_aj.contains("\"rerun\":\"jest ./order.test.js -t '^basket total with tax$'\"")
+    if !ci_aj.contains("\"rerun\":\"jest --runTestsByPath ./order.test.js -t '^basket total$'\"")
+        || !ci_aj.contains("\"rerun\":\"jest --runTestsByPath ./order.test.js -t '^basket total with tax$'\"")
     {
         bad.push("cs9 anchored jest rerun")
     }
@@ -1923,7 +1923,7 @@ priv fn check_cold_stress_9_live_jest(work: str, mut bad: Vec<str>)
                 "^total$",
             ] {
                 let jcmd = std.sys.command(jest_bin)
-                jcmd.args = ["./order.jest.test.js", "-t", pat.clone()]
+                jcmd.args = ["--runTestsByPath", "./order.jest.test.js", "-t", pat.clone()]
                 jcmd.cwd = js_live.clone()
                 jcmd.timeout_ns = 20000000000
                 if (try std.sys.Process.run_status(jcmd)) is .Ok(jo) {
@@ -2188,6 +2188,248 @@ priv fn check_cold_stress_10_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_cold_stress_11_regressions(work: str, mut bad: Vec<str>, include_33mb: bool)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    // 1. P0: Truncated capture split-secret suppression (`--max-capture-bytes 64` stdout+stderr,
+    //    orphaned PEM tail, and 33.5 MiB default-cap stream) -> ZERO `MARKER` bytes anywhere.
+    let t_out_dir = std.path.join(work, "cs11_trunc_out")
+    let r_out = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: t_out_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf '%060d\\ntoken=012345678901234567890123MARKER\\n' 0"],
+        max_capture_bytes: 64,
+        pulse_secs: 0,
+    }, false)
+    let out_s = std.text.from_utf8_lossy(r_out.stdout.view_of())
+    let out_raw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", t_out_dir, true) ?? []).view_of())
+    if r_out.exit_code != 0 || out_s.contains("MARKER") || out_raw.contains("MARKER") || out_raw.is_empty() {
+        bad.push("cs11 trunc64 stdout split secret")
+    }
+
+    let t_err_dir = std.path.join(work, "cs11_trunc_err")
+    let r_err = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: t_err_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf '%060d\\ntoken=012345678901234567890123MARKER\\n' 0 >&2"],
+        max_capture_bytes: 64,
+        pulse_secs: 0,
+    }, false)
+    let err_s = std.text.from_utf8_lossy(r_err.stderr.view_of())
+    let err_raw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", t_err_dir, true) ?? []).view_of())
+    if r_err.exit_code != 0 || err_s.contains("MARKER") || err_raw.contains("MARKER") || err_raw.is_empty() {
+        bad.push("cs11 trunc64 stderr split secret")
+    }
+
+    let pem_cap = bcomp.filter.bounded_capture_new(256)
+    let pem_in = "ok_head\n${"q".repeat(200)}\n-----BEGIN PRIVATE KEY-----\n${"M".repeat(120)}\nPEM_SPLIT_MARKER\n-----END PRIVATE KEY-----\nok_tail\n"
+    bcomp.filter.bounded_capture_push(mut pem_cap, std.bytes.of_str(pem_in).view_of())
+    let pem_out = std.text.from_utf8_lossy(bcomp.filter.redact_secrets(bcomp.filter.bounded_capture_assemble(move pem_cap).view_of()).view_of())
+    if pem_out.contains("PEM_SPLIT_MARKER") || !pem_out.contains("[REDACTED:private_key]") || !pem_out.contains("ok_tail\n") {
+        bad.push("cs11 pem split tail leak")
+    }
+
+    if include_33mb {
+        // 33.5 MiB default-cap stream with split `token=...MARKER` straddling the exact 16 MiB tail boundary
+        let big_cap = bcomp.filter.bounded_capture_new(bcomp.filter.DEFAULT_MAX_CAPTURE_BYTES)
+        let block = "${"a".repeat(65535)}\n"
+        let block_b = std.bytes.of_str(block)
+        // Push 17.5 MiB (280 * 64 KiB) of head + middle filler, then `token=` split right across tail boundary
+        for _ in 0u64..280u64 {
+            bcomp.filter.bounded_capture_push(mut big_cap, block_b.view_of())
+        }
+        let split_line = "token=012345678901234567890123MARKER\n"
+        // Push `token` so it sits right before the last 16 MiB, followed by `=0123...MARKER\n` + 16 MiB - 32B
+        bcomp.filter.bounded_capture_push(mut big_cap, std.bytes.of_str(split_line).view_of())
+        let tail_pad_blocks: u64 = 255
+        for _ in 0u64..tail_pad_blocks {
+            bcomp.filter.bounded_capture_push(mut big_cap, block_b.view_of())
+        }
+        // Fill remaining bytes up to 16 MiB - 32 so `=0123...MARKER\n` (32 bytes) lands at byte 0 of tail!
+        let rem_pad = "b".repeat(65536 - 32)
+        bcomp.filter.bounded_capture_push(mut big_cap, std.bytes.of_str(rem_pad).view_of())
+        let assembled_33 = bcomp.filter.bounded_capture_assemble(move big_cap)
+        let redacted_33 = bcomp.filter.redact_secrets(assembled_33.view_of())
+        let d_33 = std.path.join(work, "cs11_33mb")
+        let f_33 = bcomp.filter.filter_bytes(assembled_33.view_of(), bcomp.filter.FilterOptions {
+            boundary: .ToolResult,
+            save_raw_dir: d_33.clone(),
+        })
+        let out_33 = std.text.from_utf8_lossy(f_33.output.view_of())
+        let raw_33 = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", d_33, true) ?? []).view_of())
+        if std.text.from_utf8_lossy(redacted_33.view_of()).contains("MARKER")
+            || out_33.contains("MARKER")
+            || raw_33.contains("MARKER")
+        {
+            bad.push("cs11 33.5MiB default-cap split secret")
+        }
+    }
+
+    // 2. P1: Jest bracketed path (`src/[id]/cart.test.js`) emits `--runTestsByPath` and reproduces 1 failure on real Jest
+    let j_br_dir = std.path.join(work, "cs11_jest_bracket_ci")
+    let j_br_log = "FAIL src/[id]/cart.test.js\n  ● cart › tax\n    Expected: 2\n    Received: 1\nTest Suites: 1 failed, 1 total\n"
+    let ci_br = bcomp.filter.ci_report(std.bytes.of_str(j_br_log).view_of(), true, j_br_dir) ?? ""
+    if !ci_br.contains("\"rerun\":\"jest --runTestsByPath 'src/[id]/cart.test.js' -t '^cart tax$'\"") {
+        bad.push("cs11 jest bracketed rerun")
+    }
+    let jprobe = std.sys.command("/bin/sh")
+    jprobe.args = ["-c", r#"JST=$(command -v jest 2>/dev/null || ls "$HOME"/.npm/_npx/*/node_modules/.bin/jest 2>/dev/null | head -n 1); [ -n "$JST" ] && [ -x "$JST" ] && printf '%s' "$JST""#]
+    jprobe.timeout_ns = 5000000000
+    if (try std.sys.Process.run_status(jprobe)) is .Ok(jp)
+        && bcomp.filter.exit_status_to_code(jp.status) == 0 && !jp.stdout.trim().is_empty()
+    {
+        let jest_bin = jp.stdout.trim()
+        let jb_root = std.path.join(work, "cs11_live_jest_bracket")
+        let jb_sub = std.path.join(jb_root, "src/[id]")
+        let _ = try { std.sys.Fs.make_dir_all(jb_sub)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = try { std.sys.write_text(std.path.join(jb_root, "package.json"), "{}\n")?; true } catch { std.sys.IoError { .. } => false }
+        let jb_src = "describe('cart', () => {\n  test('tax', () => expect(1).toBe(2));\n  test('tax extra', () => expect(3).toBe(4));\n});\n"
+        if (try { std.sys.write_text(std.path.join(jb_sub, "cart.test.js"), jb_src)?; true } catch { std.sys.IoError { .. } => false }) {
+            let jcmd = std.sys.command(jest_bin)
+            jcmd.args = ["--runTestsByPath", "src/[id]/cart.test.js", "-t", "^cart tax$"]
+            jcmd.cwd = jb_root
+            jcmd.timeout_ns = 20000000000
+            if (try std.sys.Process.run_status(jcmd)) is .Ok(jo) {
+                let code = bcomp.filter.exit_status_to_code(jo.status)
+                let combined = "${jo.stdout}\n${jo.stderr}"
+                if code != 1 || !combined.contains("1 failed") || combined.contains("2 failed") {
+                    bad.push("cs11 live jest bracketed path code=$code")
+                }
+            } else {
+                bad.push("cs11 live jest bracketed spawn failed")
+            }
+        }
+    }
+
+    // 3. P1: `--force-compress` help explicitly aligns binary passthrough contract
+    let run_h = bcomp.command_help("run")
+    if !run_h.contains("binary NUL-byte streams always pass through unaltered with zero captures written") {
+        bad.push("cs11 force-compress binary help text")
+    }
+
+    // 4. P2: `bcomp pack` warm cache invalidates on same-size + `touch -t` mtime-preserved ctime change
+    let p_repo = std.path.join(work, "cs11_pack_ctime_repo")
+    let p_cache = std.path.join(work, "cs11_pack_ctime_cache")
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(p_repo, "src"))?; true } catch { std.sys.IoError { .. } => false }
+    let p_file = std.path.join(p_repo, "src/sample.py")
+    if (try { std.sys.write_text(p_file, "def sample_old():\n    return 1\n")?; true } catch { std.sys.IoError { .. } => false }) {
+        let t1 = std.sys.command("touch")
+        t1.args = ["-t", "202501010000", p_file.clone()]
+        if (try std.sys.Process.run_status(t1)) is .Err(_) {
+            bad.push("cs11 pack touch1 failed")
+        }
+        let r1 = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: p_repo.clone(),
+            task: "sample",
+            budget: 2000,
+            cache_dir: p_cache.clone(),
+        })
+        let _ = try { std.sys.write_text(p_file, "def sample_new():\n    return 1\n")?; true } catch { std.sys.IoError { .. } => false }
+        let t2 = std.sys.command("touch")
+        t2.args = ["-t", "202501010000", p_file]
+        if (try std.sys.Process.run_status(t2)) is .Err(_) {
+            bad.push("cs11 pack touch2 failed")
+        }
+        let r2 = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: p_repo,
+            task: "sample",
+            budget: 2000,
+            cache_dir: p_cache,
+        })
+        if !r1.ok || !r1.capsule.contains("sample_old")
+            || !r2.ok || r2.cache_status != "incremental" || r2.reparsed_files == 0
+            || !r2.capsule.contains("sample_new") || r2.capsule.contains("sample_old")
+        {
+            bad.push("cs11 pack ctime touch-t invalidation")
+        }
+    }
+
+    // 5. P2: Reject `--boundary pipeline --project <fields>` with exit 2
+    let bad_pp_cases: Vec<Vec<str>> = [
+        ["run", "--boundary", "pipeline", "--project", "id", "--", "printf", "{}\n"],
+        ["run", "--project", "id", "--boundary", "pipeline", "--", "printf", "{}\n"],
+        ["filter", "--boundary", "pipeline", "--project", "id"],
+    ]
+    for bad_args in bad_pp_cases {
+        match bcomp.check_args(bad_args) {
+            .Ok(_) => bad.push("cs11 accepted pipeline+project"),
+            .Err(msg) => if !msg.contains("conflicting flags --boundary pipeline and --project") {
+                bad.push("cs11 wrong pipeline+project msg: $msg")
+            },
+        }
+    }
+
+    // 6. P2: C/Clang compiler errors and Blood test failures indexed as F1/F2 in `bcomp ci --json` & `expand`
+    let clang_dir = std.path.join(work, "cs11_clang_ci")
+    let clang_log = "bad.c:2:11: error: use of undeclared identifier 'undef_one'\n    2 |   int a = undef_one;\n      |           ^~~~~~~~~\nbad.c:3: error: use of undeclared identifier 'undef_two'\n    3 |   return undef_two;\n      |          ^~~~~~~~~\n2 errors generated.\n"
+    let ci_c = bcomp.filter.ci_report(std.bytes.of_str(clang_log).view_of(), true, clang_dir) ?? ""
+    let ce1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", clang_dir, true) ?? []).view_of())
+    let ce2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", clang_dir, true) ?? []).view_of())
+    if !ci_c.contains("\"id\":\"F1\"") || !ci_c.contains("\"id\":\"F2\"")
+        || !ci_c.contains("\"frame\":\"bad.c:2:11\"") || !ci_c.contains("\"frame\":\"bad.c:3\"")
+        || ci_c.contains("vitest")
+        || !ce1.contains("undef_one") || ce1.contains("undef_two")
+        || !ce2.contains("undef_two") || ce2.contains("2 errors generated.")
+    {
+        bad.push("cs11 clang ci F1/F2")
+    }
+
+    let blood_dir = std.path.join(work, "cs11_blood_ci")
+    let blood_log = "query-v2 test scope=workspace\ndemo.boom one (depth 0, Direct) native\n  fail cases=1: blood failure: assert failed in demo:demo.boom one (demo.blood:2)\n\n  rerun: blood test 'demo.boom one' --engine native\ndemo.boom two (depth 0, Direct) native\n  fail cases=1: blood failure: assert failed in demo:demo.boom two (demo.blood:3)\n1 != 2\n\n  rerun: blood test 'demo.boom two' --engine native\nlisted=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0\n"
+    let ci_b = bcomp.filter.ci_report(std.bytes.of_str(blood_log).view_of(), true, blood_dir) ?? ""
+    let be1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", blood_dir, true) ?? []).view_of())
+    let be2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", blood_dir, true) ?? []).view_of())
+    if !ci_b.contains("\"id\":\"F1\"") || !ci_b.contains("\"id\":\"F2\"")
+        || !ci_b.contains("\"name\":\"demo.boom one\"") || !ci_b.contains("\"name\":\"demo.boom two\"")
+        || !ci_b.contains("\"frame\":\"demo.blood:2\"")
+        || !be1.contains("demo.boom one") || be1.contains("demo.boom two")
+        || !be2.contains("demo.boom two") || !be2.contains("1 != 2") || be2.contains("listed=0")
+    {
+        bad.push("cs11 blood ci F1/F2")
+    }
+
+    // Live CLI checks for `--boundary pipeline --project id` exit 2 and `--max-capture-bytes 64`
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let pp_cmd = std.sys.command(self_bin)
+        pp_cmd.args = ["run", "--boundary", "pipeline", "--project", "id", "--", "printf", "{\"id\":1}\n"]
+        pp_cmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(pp_cmd)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 2 || !po.stderr.contains("--project") {
+                bad.push("cs11 cli pipeline+project code=$code")
+            }
+        } else {
+            bad.push("cs11 cli pipeline+project spawn failed")
+        }
+
+        let tr_dir = std.path.join(work, "cs11_cli_trunc64")
+        let tr_cmd = std.sys.command(self_bin)
+        tr_cmd.args = ["run", "--max-capture-bytes", "64", "--save-raw-dir", tr_dir.clone(), "--", "printf", "%060d\ntoken=012345678901234567890123MARKER\n", "0"]
+        tr_cmd.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(tr_cmd)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout.contains("MARKER") || po.stderr.contains("MARKER") {
+                bad.push("cs11 cli trunc64 leaked MARKER")
+            }
+        } else {
+            bad.push("cs11 cli trunc64 spawn failed")
+        }
+        let tr_raw = std.sys.command(self_bin)
+        tr_raw.args = ["raw", "latest", "--raw-dir", tr_dir]
+        tr_raw.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(tr_raw)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout.contains("MARKER") {
+                bad.push("cs11 cli trunc64 raw latest leaked MARKER code=$code")
+            }
+        } else {
+            bad.push("cs11 cli trunc64 raw latest spawn failed")
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -2213,6 +2455,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_cold_stress_9_live_vitest(work, mut bad)
     check_cold_stress_9_live_jest(work, mut bad)
     check_cold_stress_10_regressions(work, mut bad)
+    check_cold_stress_11_regressions(work, mut bad, true)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {
@@ -2309,6 +2552,17 @@ test "torture 30 cold stress 10 save-raw-dir capture and duplicate boolean flags
         defer cleanup_dir(work)
         let bad: Vec<str> = []
         check_cold_stress_10_regressions(work, mut bad)
+        if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
+        assert bad.is_empty()
+    }
+}
+
+test "torture 30 cold stress 11 truncated secret, jest path, ctime pack, pipeline project and ci diagnostics pass" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let work = make_work_dir("t30u-cs11")
+        defer cleanup_dir(work)
+        let bad: Vec<str> = []
+        check_cold_stress_11_regressions(work, mut bad, false)
         if !bad.is_empty() { dbg(std.text.join(bad, ", ")) }
         assert bad.is_empty()
     }

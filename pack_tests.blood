@@ -1067,7 +1067,7 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
             }
         }
 
-        // Verify binary pack cache (.idx + .det) uses version 9 and holds ZERO plaintext secret markers
+        // Verify binary pack cache (.idx + .det) uses version 10 and holds ZERO plaintext secret markers
         let repos_cache_dir = std.path.join(cache_dir, "repos")
         let cache_entries = std.sys.Fs.list(repos_cache_dir)?
         assert(cache_entries.len() >= 2)
@@ -1085,15 +1085,15 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
         }
         assert(!idx_path.is_empty() && !det_path.is_empty())
 
-        // Simulate a legacy v8 binary cache containing a leaked plaintext secret: upgrade to v9 MUST invalidate it!
+        // Simulate a legacy v9 binary cache containing a leaked plaintext secret: upgrade to v10 MUST invalidate it!
         let old_idx = std.sys.Fs.read(idx_path)?
-        assert(old_idx.len() >= 8 && old_idx[4] == 9u8 && old_idx[5] == 0u8)
-        old_idx[4] = 8u8 // downgrade header version from 9 to 8
+        assert(old_idx.len() >= 8 && old_idx[4] == 10u8 && old_idx[5] == 0u8)
+        old_idx[4] = 9u8 // downgrade header version from 10 to 9
         std.sys.Fs.write_atomic(idx_path, old_idx.view_of())?
         let old_det = std.sys.Fs.read(det_path)?
         let polluted = std.bytes.Bytes.with_capacity(old_det.len() + 32)
         polluted.push_bytes(old_det.view_of())
-        polluted.push_str("OLD_V8_PLAINTEXT_SECRET")
+        polluted.push_str("OLD_V9_PLAINTEXT_SECRET")
         std.sys.Fs.write_atomic(det_path, polluted.view_of())?
 
         let upgraded = bcomp.pack.run_pack(bcomp.pack.PackOptions {
@@ -1104,11 +1104,11 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
             as_json: true,
         })
         assert(upgraded.ok && upgraded.cache_status == "cold")
-        assert(!upgraded.capsule.contains("OLD_V8_PLAINTEXT_SECRET"))
+        assert(!upgraded.capsule.contains("OLD_V9_PLAINTEXT_SECRET"))
         let fresh_idx = std.sys.Fs.read(idx_path)?
         let fresh_det = std.sys.Fs.read(det_path)?
-        assert(fresh_idx[4] == 9u8)
-        assert(!std.text.from_utf8_lossy(fresh_det.view_of()).contains("OLD_V8_PLAINTEXT_SECRET"))
+        assert(fresh_idx[4] == 10u8)
+        assert(!std.text.from_utf8_lossy(fresh_det.view_of()).contains("OLD_V9_PLAINTEXT_SECRET"))
 
         let warm_after = bcomp.pack.run_pack(bcomp.pack.PackOptions {
             repo: repo,
@@ -1118,5 +1118,65 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
             as_json: true,
         })
         assert(warm_after.ok && warm_after.cache_status == "warm")
+    }
+}
+
+test "pack warm cache invalidates on same-size mtime-preserved ctime change" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-ctime-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "repo")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(std.path.join(repo, "src"))?
+        let sample_py = std.path.join(repo, "src/sample.py")
+        std.sys.write_text(sample_py, "def sample_old():\n    return 1\n")?
+
+        let touch1 = std.sys.command("touch")
+        touch1.args = ["-t", "202501010000", sample_py.clone()]
+        let _ = std.sys.Process.run_status(touch1)?
+
+        let cold = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "sample",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(cold.ok && cold.cache_status == "cold" && cold.capsule.contains("sample_old"))
+
+        let warm = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "sample",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(warm.ok && warm.cache_status == "warm" && warm.capsule.contains("sample_old"))
+
+        // Overwrite with exact same byte length, then restore identical mtime via `touch -t`.
+        // Subprocess `touch -t` and prior `run_pack` advance kernel ctime while keeping mtime & size identical.
+        let before_st = std.sys.Fs.stat(sample_py)?
+        std.sys.write_text(sample_py, "def sample_new():\n    return 1\n")?
+        let touch2 = std.sys.command("touch")
+        touch2.args = ["-t", "202501010000", sample_py.clone()]
+        let _ = std.sys.Process.run_status(touch2)?
+        let after_st = std.sys.Fs.stat(sample_py)?
+        assert(after_st.len == before_st.len && after_st.modified.ns == before_st.modified.ns && after_st.changed.ns != before_st.changed.ns)
+
+        let inc = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "sample",
+            budget: 2000,
+            cache_dir: cache_dir.clone(),
+        })
+        assert(inc.ok && inc.cache_status == "incremental" && inc.reparsed_files >= 1)
+        assert(inc.capsule.contains("sample_new") && !inc.capsule.contains("sample_old"))
+
+        let warm2 = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo,
+            task: "sample",
+            budget: 2000,
+            cache_dir: cache_dir,
+        })
+        assert(warm2.ok && warm2.cache_status == "warm" && warm2.capsule.contains("sample_new"))
     }
 }

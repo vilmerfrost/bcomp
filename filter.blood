@@ -5593,6 +5593,10 @@ pub struct BoundedStreamCapture {
     pub tail_pos: u64,
     pub total_bytes: u64,
     pub truncated: bool,
+    pub head_next_byte: u8 = 0u8,
+    pub has_head_next: bool = false,
+    pub byte_before_tail: u8 = 0u8,
+    pub has_byte_before_tail: bool = false,
 }
 
 pub fn bounded_capture_new(cap: u64) -> BoundedStreamCapture {
@@ -5627,16 +5631,35 @@ pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
     if off >= n {
         return
     }
+    if !b.has_head_next {
+        b.head_next_byte = data[off]
+        b.has_head_next = true
+    }
     let rem_len = n - off
     if b.tail_cap == 0 {
         b.truncated = true
         return
     }
     if rem_len >= b.tail_cap {
+        let start = n - b.tail_cap
         if b.tail.len() > 0 || rem_len > b.tail_cap {
             b.truncated = true
+            if start > 0 {
+                b.byte_before_tail = data[start - 1]
+                b.has_byte_before_tail = true
+            } else if b.tail.len() > 0 {
+                let tv = b.tail.view_of()
+                let last_idx = if b.tail.len() < b.tail_cap {
+                    b.tail.len() - 1
+                } else if b.tail_pos == 0 {
+                    b.tail_cap - 1
+                } else {
+                    b.tail_pos - 1
+                }
+                b.byte_before_tail = tv[last_idx]
+                b.has_byte_before_tail = true
+            }
         }
-        let start = n - b.tail_cap
         b.tail.clear()
         b.tail.push_bytes(data[start..n])
         b.tail_pos = 0
@@ -5653,6 +5676,8 @@ pub fn bounded_capture_push(mut b: BoundedStreamCapture, data: [u8]) {
         b.truncated = true
         while idx < n {
             let take = std.num.min(n - idx, b.tail_cap - b.tail_pos)
+            b.byte_before_tail = b.tail.view_of()[b.tail_pos + take - 1]
+            b.has_byte_before_tail = true
             let _ = std.slice.copy_from(mut b.tail.slice_mut(b.tail_pos, b.tail_pos + take), data[idx..(idx + take)])
             b.tail_pos = if b.tail_pos + take >= b.tail_cap { 0 } else { b.tail_pos + take }
             idx = idx + take
@@ -5668,26 +5693,204 @@ pub fn bounded_capture_omitted_bytes(b: BoundedStreamCapture) -> u64 {
     if b.total_bytes > kept { b.total_bytes - kept } else { 0u64 }
 }
 
+priv fn pem_marker_line_end(raw: [u8], pos: u64, prefix_len: u64) -> Option<u64> {
+    let n = raw.len()
+    let key_end = "PRIVATE KEY-----"
+    let lim = if pos + 64 < n { pos + 64 } else { n }
+    let line_end = std.bytes.find_byte(raw, pos, lim, 10u8)
+    let search_lim = if line_end < lim { line_end } else { lim }
+    let .Some(pk) = find_subslice_ascii(raw, pos + prefix_len, search_lim, key_end) else {
+        return .None
+    }
+    let after = pk + key_end.len()
+    if after < n && raw[after] == 13u8 { after += 1 }
+    if after < n && raw[after] == 10u8 { after += 1 }
+    .Some(after)
+}
+
+/// Find the start of an unclosed `-----BEGIN ... PRIVATE KEY-----` block in `raw`, if any.
+priv fn find_unclosed_pem_begin(raw: [u8]) -> Option<u64> {
+    let n = raw.len()
+    let pos: u64 = 0
+    let open: Option<u64> = .None
+    while pos < n {
+        let hit = std.bytes.find_byte(raw, pos, n, 45u8)
+        if hit >= n { break }
+        if slice_starts_with_ascii(raw, hit, n, "-----BEGIN ") {
+            if pem_marker_line_end(raw, hit, 11) is .Some(after) {
+                if open.is_none() { open = .Some(hit) }
+                pos = after
+                continue
+            }
+        } else if slice_starts_with_ascii(raw, hit, n, "-----END ") {
+            if pem_marker_line_end(raw, hit, 9) is .Some(after) {
+                open = .None
+                pos = after
+                continue
+            }
+        }
+        pos = hit + 1
+    }
+    open
+}
+
+/// If `raw` contains a `-----END ... PRIVATE KEY-----` line with no preceding
+/// `-----BEGIN ... PRIVATE KEY-----` in `raw`, return the byte offset right after that `END` line.
+priv fn find_unmatched_pem_end(raw: [u8]) -> Option<u64> {
+    let n = raw.len()
+    let pos: u64 = 0
+    while pos < n {
+        let hit = std.bytes.find_byte(raw, pos, n, 45u8)
+        if hit >= n { break }
+        if slice_starts_with_ascii(raw, hit, n, "-----BEGIN ") {
+            if pem_marker_line_end(raw, hit, 11).is_some() {
+                return .None
+            }
+        } else if slice_starts_with_ascii(raw, hit, n, "-----END ") {
+            if pem_marker_line_end(raw, hit, 9) is .Some(after) {
+                return .Some(after)
+            }
+        }
+        pos = hit + 1
+    }
+    .None
+}
+
+priv fn trim_bytes_prefix(move buf: std.bytes.Bytes, keep: u64, reserve_extra: u64) -> std.bytes.Bytes {
+    if keep >= buf.len() {
+        buf.reserve(reserve_extra)
+        return move buf
+    }
+    let out = std.bytes.Bytes.with_capacity(keep + reserve_extra)
+    if keep > 0 {
+        out.push_bytes(buf.view_of()[0..keep])
+    }
+    move out
+}
+
+priv fn push_ring_tail_skip(mut out: std.bytes.Bytes, tview: [u8], split: u64, drop: u64) {
+    let tlen = tview.len()
+    let p1_len = tlen - split
+    if drop < p1_len {
+        out.push_bytes(tview[(split + drop)..tlen])
+        out.push_bytes(tview[0..split])
+    } else {
+        let d2 = drop - p1_len
+        if d2 < split {
+            out.push_bytes(tview[d2..split])
+        }
+    }
+}
+
 /// Join head and tail, reusing the head buffer so a large capture is never held twice.
+/// When truncated on text streams, suppress partial boundary lines and orphaned PEM tails
+/// so secrets split across the omitted region can never escape redaction.
 pub fn bounded_capture_assemble(move b: BoundedStreamCapture) -> Vec<u8> {
     let omitted = bounded_capture_omitted_bytes(b)
-    let BoundedStreamCapture { head, tail, tail_pos, total_bytes, truncated, cap, .. } = move b
-    let out = move head
+    let BoundedStreamCapture {
+        head,
+        tail,
+        tail_pos,
+        total_bytes,
+        truncated,
+        cap,
+        head_next_byte,
+        has_head_next,
+        byte_before_tail,
+        has_byte_before_tail,
+        ..
+    } = move b
     if !truncated {
+        let out = move head
         if !tail.is_empty() {
             out.reserve(tail.len())
             out.push_bytes(tail.view_of())
         }
         return std.bytes.Bytes.into_vec(move out)
     }
-    let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(total_bytes)} bytes total, omitted ${fmt_u64_commas(omitted)} middle bytes (cap: ${fmt_u64_commas(cap)} bytes) ...]\n"
-    out.reserve(notice.len() + tail.len())
-    out.push_str(notice)
-    let tlen = tail.len()
+    let hv = head.view_of()
     let tview = tail.view_of()
+    let tlen = tview.len()
     let split = std.num.min(tail_pos, tlen)
-    out.push_bytes(tview[split..tlen])
-    out.push_bytes(tview[0..split])
+    let is_binary = std.bytes.find_byte(hv, 0, hv.len(), 0u8) < hv.len()
+        || std.bytes.find_byte(tview, 0, tlen, 0u8) < tlen
+    if is_binary {
+        let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(total_bytes)} bytes total, omitted ${fmt_u64_commas(omitted)} middle bytes (cap: ${fmt_u64_commas(cap)} bytes) ...]\n"
+        let out = move head
+        out.reserve(notice.len() + tlen)
+        out.push_str(notice)
+        out.push_bytes(tview[split..tlen])
+        out.push_bytes(tview[0..split])
+        return std.bytes.Bytes.into_vec(move out)
+    }
+
+    // 1. Trim partial trailing line in head when the cut happened mid-line.
+    let orig_head_len = hv.len()
+    let head_keep = orig_head_len
+    let head_clean_end = head_keep == 0
+        || hv[head_keep - 1] == 10u8
+        || (has_head_next && head_next_byte == 10u8)
+    if !head_clean_end {
+        let cut = head_keep
+        while cut > 0 && hv[cut - 1] != 10u8 {
+            cut -= 1
+        }
+        head_keep = cut
+    }
+
+    // 2. Discard partial leading line in tail when the omitted region did not end on `\n`.
+    let tail_starts_clean = has_byte_before_tail && byte_before_tail == 10u8
+    let tail_drop: u64 = 0
+    if !tail_starts_clean && tlen > 0 {
+        let p1_len = tlen - split
+        let nl1 = std.bytes.find_byte(tview, split, tlen, 10u8)
+        if nl1 < tlen {
+            tail_drop = (nl1 - split) + 1
+        } else {
+            let nl2 = std.bytes.find_byte(tview, 0, split, 10u8)
+            if nl2 < split {
+                tail_drop = p1_len + nl2 + 1
+            } else {
+                tail_drop = tlen
+            }
+        }
+    }
+
+    let head_open_pem: Option<u64> = if head_keep > 0 { find_unclosed_pem_begin(hv[0..head_keep]) } else { Option.None }
+    let tail_keep = if tlen > tail_drop { tlen - tail_drop } else { 0u64 }
+    let total_omitted = omitted + (orig_head_len - head_keep) + tail_drop
+    let notice = "\n[... bcomp capture cap reached: drained ${fmt_u64_commas(total_bytes)} bytes total, omitted ${fmt_u64_commas(total_omitted)} middle bytes (cap: ${fmt_u64_commas(cap)} bytes) ...]\n"
+
+    let out = trim_bytes_prefix(move head, head_keep, notice.len() + tail_keep + 64)
+    let notice_start = out.len()
+    out.push_str(notice)
+    let tail_out_start = out.len()
+    if tail_keep > 0 {
+        push_ring_tail_skip(mut out, tview, split, tail_drop)
+    }
+
+    // 3. If tail contains an orphaned `-----END ... PRIVATE KEY-----` without a matching
+    //    `-----BEGIN` in tail, redact everything in tail up through that END line.
+    if tail_keep > 0 {
+        let tail_slice = out.view_of()[tail_out_start..out.len()]
+        if find_unmatched_pem_end(tail_slice) is .Some(pem_end_rel) {
+            let after_pem_start = tail_out_start + pem_end_rel
+            let rebuilt = std.bytes.Bytes.with_capacity(out.len() + 64)
+            if head_open_pem is .Some(bp) {
+                rebuilt.push_bytes(out.view_of()[0..bp])
+                rebuilt.push_str("-----BEGIN PRIVATE KEY-----\n[REDACTED:private_key]\n-----END PRIVATE KEY-----\n")
+                rebuilt.push_bytes(out.view_of()[notice_start..tail_out_start])
+            } else {
+                rebuilt.push_bytes(out.view_of()[0..tail_out_start])
+                rebuilt.push_str("[REDACTED:private_key]\n")
+            }
+            if after_pem_start < out.len() {
+                rebuilt.push_bytes(out.view_of()[after_pem_start..out.len()])
+            }
+            return std.bytes.Bytes.into_vec(move rebuilt)
+        }
+    }
+
     std.bytes.Bytes.into_vec(move out)
 }
 

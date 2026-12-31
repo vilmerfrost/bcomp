@@ -20,6 +20,8 @@ enum RunnerKind {
     Jest,
     Vitest,
     Shell,
+    Compiler,
+    Blood,
 }
 
 struct FailureScan {
@@ -269,6 +271,16 @@ priv fn js_exact_test_pattern(title: str, is_jest: bool) -> str {
 }
 
 fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
+    if runner is .Compiler {
+        if !script.is_empty() && !script.starts_with("-") { return "bash ${shell_arg(script)}" }
+        return ""
+    }
+    if runner is .Blood {
+        if name.starts_with("blood failure:") || name.starts_with("blood trap:") {
+            return "blood test"
+        }
+        return "blood test ${shell_arg(name)}"
+    }
     if runner is .Unittest {
         let target = unittest_target_from_body(name)
         if !target.is_empty() {
@@ -304,7 +316,7 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
             " -t ${shell_arg(js_exact_test_pattern(title, runner is .Jest))}"
         }
         return if runner is .Jest {
-            "jest ${shell_arg(file)}$target"
+            "jest --runTestsByPath ${shell_arg(file)}$target"
         } else {
             "vitest run ${shell_arg(file)}$target"
         }
@@ -1036,6 +1048,90 @@ fn is_numeric_verdict(t: str) -> bool {
     false
 }
 
+priv fn is_compiler_loc(loc: str) -> bool {
+    if loc.is_empty() || loc.contains("://") { return false }
+    let first = loc.byte(0)
+    if first == 45u8 || first == 91u8 || first == 40u8 || first == 123u8 { return false }
+    for i in 0u64..loc.len() {
+        let b = loc.byte(i)
+        if is_ascii_space(b) || b == 34u8 || b == 39u8 { return false }
+    }
+    let end = loc.len()
+    let p = end
+    while p > 0 && is_ascii_digit(loc.byte(p - 1)) { p -= 1 }
+    if p == end || p == 0 || loc.byte(p - 1) != 58u8 { return false }
+    let file_end = p - 1
+    let q = file_end
+    while q > 0 && is_ascii_digit(loc.byte(q - 1)) { q -= 1 }
+    if q < file_end && q > 0 && loc.byte(q - 1) == 58u8 {
+        file_end = q - 1
+    }
+    if file_end == 0 { return false }
+    let file = loc[0..file_end]
+    file.contains(".") || file.contains("/")
+}
+
+priv fn parse_compiler_error_diag(t: str) -> Option<(str, str)> {
+    let best_sep: Option<u64> = .None
+    for needle in [": error: ", ": fatal error: "] {
+        if (try t.find(needle)) is .Ok(pos) {
+            if !(best_sep is .Some(prev) && prev <= pos) {
+                best_sep = .Some(pos)
+            }
+        }
+    }
+    let .Some(sep) = best_sep else { return .None }
+    let loc = t[0..sep]
+    if !is_compiler_loc(loc) { return .None }
+    let msg = t[(sep + 2)..t.len()].trim()
+    if msg.is_empty() { return .None }
+    .Some((loc.clone(), msg))
+}
+
+priv fn is_compiler_summary_line(t: str) -> bool {
+    !t.is_empty() && is_ascii_digit(t.byte(0))
+        && (t.ends_with(" error generated.") || t.ends_with(" errors generated."))
+}
+
+priv fn parse_blood_failure_line(t: str) -> Option<(str, str, str)> {
+    let bf_pos = if t.starts_with("blood failure:") {
+        0u64
+    } else if t.starts_with("fail ") {
+        let .Ok(p) = (try t.find("blood failure:")) else { return .None }
+        p
+    } else {
+        return .None
+    }
+    let assertion = t[bf_pos..t.len()].trim()
+    let body = assertion[14..assertion.len()].trim()
+    let frame = ""
+    let name = assertion.clone()
+    let core = body.clone()
+    if core.ends_with(")") {
+        if (try core.find(" (")) is .Ok(lp) {
+            let cand = core[(lp + 2)..(core.len() - 1)].trim()
+            if has_file_line_location(cand) {
+                frame = cand
+                core = core[0..lp].trim()
+            }
+        }
+    }
+    if (try core.find(" in ")) is .Ok(in_pos) {
+        let target = core[(in_pos + 4)..core.len()].trim()
+        if !target.is_empty() {
+            let stripped = if (try target.find(":")) is .Ok(colon) && colon + 1 < target.len() {
+                target[(colon + 1)..target.len()].trim()
+            } else {
+                target
+            }
+            if !stripped.is_empty() {
+                name = stripped
+            }
+        }
+    }
+    .Some((name, assertion, frame))
+}
+
 fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
     let (job, _, payload) = ci_payload(line)
     if job != scan.job {
@@ -1079,9 +1175,20 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         || t.starts_with("Snapshots:") || t.starts_with("Time:") || t.starts_with("Ran all test suites")
         || t.starts_with("FAILED (")
         || t.starts_with("test result:") || t.starts_with("tests: pass=")
+        || t.starts_with("listed=") || t.starts_with("ok listed=")
+        || is_compiler_summary_line(t)
         || is_numeric_verdict(t)
         || t.starts_with("⎯") || t.starts_with("===") {
         scan.current = .None
+        return
+    }
+    if t.starts_with("rerun: ") {
+        if scan.current is .Some(ci) && scan.row_runner[ci] is .Blood {
+            let cmd = t[7..t.len()].trim()
+            if !cmd.is_empty() { scan.rows[ci].rerun = cmd }
+            if scan.capture { scan.ranges[ci] = (scan.ranges[ci].0, end) }
+            scan.current = .None
+        }
         return
     }
     if (try t.find("bash ")) is .Ok(at) {
@@ -1153,6 +1260,8 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         }
         let row_runner = if t.starts_with("FAIL ") && name.contains(" > ") {
             RunnerKind.Vitest
+        } else if t.starts_with("LIVE-FAIL ") && (t.contains("blood") || t.contains(".blood")) {
+            RunnerKind.Blood
         } else {
             RunnerKind.Unknown
         }
@@ -1214,9 +1323,37 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         start_test(mut scan, name, t, start, end, row_runner)
         return
     }
+    if parse_blood_failure_line(t) is .Some((bname, bassert, bframe)) {
+        let attach_live = t.starts_with("blood failure:") && !t.contains(" in ")
+            && scan.current is .Some(ci) && (scan.row_runner[ci] is .Blood || scan.rows[ci].name.contains("blood"))
+        if !attach_live {
+            finish_suite(mut scan)
+            scan.suite = ""
+            start_failure(mut scan, bname, start, end, .Blood)
+            if scan.current is .Some(ci) {
+                if scan.rows[ci].assertion.is_empty() { scan.rows[ci].assertion = bassert }
+                if !bframe.is_empty() && scan.rows[ci].frame.is_empty() { scan.rows[ci].frame = bframe }
+            }
+            return
+        }
+    }
+    let in_structured_test = scan.current is .Some(ci)
+        && (scan.row_runner[ci] is .Pytest || scan.row_runner[ci] is .Unittest
+            || scan.row_runner[ci] is .Jest || scan.row_runner[ci] is .Vitest)
+    if !in_structured_test && parse_compiler_error_diag(t) is .Some((cloc, cmsg)) {
+        finish_suite(mut scan)
+        scan.suite = ""
+        start_failure(mut scan, t.clone(), start, end, .Compiler)
+        if scan.current is .Some(ci) {
+            if scan.rows[ci].assertion.is_empty() { scan.rows[ci].assertion = cmsg }
+            if scan.rows[ci].frame.is_empty() { scan.rows[ci].frame = cloc }
+        }
+        return
+    }
     let assertion = t.starts_with("E ") || fold_at(t, 0, "assert ") || t.contains("AssertionError")
         || t.contains("TestingLibraryElementError") || t.starts_with("Unable to find ")
         || t.starts_with("Error:") || t.starts_with("error:") || t.starts_with("TypeError:")
+        || t.starts_with("blood failure:") || t.starts_with("blood trap:")
         || is_exception_assertion_line(t)
         || fold_at(t, 0, "assertion failed") || t.starts_with("ERROR:") || t.starts_with("expect(")
     if scan.pending_suite.is_some() && (assertion || diff_row(t) || project_frame(t)) { finish_suite(mut scan) }

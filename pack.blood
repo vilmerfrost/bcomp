@@ -7,7 +7,7 @@ pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
 pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
 pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
 pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
-pub const PACK_CACHE_VERSION: u32 = 9u32
+pub const PACK_CACHE_VERSION: u32 = 10u32
 
 pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB
@@ -47,6 +47,7 @@ pub struct IndexedFile {
     pub rel_path: str,
     pub lang: u8,
     pub mtime_ns: i64,
+    pub ctime_ns: i64 = 0,
     pub size_bytes: u64,
     pub line_count: u64,
     pub content_hash: u64,
@@ -71,6 +72,7 @@ pub struct CommitSummary {
 priv struct DirStamp {
     rel_dir: str,
     mtime_ns: i64,
+    ctime_ns: i64 = 0,
 }
 
 priv struct RepoCache {
@@ -1841,7 +1843,7 @@ pub fn extract_bicep_outline(text: str) -> (Vec<SymbolOutline>, Vec<str>) {
     (move symbols, move imports)
 }
 
-priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u64, raw: [u8]) -> IndexedFile {
+priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, ctime_ns: i64, size_bytes: u64, raw: [u8]) -> IndexedFile {
     let content_hash = std.hash.xxh64(raw, 0x243f6a8885a308d3u64)
     let line_count = count_lines_fast(raw)
     let text = std.text.from_utf8_lossy(raw)
@@ -1886,6 +1888,7 @@ priv fn parse_indexed_file(rel_path: str, lang: u8, mtime_ns: i64, size_bytes: u
         rel_path: rel_path.clone(),
         lang: lang,
         mtime_ns: mtime_ns,
+        ctime_ns: ctime_ns,
         size_bytes: size_bytes,
         line_count: line_count,
         content_hash: content_hash,
@@ -2061,7 +2064,9 @@ priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs
         let .Some(rel_dir) = read_len_str(data, mut pos) else { return .None }
         let .Some(mt_u) = read_u64_le(data, pos) else { return .None }
         pos = pos + 8
-        dirs.push(DirStamp { rel_dir: move rel_dir, mtime_ns: mt_u.to_i64() })
+        let .Some(ct_u) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        dirs.push(DirStamp { rel_dir: move rel_dir, mtime_ns: mt_u.to_i64(), ctime_ns: ct_u.to_i64() })
     }
 
     // Files (compact headers only — symbols/imports live in .det and are pread lazily!)
@@ -2076,6 +2081,8 @@ priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs
         let is_test = data[pos + 1] != 0u8
         pos = pos + 2
         let .Some(mt_u) = read_u64_le(data, pos) else { return .None }
+        pos = pos + 8
+        let .Some(ct_u) = read_u64_le(data, pos) else { return .None }
         pos = pos + 8
         let .Some(size_bytes) = read_u64_le(data, pos) else { return .None }
         pos = pos + 8
@@ -2094,6 +2101,7 @@ priv fn load_repo_cache(idx_path: str, det_path: str) -> Option<RepoCache> needs
             rel_path: move rel_path,
             lang: lang,
             mtime_ns: mt_u.to_i64(),
+            ctime_ns: ct_u.to_i64(),
             size_bytes: size_bytes,
             line_count: line_count,
             content_hash: content_hash,
@@ -2220,6 +2228,7 @@ priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob
     for i in 0..cache.dirs.len() {
         push_len_str(mut b, cache.dirs[i].rel_dir)
         b.push_u64_le(cache.dirs[i].mtime_ns.to_u64())
+        b.push_u64_le(cache.dirs[i].ctime_ns.to_u64())
     }
 
     b.push_u32_le(cache.files.len().to_u32())
@@ -2229,6 +2238,7 @@ priv fn save_repo_cache(idx_path: str, det_path: str, cache: RepoCache, old_blob
         b.push_byte(f.lang)
         b.push_byte(if f.is_test { 1u8 } else { 0u8 })
         b.push_u64_le(f.mtime_ns.to_u64())
+        b.push_u64_le(f.ctime_ns.to_u64())
         b.push_u64_le(f.size_bytes)
         b.push_u64_le(f.line_count)
         b.push_u64_le(f.content_hash)
@@ -2476,6 +2486,7 @@ priv fn walk_repo_dirs(
     dirs_out.push(DirStamp {
         rel_dir: rel_dir.clone(),
         mtime_ns: dir_st.modified.ns,
+        ctime_ns: dir_st.changed.ns,
     })
 
     let prev_rule_len = rules.len()
@@ -2540,7 +2551,7 @@ priv fn dirs_unchanged(repo_root: str, dirs: Vec<DirStamp>) -> bool needs { std.
         let .Some(st) = st_opt else {
             return false
         }
-        if !(st.kind is .Dir) || st.modified.ns != d.mtime_ns {
+        if !(st.kind is .Dir) || st.modified.ns != d.mtime_ns || st.changed.ns != d.ctime_ns {
             return false
         }
     }
@@ -2554,7 +2565,7 @@ priv fn index_one_file(repo_root: str, rel_path: str, lang: u8) -> Option<Indexe
         if st.len > MAX_INDEXABLE_FILE_BYTES { return .None }
         let raw = std.sys.Fs.read(abs)?
         if is_binary_bytes(raw.view_of()) { return .None }
-        .Some(parse_indexed_file(rel_path, lang, st.modified.ns, st.len, raw.view_of()))
+        .Some(parse_indexed_file(rel_path, lang, st.modified.ns, st.changed.ns, st.len, raw.view_of()))
     } catch {
         std.sys.IoError { .. } => .None
     }
@@ -2607,7 +2618,10 @@ priv fn load_or_refresh_repo_index(
                         has_deletes = true
                         continue
                     }
-                    if st.modified.ns == cache.files[i].mtime_ns && st.len == cache.files[i].size_bytes {
+                    if st.modified.ns == cache.files[i].mtime_ns
+                        && st.changed.ns == cache.files[i].ctime_ns
+                        && st.len == cache.files[i].size_bytes
+                    {
                         continue
                     }
                     files_dirty = true
@@ -2624,6 +2638,7 @@ priv fn load_or_refresh_repo_index(
                                         cache.files[i].rel_path,
                                         cache.files[i].lang,
                                         st.modified.ns,
+                                        st.changed.ns,
                                         st.len,
                                         raw.view_of(),
                                     )
@@ -2723,7 +2738,7 @@ priv fn load_or_refresh_repo_index(
                 match prev_by_path.lookup(rel_path) {
                     .Some(prev_idx) => {
                         let pf = cache.files[prev_idx]
-                        if pf.mtime_ns == st.modified.ns && pf.size_bytes == st.len {
+                        if pf.mtime_ns == st.modified.ns && pf.ctime_ns == st.changed.ns && pf.size_bytes == st.len {
                             new_files.push(pf.clone())
                             reused = true
                         }
@@ -2739,7 +2754,7 @@ priv fn load_or_refresh_repo_index(
                     if is_binary_bytes(raw.view_of()) {
                         continue
                     }
-                    new_files.push(parse_indexed_file(rel_path, lang, st.modified.ns, st.len, raw.view_of()))
+                    new_files.push(parse_indexed_file(rel_path, lang, st.modified.ns, st.changed.ns, st.len, raw.view_of()))
                     reparsed = reparsed + 1
                 }
             }
@@ -4215,15 +4230,15 @@ pub fn format_json_result(res: PackResult) -> str {
 }
 
 test "pack rewards distinct exact stem tokens across separators" {
-    let feature = parse_indexed_file("e2b_delta_sync.py", LANG_PYTHON, 0, 0, [])
-    let rules = parse_indexed_file("rules.blood", LANG_BLOOD, 0, 0, std.bytes.of_str("namespace rules\npub fn e2b_delta_sync_fallback() {}\n"))
+    let feature = parse_indexed_file("e2b_delta_sync.py", LANG_PYTHON, 0, 0, 0, [])
+    let rules = parse_indexed_file("rules.blood", LANG_BLOOD, 0, 0, 0, std.bytes.of_str("namespace rules\npub fn e2b_delta_sync_fallback() {}\n"))
     let files: Vec<IndexedFile> = [rules, feature]
     let hits = rank_files_bm25(files, tokenize_query("fix E2B delta sync fallback"), [], false, false)
     assert hits.len() == 2 && hits[0].idx == 1
     let repeated = rank_files_bm25(files, tokenize_query("delta delta"), [], false, false)
     let single = rank_files_bm25(files, tokenize_query("delta"), [], false, false)
     assert repeated[0].score == single[0].score
-    let mixed = parse_indexed_file("pkg/alphaBeta-gamma.delta.py", LANG_PYTHON, 0, 0, [])
+    let mixed = parse_indexed_file("pkg/alphaBeta-gamma.delta.py", LANG_PYTHON, 0, 0, 0, [])
     for term in ["alpha", "beta", "gamma", "delta"] {
         let (_, _, exact) = file_raw_tf_for_term(mixed, term)
         assert exact

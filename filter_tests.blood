@@ -735,10 +735,10 @@ test "bounded_stream_capture_head_tail_window_and_omitted_count" {
     let small_out = std.text.from_utf8_lossy(bounded_capture_assemble(move cap).view_of())
     assert(small_out == "hello world")
 
-    // Overflow past 100B cap (50B head + 50B rolling tail)
+    // Overflow past 100B cap (50B head + 50B rolling tail) on clean line boundaries
     let big = bounded_capture_new(100)
     let b = std.bytes.Bytes.new()
-    b.push_str("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ__")
+    b.push_str("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_\n")
     for i in 0..30 {
         b.push_str("middle_chunk_")
         b.push_u64(i)
@@ -760,7 +760,7 @@ test "bounded_stream_capture_head_tail_window_and_omitted_count" {
     assert(big.tail.len() == 50)
     assert(bounded_capture_omitted_bytes(big) == raw.len() - 100)
     let assembled = std.text.from_utf8_lossy(bounded_capture_assemble(move big).view_of())
-    assert(assembled.contains("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ__"))
+    assert(assembled.contains("HEAD_START_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ_\n"))
     assert(assembled.contains("__TAIL_END_0123456789_ZYXWVUTSRQPONMLKJIHGFEDCBA!!"))
     assert(assembled.contains("bcomp capture cap reached"))
 }
@@ -2205,7 +2205,7 @@ test "jest failures emit jest reruns while vitest controls preserve vitest rerun
         assert rep1.failures.len() == 1
         assert rep1.failures[0].name == "a.test.js > saves"
         assert rep1.failures[0].assertion == "Error: lost"
-        assert rep1.failures[0].rerun == "jest a.test.js -t '^saves$'"
+        assert rep1.failures[0].rerun == "jest --runTestsByPath a.test.js -t '^saves$'"
         assert !rep1.failures[0].rerun.contains("vitest")
 
         // 2. Jest nested describe (`● Cart › calculates discount`) + suite-level crash
@@ -2213,8 +2213,8 @@ test "jest failures emit jest reruns while vitest controls preserve vitest rerun
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_nested).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 2
-        assert rep2.failures[0].rerun == "jest cart.test.js -t '^Cart calculates discount$'"
-        assert rep2.failures[1].rerun == "jest broken.test.js"
+        assert rep2.failures[0].rerun == "jest --runTestsByPath cart.test.js -t '^Cart calculates discount$'"
+        assert rep2.failures[1].rerun == "jest --runTestsByPath broken.test.js"
 
         // 3. Vitest control still emits `vitest run`
         let vitest_log = " FAIL  a.test.ts > saves\nAssertionError: lost\n ❯ src/a.ts:10:3\n Test Files  1 failed (1)\n Tests  1 failed (1)\n"
@@ -2307,7 +2307,7 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(seq).view_of(), true, d1) ?? "")?
         assert rep1.failures.len() == 2
         assert rep1.failures[0].name == "a.test.js > saves"
-        assert rep1.failures[0].rerun == "jest a.test.js -t '^saves$'"
+        assert rep1.failures[0].rerun == "jest --runTestsByPath a.test.js -t '^saves$'"
         assert rep1.failures[1].name == "b.test.ts"
         assert rep1.failures[1].rerun == "vitest run b.test.ts"
 
@@ -2316,7 +2316,7 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(no_boundary).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 2
-        assert rep2.failures[0].rerun == "jest a.test.js -t '^saves$'"
+        assert rep2.failures[0].rerun == "jest --runTestsByPath a.test.js -t '^saves$'"
         assert rep2.failures[1].rerun == "vitest run b.test.ts"
 
         // 3. `.py` inside Jest or Vitest test titles never switches rerun to `btest pytest`
@@ -2324,7 +2324,7 @@ test "jest suite state resets before subsequent vitest suite and .py in jest or 
         let d3 = tmp.join("d3")?
         let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(py_titles).view_of(), true, d3) ?? "")?
         assert rep3.failures.len() == 2
-        assert rep3.failures[0].rerun == "jest a.test.js -t '^loads foo\\.py$'"
+        assert rep3.failures[0].rerun == "jest --runTestsByPath a.test.js -t '^loads foo\\.py$'"
         assert !rep3.failures[0].rerun.contains("pytest")
         assert rep3.failures[1].rerun == "vitest run b.test.ts -t '^ ?loads bar\\.py$'"
         assert !rep3.failures[1].rerun.contains("pytest")
@@ -2368,7 +2368,7 @@ test "vitest rerun preserves > separators and rejects suite tree headings as fra
         let d2 = tmp.join("d2")?
         let rep_j = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d2) ?? "")?
         assert rep_j.failures.len() == 1
-        assert rep_j.failures[0].rerun == "jest cart.test.js -t '^Cart Desktop renders$'"
+        assert rep_j.failures[0].rerun == "jest --runTestsByPath cart.test.js -t '^Cart Desktop renders$'"
     }
 }
 
@@ -2499,7 +2499,7 @@ test "vitest and jest reruns regex-escape metacharacters while keeping plain tit
         let d2 = tmp.join("d2")?
         let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d2) ?? "")?
         assert rep2.failures.len() == 1
-        assert rep2.failures[0].rerun == "jest price.test.js -t '^Cart total \\(\\$5 \\+ tax\\? \\[US\\|EU\\] \\{v1\\}\\)$'"
+        assert rep2.failures[0].rerun == "jest --runTestsByPath price.test.js -t '^Cart total \\(\\$5 \\+ tax\\? \\[US\\|EU\\] \\{v1\\}\\)$'"
     }
 }
 
@@ -2848,9 +2848,9 @@ test "vitest and jest reruns anchor exact test titles without prefix-matching si
         let d_j = tmp.join("j")?
         let rj = std.json.decode<CiReport>(ci_report(std.bytes.of_str(jest_log).view_of(), true, d_j) ?? "")?
         assert rj.failures.len() == 3
-        assert rj.failures[0].rerun == "jest ./order.test.js -t '^basket total$'"
-        assert rj.failures[1].rerun == "jest ./order.test.js -t '^basket total with tax$'"
-        assert rj.failures[2].rerun == "jest ./order.test.js -t '^total$'"
+        assert rj.failures[0].rerun == "jest --runTestsByPath ./order.test.js -t '^basket total$'"
+        assert rj.failures[1].rerun == "jest --runTestsByPath ./order.test.js -t '^basket total with tax$'"
+        assert rj.failures[2].rerun == "jest --runTestsByPath ./order.test.js -t '^total$'"
     }
 }
 
@@ -3023,5 +3023,121 @@ test "run --save-raw-dir saves tiny, empty, and json runs as latest while skippi
         assert r_bin_err.exit_code == 0 && r_bin_err.bypassed && r_bin_err.raw_path.is_empty()
         assert r_bin_err.stderr == [88u8, 0u8, 89u8, 255u8]
         assert read_raw_capture("latest", bin_dir, true).is_none()
+    }
+}
+
+test "truncated captures suppress partial boundary lines and orphaned PEM tails without leaking split secrets" {
+    // 1. Mid-line tail split (`token` dropped into omitted middle, `=0123...MARKER` in tail)
+    let c1 = bounded_capture_new(64)
+    let s1 = "${"0".repeat(60)}\ntoken=012345678901234567890123MARKER\n"
+    bounded_capture_push(mut c1, std.bytes.of_str(s1).view_of())
+    let a1 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c1).view_of()).view_of())
+    assert !a1.contains("MARKER") && !a1.contains("012345678901234567890123")
+
+    // 2. Clean newline boundary before tail keeps the full `token=...` line intact and redacts it
+    let tail_line = "token=012345678901234567890123MARKER\n"
+    let c2 = bounded_capture_new(tail_line.len() * 2)
+    let s2 = "ok_head\n${"x".repeat(120)}\n$tail_line"
+    bounded_capture_push(mut c2, std.bytes.of_str(s2).view_of())
+    let a2 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c2).view_of()).view_of())
+    assert a2.contains("ok_head\n")
+    assert a2.contains("token=[REDACTED]\n")
+    assert !a2.contains("MARKER")
+
+    // 3. Mid-line cut in head drops partial URL credential fragment before `@`
+    let c3 = bounded_capture_new(64)
+    let s3 = "https://admin:HEAD_SECRET_999@db.example.test/app\n${"y".repeat(120)}\nclean_tail\n"
+    bounded_capture_push(mut c3, std.bytes.of_str(s3).view_of())
+    let a3 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c3).view_of()).view_of())
+    assert !a3.contains("HEAD_SECRET_999")
+    assert a3.contains("clean_tail\n")
+
+    // 4. Orphaned PEM tail (`-----BEGIN PRIVATE KEY-----` in omitted middle, `-----END PRIVATE KEY-----` in tail)
+    let c4 = bounded_capture_new(256)
+    let s4 = "head_ok\n${"z".repeat(200)}\n-----BEGIN RSA PRIVATE KEY-----\n${"A".repeat(120)}\nPEM_TAIL_SECRET_MARKER\n-----END RSA PRIVATE KEY-----\nafter_pem_ok\n"
+    bounded_capture_push(mut c4, std.bytes.of_str(s4).view_of())
+    let a4 = std.text.from_utf8_lossy(redact_secrets(bounded_capture_assemble(move c4).view_of()).view_of())
+    assert a4.contains("head_ok\n")
+    assert a4.contains("[REDACTED:private_key]")
+    assert a4.contains("after_pem_ok\n")
+    assert !a4.contains("PEM_TAIL_SECRET_MARKER")
+
+    // 5. Live `run_wrapped_command_captured` with `--max-capture-bytes 64` on stdout AND stderr + saved `raw latest`
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs11-trunc-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let out_dir = tmp.join("out_caps")?
+        let r_out = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: out_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '%060d\\ntoken=012345678901234567890123MARKER\\n' 0"],
+            max_capture_bytes: 64,
+            pulse_secs: 0,
+        }, false)
+        let out_txt = std.text.from_utf8_lossy(r_out.stdout.view_of())
+        let out_raw = std.text.from_utf8_lossy((read_raw_capture("latest", out_dir, true) ?? []).view_of())
+        assert r_out.exit_code == 0 && !out_txt.contains("MARKER") && !out_raw.contains("MARKER") && !out_raw.is_empty()
+
+        let err_dir = tmp.join("err_caps")?
+        let r_err = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: err_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '%060d\\ntoken=012345678901234567890123MARKER\\n' 0 >&2"],
+            max_capture_bytes: 64,
+            pulse_secs: 0,
+        }, false)
+        let err_txt = std.text.from_utf8_lossy(r_err.stderr.view_of())
+        let err_raw = std.text.from_utf8_lossy((read_raw_capture("latest", err_dir, true) ?? []).view_of())
+        assert r_err.exit_code == 0 && !err_txt.contains("MARKER") && !err_raw.contains("MARKER") && !err_raw.is_empty()
+    }
+}
+
+test "jest runTestsByPath handles bracketed paths and ci indexes compiler errors and blood failures" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-cs11-ci-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Jest bracketed path uses `--runTestsByPath`
+        let j_log = " FAIL src/[id]/cart.test.js\n  ● cart › tax\n    Expected: 2\n    Received: 1\nTest Suites: 1 failed, 1 total\n"
+        let d_j = tmp.join("j")?
+        let rj = std.json.decode<CiReport>(ci_report(std.bytes.of_str(j_log).view_of(), true, d_j) ?? "")?
+        assert rj.failures.len() == 1
+        assert rj.failures[0].rerun == "jest --runTestsByPath 'src/[id]/cart.test.js' -t '^cart tax$'"
+
+        // 2. C/Clang compiler errors (`file:line:col: error:`, `file:line: error:`, `fatal error:`)
+        let c_log = "src/main.c:42:13: error: use of undeclared identifier 'foo'\n   42 |   return foo;\n      |          ^~~\nsrc/util.c:18: error: expected ';' before '}' token\n   18 |   int x = 1\n      |            ^\nsrc/inc.c:1:10: fatal error: 'missing.h' file not found\n    1 | #include \"missing.h\"\n      |          ^~~~~~~~~~~\n3 errors generated.\n"
+        let d_c = tmp.join("c")?
+        let rc = std.json.decode<CiReport>(ci_report(std.bytes.of_str(c_log).view_of(), true, d_c) ?? "")?
+        assert rc.failures.len() == 3
+        assert rc.failures[0].id == "F1" && rc.failures[0].frame == "src/main.c:42:13" && rc.failures[0].assertion == "error: use of undeclared identifier 'foo'" && rc.failures[0].rerun.is_empty()
+        assert rc.failures[1].id == "F2" && rc.failures[1].frame == "src/util.c:18" && rc.failures[1].assertion == "error: expected ';' before '}' token" && rc.failures[1].rerun.is_empty()
+        assert rc.failures[2].id == "F3" && rc.failures[2].frame == "src/inc.c:1:10" && rc.failures[2].assertion == "fatal error: 'missing.h' file not found" && rc.failures[2].rerun.is_empty()
+        let ec1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_c, true) ?? []).view_of())
+        let ec2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d_c, true) ?? []).view_of())
+        let ec3 = std.text.from_utf8_lossy((expand_failure_opts("F3", "", d_c, true) ?? []).view_of())
+        assert ec1.contains("undeclared identifier 'foo'") && ec1.contains("return foo;") && !ec1.contains("src/util.c")
+        assert ec2.contains("expected ';'") && ec2.contains("int x = 1") && !ec2.contains("missing.h")
+        assert ec3.contains("missing.h") && !ec3.contains("3 errors generated.")
+
+        // 3. Blood test failures (both `blood test` formatted and bare `blood failure:`)
+        let b_log = "query-v2 test scope=workspace\ndemo.boom one (depth 0, Direct) native\n  fail cases=1: blood failure: assert failed in demo:demo.boom one (demo.blood:2)\n\n  rerun: blood test 'demo.boom one' --engine native\ndemo.boom two (depth 0, Direct) native\n  fail cases=1: blood failure: assert failed in demo:demo.boom two (demo.blood:3)\n1 != 2\n\n  rerun: blood test 'demo.boom two' --engine native\nlisted=0 picked=2 executed=2 passed=0 failed=2 skipped=0 refused=0\n"
+        let d_b = tmp.join("b")?
+        let rb = std.json.decode<CiReport>(ci_report(std.bytes.of_str(b_log).view_of(), true, d_b) ?? "")?
+        assert rb.failures.len() == 2
+        assert rb.failures[0].id == "F1" && rb.failures[0].name == "demo.boom one" && rb.failures[0].frame == "demo.blood:2"
+        assert rb.failures[0].assertion.contains("blood failure: assert failed")
+        assert rb.failures[0].rerun == "blood test 'demo.boom one' --engine native"
+        assert rb.failures[1].id == "F2" && rb.failures[1].name == "demo.boom two" && rb.failures[1].frame == "demo.blood:3"
+        assert rb.failures[1].rerun == "blood test 'demo.boom two' --engine native"
+        let eb1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d_b, true) ?? []).view_of())
+        let eb2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d_b, true) ?? []).view_of())
+        assert eb1.contains("demo.boom one") && !eb1.contains("demo.boom two")
+        assert eb2.contains("demo.boom two") && eb2.contains("1 != 2") && !eb2.contains("listed=0")
+
+        let b_bare = "blood failure: assert failed\n"
+        let d_b2 = tmp.join("b2")?
+        let rb2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(b_bare).view_of(), true, d_b2) ?? "")?
+        assert rb2.failures.len() == 1 && rb2.failures[0].id == "F1" && rb2.failures[0].rerun == "blood test"
     }
 }
