@@ -835,6 +835,103 @@ priv fn check_cold_stress_3_regressions(work: str, mut bad: Vec<str>)
     }
 }
 
+priv fn check_qa6_yaml_env_and_64k_regressions(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let s1 = "MOCKGREEN123"
+    let trail = "secret123"
+
+    // 1. Inline-start YAML multiline continuation + bare $ENV_VAR / ${ENV_VAR} placeholders
+    let inline_in = "password: first\n  $s1\n"
+    let inline_want = "password: [REDACTED]\n  [REDACTED]\n"
+    let env_in = "password: $$ENV_VAR\ntoken: $${ENV_VAR}\n"
+    let dirty_in = "password: $$ENV_VAR $trail\nsecret: prefix$$ENV_VAR\n"
+    let dirty_want = "password: [REDACTED]\nsecret: [REDACTED]\n"
+
+    let f_in = bcomp.filter.filter_bytes(inline_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let f_env = bcomp.filter.filter_bytes(env_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let f_dirty = bcomp.filter.filter_bytes(dirty_in, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    if std.text.from_utf8_lossy(f_in.output.view_of()) != inline_want || bcomp.pack.redact_pack_text(inline_in) != inline_want {
+        bad.push("qa6 inline yaml multiline")
+    }
+    if std.text.from_utf8_lossy(f_env.output.view_of()) != env_in || bcomp.pack.redact_pack_text(env_in) != env_in {
+        bad.push("qa6 env var placeholder preservation")
+    }
+    if std.text.from_utf8_lossy(f_dirty.output.view_of()) != dirty_want || bcomp.pack.redact_pack_text(dirty_in) != dirty_want {
+        bad.push("qa6 dirty env var redaction")
+    }
+
+    // 2. 64 KiB (> 16 KiB) multiline quoted scalar across filter, run, 0600 log, raw, expand, and pack
+    let pad_buf = std.bytes.Bytes.with_capacity(65600)
+    for _ in 0u64..65536u64 { pad_buf.push_byte(120u8) }
+    let pad64k = pad_buf.to_str() ?? ""
+    let q64k = "password:\n  \"first\n  ${pad64k}${s1}\"\n"
+    let q64k_want = "password:\n  \"[REDACTED]\"\n"
+    let f_q64 = bcomp.filter.filter_bytes(q64k, bcomp.filter.FilterOptions { boundary: .ToolResult, save_raw: false })
+    let f_q64_out = std.text.from_utf8_lossy(f_q64.output.view_of())
+    if !f_q64_out.contains(q64k_want) || f_q64_out.contains(s1) || bcomp.pack.redact_pack_text(q64k) != q64k_want {
+        bad.push("qa6 64k multiline quoted scalar")
+    }
+
+    let raw_dir = std.path.join(work, "qa6_raw")
+    let suite = "PASS ok\nPASS ok\nFAIL  a.test.js > qa6_all\nAssertionError: leaked\n    password: first\n      $s1\n    password:\n      \"first\n      ${pad64k}${s1}\"\n    password: $$ENV_VAR\n    token: $${ENV_VAR}\n"
+    let suite_file = std.path.join(work, "qa6_suite.log")
+    if (try std.sys.write_text(suite_file, suite)) is .Err(_) {
+        bad.push("qa6 write suite_file failed")
+        return
+    }
+    let cap = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/cat",
+        args: [suite_file],
+        save_raw_dir: raw_dir.clone(),
+        pulse_secs: 0,
+    }, false)
+    let rout = std.text.from_utf8_lossy(cap.stdout.view_of())
+    let rdisk = if cap.raw_path.is_empty() { "" } else { std.sys.Fs.read_text(cap.raw_path) ?? "" }
+    let rraw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture(cap.raw_path, raw_dir, true) ?? []).view_of())
+    let rexp = std.text.from_utf8_lossy((bcomp.filter.expand_failure("F1", cap.raw_path) ?? []).view_of())
+    if cap.raw_path.is_empty() { bad.push("qa6 empty raw_path") }
+    if rout.contains(s1) || rdisk.contains(s1) || rraw.contains(s1) || rexp.contains(s1) {
+        bad.push("qa6 leaked secret in run/0600/raw/expand")
+    }
+    if !rexp.contains("    password: $$ENV_VAR\n    token: $${ENV_VAR}\n") {
+        bad.push("qa6 expand missing env vars")
+    }
+    if !rexp.contains("    password: [REDACTED]\n      [REDACTED]\n") {
+        bad.push("qa6 expand missing inline ml")
+    }
+    if !rexp.contains("    password:\n      \"[REDACTED]\"\n") {
+        bad.push("qa6 expand missing 64k quoted")
+    }
+
+    // 3. Live CLI checks for all 3 exact Astra repros
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let cli_cases: Vec<(str, str, str)> = [
+            ("qa6 inline filter", "printf 'password: first\\n  MOCKGREEN123\\n' | \"$$1\" filter --boundary tool-result", inline_want.clone()),
+            ("qa6 inline run", "printf 'password: first\\n  MOCKGREEN123\\n' | \"$$1\" run -- cat", inline_want.clone()),
+            ("qa6 env filter", "printf 'password: $$ENV_VAR\\n' | \"$$1\" filter --boundary tool-result", "password: $$ENV_VAR\n"),
+            ("qa6 env braced filter", "printf 'password: $${ENV_VAR}\\n' | \"$$1\" filter --boundary tool-result", "password: $${ENV_VAR}\n"),
+            ("qa6 env dirty filter", "printf 'password: $$ENV_VAR secret123\\n' | \"$$1\" filter --boundary tool-result", "password: [REDACTED]\n"),
+            ("qa6 env prefix filter", "printf 'password: prefix$$ENV_VAR\\n' | \"$$1\" filter --boundary tool-result", "password: [REDACTED]\n"),
+        ]
+        for (label, script, want) in cli_cases {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script.clone(), "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout != want || po.stdout.contains(s1) || po.stdout.contains(trail) {
+                    bad.push("cli $label: code=$code out='${po.stdout}'")
+                }
+            } else {
+                bad.push("cli $label spawn failed")
+            }
+        }
+    }
+}
+
 pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
 {
@@ -848,6 +945,7 @@ pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
     check_multiline_and_generic_kv_redaction(work, mut bad)
     check_utf8_comments_and_concat_redaction(work, mut bad)
     check_cold_stress_3_regressions(work, mut bad)
+    check_qa6_yaml_env_and_64k_regressions(work, mut bad)
     check_raw_stdin_and_binary_fidelity(work, mut bad)
 
     TortureCaseResult {

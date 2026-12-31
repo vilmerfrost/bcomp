@@ -1568,3 +1568,133 @@ test "vitest FAIL header never strips duration tokens and preserves wait 1s iden
         assert be1.contains("AssertionError: one") && be2.contains("AssertionError: two")
     }
 }
+
+test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeholders" {
+    let secret = "MOCKGREEN123"
+    let trail_sec = "secret123"
+
+    // 1. Inline-start YAML multiline continuation + harmless sibling/stack guards + bare env var placeholders
+    let cases: Vec<(str, str)> = [
+        ("password: first\n  $secret\n", "password: [REDACTED]\n  [REDACTED]\n"),
+        ("auth:\n  password: first\n    $secret\n    second_part\n  user: alice\n", "auth:\n  password: [REDACTED]\n    [REDACTED]\n    [REDACTED]\n  user: alice\n"),
+        ("password: first\n\n  $secret\nuser: alice\n", "password: [REDACTED]\n\n  [REDACTED]\nuser: alice\n"),
+        ("password: first\n  subkey: visible\n", "password: [REDACTED]\n  subkey: visible\n"),
+        ("password: \"first\n  $secret\"\nuser: alice\n", "password: \"[REDACTED]\"\nuser: alice\n"),
+        ("password: \"first\n  subkey: $secret\"\nuser: alice\n", "password: \"[REDACTED]\"\nuser: alice\n"),
+        ("password: \"first\n  $secret\nuser: alice\n", "password: \"[REDACTED]\nuser: alice\n"),
+        ("db_password: first\n  $secret\n", "db_password: [REDACTED]\n  [REDACTED]\n"),
+        ("AssertionError: invalid password: first\n  at auth.ts:42\n", "AssertionError: invalid password: [REDACTED]\n  at auth.ts:42\n"),
+        ("password: $$ENV_VAR\n", "password: $$ENV_VAR\n"),
+        ("password: $${ENV_VAR}\n", "password: $${ENV_VAR}\n"),
+        ("password: $$ENV_VAR\nuser: alice\n", "password: $$ENV_VAR\nuser: alice\n"),
+        ("password: $${ENV_VAR}\nuser: alice\n", "password: $${ENV_VAR}\nuser: alice\n"),
+        ("password=$$ENV_VAR\n", "password=$$ENV_VAR\n"),
+        ("password=$${ENV_VAR}\n", "password=$${ENV_VAR}\n"),
+        ("password:\n  $$ENV_VAR\n", "password:\n  $$ENV_VAR\n"),
+        ("password:\n  $${ENV_VAR}\n", "password:\n  $${ENV_VAR}\n"),
+        ("password: \"\"\nuser: alice\n", "password: \"\"\nuser: alice\n"),
+        ("password: null\nuser: alice\n", "password: null\nuser: alice\n"),
+        ("password: $$ENV_VAR $trail_sec\n", "password: [REDACTED]\n"),
+        ("password: $${ENV_VAR} $trail_sec\n", "password: [REDACTED]\n"),
+        ("password: prefix$$ENV_VAR\n", "password: [REDACTED]\n"),
+        ("password: prefix$${ENV_VAR}\n", "password: [REDACTED]\n"),
+        ("password: $${ENV_VAR:-$trail_sec}\n", "password: [REDACTED]\n"),
+        ("password: $$ENV_VAR\n  $secret\n", "password: [REDACTED]\n  [REDACTED]\n"),
+    ]
+    for (inp, want) in cases {
+        let s_stream = std.text.from_utf8_lossy(redact_secrets(inp).view_of())
+        let s_pack = redact_safe_text(inp)
+        assert s_stream == want && !s_stream.contains(secret) && !s_stream.contains(trail_sec)
+        assert s_pack == want && !s_pack.contains(secret) && !s_pack.contains(trail_sec)
+        assert std.text.from_utf8_lossy(redact_secrets(s_stream).view_of()) == want
+        assert redact_safe_text(s_pack) == want
+    }
+
+    // 2. Unbounded > 16 KiB (64 KiB) multiline quoted scalar (both next-line and inline start)
+    let big_pad = std.bytes.Bytes.with_capacity(65600)
+    for _ in 0u64..65536u64 { big_pad.push_byte(120u8) }
+    let pad64k = big_pad.to_str() ?? ""
+    let q64k_nl = "password:\n  \"first\n  ${pad64k}${secret}\"\nuser: alice\n"
+    let q64k_in = "password: \"first\n  ${pad64k}${secret}\"\nuser: alice\n"
+    assert std.text.from_utf8_lossy(redact_secrets(q64k_nl).view_of()) == "password:\n  \"[REDACTED]\"\nuser: alice\n"
+    assert redact_safe_text(q64k_nl) == "password:\n  \"[REDACTED]\"\nuser: alice\n"
+    assert std.text.from_utf8_lossy(redact_secrets(q64k_in).view_of()) == "password: \"[REDACTED]\"\nuser: alice\n"
+    assert redact_safe_text(q64k_in) == "password: \"[REDACTED]\"\nuser: alice\n"
+
+    // 3. End-to-end across filter, run, 0600 raw log, raw, expand F1, and 256 KiB chunk boundary
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa6-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let run_dir = tmp.join("run_raw")?
+
+        let suite = ""
+        for i in 1u64..35u64 { suite.push("PASS: ok_$i\n") }
+        suite.push("FAIL  a.test.js > qa6_cases\nAssertionError: leaked\n")
+        suite.push("    password: first\n      $secret\n")
+        suite.push("    password:\n      \"first\n      ${pad64k}${secret}\"\n")
+        suite.push("    env_password: $$ENV_VAR\n")
+        suite.push("    braced_password: $${ENV_VAR}\n")
+        suite.push("    dirty_password: $$ENV_VAR $trail_sec\n")
+        suite.push("    prefixed_password: prefix$$ENV_VAR\n")
+        let suite_file = tmp.join("qa6.log")?
+        std.sys.write_text(suite_file, suite)?
+
+        let cap = run_wrapped_command_captured(RunOptions {
+            program: "/bin/cat",
+            args: [suite_file],
+            save_raw_dir: run_dir.clone(),
+            pulse_secs: 0,
+        }, false)
+        let rout = std.text.from_utf8_lossy(cap.stdout.view_of())
+        assert cap.exit_code == 0 && !cap.raw_path.is_empty()
+        assert !rout.contains(secret) && !rout.contains(trail_sec)
+        assert (std.sys.Fs.stat(cap.raw_path)?.mode & 511) == 384
+        let rdisk = std.sys.Fs.read_text(cap.raw_path)?
+        let rraw = std.text.from_utf8_lossy((read_raw_capture(cap.raw_path, run_dir, true) ?? []).view_of())
+        let rexp = std.text.from_utf8_lossy((expand_failure("F1", cap.raw_path) ?? []).view_of())
+        for surf in [rdisk, rraw, rexp] {
+            assert !surf.contains(secret) && !surf.contains(trail_sec)
+            assert surf.contains("    password: [REDACTED]\n      [REDACTED]\n")
+            assert surf.contains("    password:\n      \"[REDACTED]\"\n")
+            assert surf.contains("    env_password: $$ENV_VAR\n")
+            assert surf.contains("    braced_password: $${ENV_VAR}\n")
+            assert surf.contains("    dirty_password: [REDACTED]\n")
+            assert surf.contains("    prefixed_password: [REDACTED]\n")
+        }
+
+        // 256 KiB chunk boundary landing between `password: first\n` and `  MOCKGREEN123\n`
+        // AND inside the 64 KiB multiline quoted scalar
+        let chk_dir = tmp.join("chk_raw")?
+        let pad_row = "ok step 0000000000000000000000000000000000000000000000000000000\n"
+        let cbuf = std.bytes.Bytes.with_capacity(660000)
+        let head1 = "password: first\n"
+        let target1 = 262144u64 - head1.len()
+        while cbuf.len() + pad_row.len() <= target1 { cbuf.push_str(pad_row) }
+        let rem1 = target1 - cbuf.len()
+        if rem1 > 0 { for _ in 1u64..rem1 { cbuf.push_byte(120u8) }; cbuf.push_byte(10u8) }
+        assert cbuf.len() + head1.len() == 262144u64
+        cbuf.push_str(head1)
+        cbuf.push_str("  $secret\n")
+
+        let head2 = "password:\n  \"first\n"
+        let target2 = 524288u64 - head2.len()
+        while cbuf.len() + pad_row.len() <= target2 { cbuf.push_str(pad_row) }
+        let rem2 = target2 - cbuf.len()
+        if rem2 > 0 { for _ in 1u64..rem2 { cbuf.push_byte(120u8) }; cbuf.push_byte(10u8) }
+        assert cbuf.len() + head2.len() == 524288u64
+        cbuf.push_str(head2)
+        cbuf.push_str("  ${pad64k}${secret}\"\n")
+        for _ in 0u64..20u64 { cbuf.push_str(pad_row) }
+
+        let cres = filter_bytes(cbuf.view_of(), FilterOptions {
+            boundary: .ToolResult,
+            save_raw: true,
+            save_raw_dir: chk_dir,
+        })
+        assert cres.compressed && !cres.raw_path.is_empty()
+        let cdisk = std.sys.Fs.read_text(cres.raw_path)?
+        assert !cdisk.contains(secret)
+        assert cdisk.contains("password: [REDACTED]\n  [REDACTED]\n")
+        assert cdisk.contains("password:\n  \"[REDACTED]\"\n")
+    }
+}

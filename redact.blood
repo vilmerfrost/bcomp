@@ -818,6 +818,34 @@ priv fn redact_yaml_block_scalar_body(
     committed
 }
 
+priv fn is_bare_env_var_ref(raw: [u8], start: u64, end: u64) -> bool {
+    if end <= start + 1 || raw[start] != 36u8 { return false }
+    let p = start + 1
+    let lim = end
+    if raw[p] == 123u8 {
+        if end < start + 4 || raw[end - 1] != 125u8 { return false }
+        p = p + 1
+        lim = end - 1
+    }
+    if p >= lim || !tp_is_ident_start_byte(raw[p]) { return false }
+    for k in (p + 1)..lim {
+        if !is_ident_byte(raw[k]) { return false }
+    }
+    true
+}
+
+priv fn rest_of_line_is_hws(raw: [u8], pos: u64) -> bool {
+    let p = tp_skip_hws(raw, pos)
+    p >= raw.len() || raw[p] == 10u8 || raw[p] == 13u8
+}
+
+priv fn slice_has_hws(raw: [u8], start: u64, end: u64) -> bool {
+    for k in start..end {
+        if tp_is_hws_byte(raw[k]) { return true }
+    }
+    false
+}
+
 priv fn is_harmless_kv_literal(raw: [u8], start: u64, end: u64) -> bool {
     let vlen = end - start
     if vlen == 0 { return true }
@@ -871,6 +899,50 @@ priv fn line_has_unclosed_brace_before(raw: [u8], pos: u64) -> bool {
         else if raw[k] == 125u8 && depth > 0 { depth = depth - 1 }
     }
     depth > 0
+}
+
+priv fn line_has_unclosed_paren_before(raw: [u8], pos: u64) -> bool {
+    let ls = pos
+    while ls > 0 && raw[ls - 1] != 10u8 {
+        ls = ls - 1
+    }
+    let depth: u64 = 0
+    for k in ls..pos {
+        if raw[k] == 40u8 { depth = depth + 1 }
+        else if raw[k] == 41u8 && depth > 0 { depth = depth - 1 }
+    }
+    depth > 0
+}
+
+priv fn is_yaml_line_key(raw: [u8], key_start: u64) -> bool {
+    let ls = key_start
+    while ls > 0 && raw[ls - 1] != 10u8 {
+        ls = ls - 1
+    }
+    let p = key_start
+    while p > ls {
+        let b = raw[p - 1]
+        if is_ident_byte(b) || b == 45u8 || b == 46u8 {
+            p = p - 1
+        } else {
+            break
+        }
+    }
+    if p > ls && (raw[p - 1] == 34u8 || raw[p - 1] == 39u8) {
+        p = p - 1
+    }
+    let k = ls
+    while k < p {
+        let b = raw[k]
+        if b == 32u8 || b == 9u8 {
+            k = k + 1
+        } else if b == 45u8 && k + 1 < p && (raw[k + 1] == 32u8 || raw[k + 1] == 9u8) {
+            k = k + 2
+        } else {
+            return false
+        }
+    }
+    true
 }
 
 priv fn yaml_line_comment_end(raw: [u8], start: u64, lim: u64) -> u64 {
@@ -995,18 +1067,17 @@ priv fn try_redact_multiline_quoted_kv(
     let cur = p
     if cur < n && raw[cur] == 13u8 { cur = cur + 1 }
     if cur < n && raw[cur] == 10u8 { cur = cur + 1 }
-    let lim = std.num.min(n, val_pos + 16384)
     let last_end = line1_end
 
-    while cur < lim {
+    while cur < n {
         let line_start = cur
         let line_end = cur
-        while line_end < lim && raw[line_end] != 10u8 && raw[line_end] != 13u8 {
+        while line_end < n && raw[line_end] != 10u8 && raw[line_end] != 13u8 {
             line_end = line_end + 1
         }
         let next_cur = line_end
-        if next_cur < lim && raw[next_cur] == 13u8 { next_cur = next_cur + 1 }
-        if next_cur < lim && raw[next_cur] == 10u8 { next_cur = next_cur + 1 }
+        if next_cur < n && raw[next_cur] == 13u8 { next_cur = next_cur + 1 }
+        if next_cur < n && raw[next_cur] == 10u8 { next_cur = next_cur + 1 }
 
         let col: u64 = 0
         let content = line_start
@@ -1058,6 +1129,10 @@ priv fn try_redact_multiline_quoted_kv(
     }
 
     if !had_newline && last_end == line1_end {
+        if is_exact_redacted_placeholder(raw, val_start, line1_end) {
+            out.push_bytes(raw[run..line1_end])
+            return .Some(line1_end)
+        }
         return .None
     }
     out.push_bytes(raw[run..val_start])
@@ -1107,14 +1182,34 @@ priv fn try_redact_multiline_kv(
         return try_redact_multiline_quoted_kv(raw, key_start, sep, val_pos, had_nl, run, mut out)
     }
 
-    if !had_nl || sep != 58u8 {
+    if sep != 58u8 {
+        if !had_nl && sep == 61u8 {
+            let line_end = val_pos
+            while line_end < n && raw[line_end] != 10u8 && raw[line_end] != 13u8 {
+                line_end = line_end + 1
+            }
+            let trim_end = line_end
+            while trim_end > val_pos && tp_is_hws_byte(raw[trim_end - 1]) {
+                trim_end = trim_end - 1
+            }
+            if is_bare_env_var_ref(raw, val_pos, trim_end) {
+                out.push_bytes(raw[run..trim_end])
+                return .Some(trim_end)
+            }
+        }
+        return .None
+    }
+
+    if !had_nl && key_start > 0 && (raw[key_start - 1] == 47u8 || raw[key_start - 1] == 92u8) {
         return .None
     }
 
     let key_indent = kv_line_indent(raw, key_start)
-    let val_indent = kv_line_indent(raw, val_pos)
-    if val_indent <= key_indent {
-        return .None
+    if had_nl {
+        let val_indent = kv_line_indent(raw, val_pos)
+        if val_indent <= key_indent {
+            return .None
+        }
     }
     let line_end = val_pos
     while line_end < n && raw[line_end] != 10u8 && raw[line_end] != 13u8 {
@@ -1131,18 +1226,26 @@ priv fn try_redact_multiline_kv(
     if next_cur < n && raw[next_cur] == 10u8 { next_cur = next_cur + 1 }
 
     let key_has_brace = line_has_unclosed_brace_before(raw, key_start)
+    let key_has_paren = line_has_unclosed_paren_before(raw, key_start)
     let tag_opt = find_enclosing_html_closing_tag_in_line(raw, key_start, val_pos, val_pos, line_end)
     let scan_lim = tag_opt ?? line_end
+    let line_trim_end = scan_lim
+    while line_trim_end > val_pos && tp_is_hws_byte(raw[line_trim_end - 1]) {
+        line_trim_end = line_trim_end - 1
+    }
     let val_end = yaml_line_comment_end(raw, val_pos, scan_lim)
     if val_end <= val_pos {
         return .None
     }
 
-    // Preserve single-line harmless literals (e.g. `null`, `true`, `false`, `[]`, exact `[REDACTED]`),
-    // including JSON/flow trailing delimiters (`null}`, `null,`), unless an indented continuation follows.
-    let exact_harmless = is_harmless_kv_literal(raw, val_pos, val_end)
+    // Preserve single-line harmless literals (e.g. `null`, `true`, `false`, `[]`, exact `[REDACTED]`,
+    // bare `$ENV_VAR` / `${ENV_VAR}`), including JSON/flow trailing delimiters (`null}`, `null,`),
+    // unless an indented continuation follows.
+    let exact_env_ref = tag_opt.is_none() && is_bare_env_var_ref(raw, val_pos, line_trim_end)
+    let exact_harmless = exact_env_ref || is_harmless_kv_literal(raw, val_pos, val_end)
     let lit_end = val_end
-    let had_flow_close = false
+    let had_flow_close = raw[val_end - 1] == 125u8 || raw[val_end - 1] == 41u8
+        || (raw[val_end - 1] == 93u8 && raw[val_pos] != 91u8)
     if !exact_harmless {
         while lit_end > val_pos && (raw[lit_end - 1] == 125u8 || raw[lit_end - 1] == 44u8
             || (raw[lit_end - 1] == 93u8 && raw[val_pos] != 91u8))
@@ -1154,10 +1257,30 @@ priv fn try_redact_multiline_kv(
             lit_end = lit_end - 1
         }
     }
-    let has_cont = tag_opt.is_none() && !key_has_brace && !had_flow_close
+    let yaml_line_key = had_nl || is_yaml_line_key(raw, key_start)
+    let has_cont = yaml_line_key && tag_opt.is_none() && !key_has_brace && !key_has_paren && !had_flow_close
         && has_indented_plain_continuation(raw, key_start, key_indent, val_pos, next_cur)
+    if !had_nl && !has_cont {
+        if exact_env_ref {
+            out.push_bytes(raw[run..line_trim_end])
+            return .Some(line_trim_end)
+        }
+        if yaml_line_key && !slice_starts_with_ci(raw, key_start, n, "authorization")
+            && !key_has_brace && !key_has_paren && !had_flow_close
+            && !exact_harmless && slice_has_hws(raw, val_pos, val_end)
+        {
+            out.push_bytes(raw[run..val_pos])
+            out.push_str("[REDACTED]")
+            if tag_opt is .Some(tag_pos) {
+                out.push_bytes(raw[tag_pos..next_cur])
+                return .Some(next_cur)
+            }
+            return .Some(val_end)
+        }
+        return .None
+    }
     if !has_cont && (exact_harmless || (lit_end > val_pos && is_harmless_kv_literal(raw, val_pos, lit_end))) {
-        let keep_end = if exact_harmless { val_end } else { lit_end }
+        let keep_end = if exact_env_ref { line_trim_end } else if exact_harmless { val_end } else { lit_end }
         out.push_bytes(raw[run..keep_end])
         return .Some(keep_end)
     }

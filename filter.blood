@@ -4533,9 +4533,23 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                         } else {
                             let val_start = sep_end
                             let val_end = val_start
+                            let open_braces: u64 = 0
                             while val_end < n {
                                 let vb = raw[val_end]
-                                if vb == 32u8 || vb == 9u8 || vb == 10u8 || vb == 13u8 || vb == 44u8 || vb == 59u8 || vb == 41u8 || vb == 125u8 || vb == 34u8 || vb == 39u8 {
+                                if vb == 32u8 || vb == 9u8 || vb == 10u8 || vb == 13u8 || vb == 44u8 || vb == 59u8 || vb == 41u8 || vb == 34u8 || vb == 39u8 {
+                                    break
+                                }
+                                if vb == 123u8 {
+                                    open_braces = open_braces + 1
+                                    val_end = val_end + 1
+                                    continue
+                                }
+                                if vb == 125u8 {
+                                    if open_braces > 0 {
+                                        open_braces = open_braces - 1
+                                        val_end = val_end + 1
+                                        continue
+                                    }
                                     break
                                 }
                                 if vb == 93u8 {
@@ -4551,6 +4565,7 @@ priv fn redact_range(raw: [u8], from: u64, stop: u64, mut out: std.bytes.Bytes) 
                             }
                             let vlen = val_end - val_start
                             let is_trivial = is_exact_redacted_placeholder(raw, val_start, val_end)
+                                || (is_bare_env_var_ref(raw, val_start, val_end) && rest_of_line_is_hws(raw, val_end))
                                 || (vlen == 4 && (slice_starts_with_ci(raw, val_start, val_end, "null") || slice_starts_with_ci(raw, val_start, val_end, "true")))
                                 || (vlen == 5 && slice_starts_with_ci(raw, val_start, val_end, "false"))
                             if vlen >= 1 && !is_trivial {
