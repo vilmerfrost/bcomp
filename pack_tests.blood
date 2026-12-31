@@ -611,3 +611,91 @@ test "cache files are private and replaced in one step" {
         bcomp.read_cache.save_cache_file(dir.join("no/such/dir.bin")?, std.bytes.of_str("x").view_of())
     }
 }
+
+test "pack_redacts_secrets_across_outlines_capsules_slices_json_and_cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-pack-redact-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        let repo = std.path.join(tmp.path(), "repro")
+        let cache_dir = std.path.join(tmp.path(), "cache")
+        std.sys.Fs.make_dir_all(repo)?
+
+        let aws_canary = "FAKE-CANARY-ONLY-12345678901234567890"
+        let b_canary = "FAKE-BEARER-SECRET-0011223344"
+        let p_canary = "FAKE-PASSWORD-SECRET-55667788"
+        let gh_pref = "ghp_"
+        let gh_canary = "${gh_pref}FakeCanaryToken1234567890abcdef"
+        let sk_pref = "sk-"
+        let sk_canary = "${sk_pref}FakeCanaryKey1234567890abcdef123456"
+        let dsn_canary = "FakePostgresSecret42"
+        let dsn_scheme = "postgres://"
+
+        std.sys.write_text(
+            std.path.join(repo, "notes.md"),
+            "# receipt AWS_SESSION_TOKEN=$aws_canary\n## header Bearer $b_canary password=$p_canary\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "receipt_client.py"),
+            "def send_receipt(dsn=\"${dsn_scheme}user:$dsn_canary@db.example.com/app\", token=\"$gh_canary\"):\n    return True\n\ndef check_types(password: str, token: str) -> bool:\n    return True\n",
+        )?
+        std.sys.write_text(
+            std.path.join(repo, "config.ts"),
+            "export const RECEIPT_KEY = \"$sk_canary\"\n",
+        )?
+
+        let canaries: Vec<str> = [
+            aws_canary.clone(), b_canary.clone(), p_canary.clone(),
+            gh_canary.clone(), sk_canary.clone(), dsn_canary.clone(),
+        ]
+
+        let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            as_json: true,
+        })
+        assert(res.ok)
+        let json = bcomp.pack.format_json_result(res)
+        assert(res.capsule.contains("notes.md"))
+        assert(res.capsule.contains("[REDACTED]"))
+        assert(res.capsule.contains("check_types(password: str, token: str)"))
+        for c in canaries {
+            assert(!res.capsule.contains(c))
+            assert(!json.contains(c))
+        }
+
+        // Slices mode must also redact symbol names
+        let sl = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+            repo: repo.clone(),
+            task: "receipt",
+            budget: 4000,
+            cache_dir: cache_dir.clone(),
+            slices: true,
+            as_json: true,
+        })
+        let sl_json = bcomp.pack.format_json_result(sl)
+        assert(sl.ok && !sl.slices.is_empty())
+        for c in canaries {
+            assert(!sl_json.contains(c))
+        }
+
+        // MCP bcomp_pack must also redact secrets
+        let mcp_req = "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"bcomp_pack\",\"arguments\":{\"repo\":${std.json.encode(repo)},\"task\":\"receipt\",\"budget\":4000}}}"
+        let .Some(mcp_resp) = bcomp.mcp.handle_jsonrpc_message(mcp_req, cache_dir) else { assert(false); return }
+        assert(mcp_resp.contains("[REDACTED]"))
+        assert(!mcp_resp.contains(aws_canary))
+        assert(!mcp_resp.contains(b_canary))
+        assert(!mcp_resp.contains(p_canary))
+
+        // On-disk index/detail cache files must not persist plaintext canaries either
+        let repos_dir = std.path.join(cache_dir, "repos")
+        for entry in std.sys.Fs.list(repos_dir)? {
+            let blob = std.text.from_utf8_lossy(std.sys.Fs.read(std.path.join(repos_dir, entry.name))?.view_of())
+            for c in canaries {
+                assert(!blob.contains(c))
+            }
+        }
+    }
+}

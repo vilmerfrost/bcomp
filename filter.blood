@@ -5723,20 +5723,32 @@ pub fn run_wrapped_command(
         && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
     let argv_bypass = !opts.force_compress && opts.project.is_empty() && argv_requests_machine_output(opts.args)
 
-    // BCOMP_OFF=1, --verbatim, piped downstream, or explicit --json/--porcelain/--format=json/--output=json:
-    // inherit stdio directly so machine-readable streams are 100% verbatim with zero overhead.
+    // BCOMP_OFF=1, --verbatim/--raw, piped downstream, or explicit --json/--porcelain/--format=json/--output=json:
+    // inherit stdin, stdout, and stderr directly so piped input and raw/binary streams are 100% byte-faithful.
     if !compress_here || argv_bypass {
-        let cmd = std.sys.command(opts.program)
-        if !opts.cwd.is_empty() {
-            cmd.cwd = opts.cwd.clone()
-        }
+        let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(1 + opts.args.len())
+        let prog_b = std.bytes.Bytes.with_capacity(opts.program.len())
+        prog_b.push_str(opts.program)
+        argv.push(move prog_b)
         for i in 0..opts.args.len() {
-            std.sys.arg(mut cmd, opts.args[i])
+            let arg_b = std.bytes.Bytes.with_capacity(opts.args[i].len())
+            arg_b.push_str(opts.args[i])
+            argv.push(move arg_b)
         }
-        cmd.stdout = std.sys.Stream.Inherit
-        cmd.stderr = std.sys.Stream.Inherit
-        let out_res = try {
-            std.sys.Process.run_status(cmd)?
+        let raw_cmd = std.sys.RawCommand {
+            argv: move argv,
+            cwd: opts.cwd.clone(),
+        }
+        let spawn_opts = std.sys.SpawnOptions {
+            stdin: std.sys.StdinMode.Inherit,
+            stdout: std.sys.Stream.Inherit,
+            stderr: std.sys.Stream.Inherit,
+            own_group: false,
+            reset_sigpipe: true,
+            detached: false,
+        }
+        let status = try {
+            std.sys.run_raw_inherit(raw_cmd, spawn_opts)?
         } catch {
             std.sys.IoError { kind, path, .. } => {
                 std.sys.Stdio.eprintln(format_spawn_error_with_hint(opts.program, opts.cwd, kind, path))
@@ -5747,7 +5759,7 @@ pub fn run_wrapped_command(
                 }
             }
         }
-        return exit_status_to_code(out_res.status)
+        return exit_status_to_code(status)
     }
 
     let res = run_wrapped_command_captured(opts, stdout_is_tty)

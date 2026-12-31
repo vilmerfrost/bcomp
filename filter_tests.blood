@@ -844,3 +844,29 @@ test "build folds ordinary overflow separately from progress" {
     assert out.contains("stripped 3 progress lines") && out.contains("4 lines omitted")
     assert out.contains("F401 unused\n --> x.py:1:1")
 }
+
+test "verbatim run and filter preserve invalid UTF-8 and NUL bytes untouched" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-raw-utf8-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let payload = std.bytes.Bytes.with_capacity(16)
+        payload.push_byte(255u8)
+        payload.push_byte(254u8)
+        payload.push_byte(0u8)
+        payload.push_str("hello")
+        let want = std.bytes.Bytes.into_vec(move payload)
+
+        let fres = filter_bytes(want.view_of(), FilterOptions { verbatim: true, save_raw: false })
+        assert fres.output == want
+
+        let fpath = tmp.join("in.bin")?
+        std.sys.Fs.write(fpath, want)?
+        let r = run_wrapped_command_captured(RunOptions {
+            program: "/bin/sh",
+            args: ["-c", "cat \"$$1\"", "_", fpath],
+            verbatim: true,
+            pulse_secs: 0,
+        }, false)
+        assert r.exit_code == 0 && r.stdout == want
+    }
+}

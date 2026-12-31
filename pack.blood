@@ -7,7 +7,7 @@ pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
 pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
 pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
 pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
-pub const PACK_CACHE_VERSION: u32 = 6u32
+pub const PACK_CACHE_VERSION: u32 = 7u32
 
 pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB
@@ -231,10 +231,11 @@ priv fn count_indent(line: str) -> u64 {
 }
 
 priv fn collapse_ws_bounded(s: str, max_len: u64) -> str {
-    let b = std.bytes.Bytes.with_capacity(std.num.min<u64>(s.len(), max_len + 4))
+    let safe = bsafe.redact.redact(s)
+    let b = std.bytes.Bytes.with_capacity(std.num.min<u64>(safe.len(), max_len + 4))
     let prev_space = true
-    for i in 0..s.len() {
-        let ch = s.byte(i)
+    for i in 0..safe.len() {
+        let ch = safe.byte(i)
         let ws = ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8
         if ws {
             if !prev_space && b.len() < max_len {
@@ -1229,7 +1230,7 @@ pub fn extract_toml_outline(text: str) -> Vec<SymbolOutline> {
                     line_start: (i + 1).to_u32(),
                     line_end: (i + 1).to_u32(),
                     kind: "section",
-                    name: move inner,
+                    name: bsafe.redact.redact(inner),
                     signature: collapse_ws_bounded(trimmed, MAX_SIG_CHARS),
                 })
             }
@@ -1338,7 +1339,7 @@ priv fn build_content_terms(symbols: Vec<SymbolOutline>, text: str) -> str {
         if tr.is_empty() || tr.starts_with("import ") || tr.starts_with("from ") || tr.starts_with("#include ") {
             continue
         }
-        collect_terms_from_slice(tr, mut seen, mut out, max_bytes, max_terms)
+        collect_terms_from_slice(bsafe.redact.redact(tr), mut seen, mut out, max_bytes, max_terms)
         if out.len() >= max_bytes || seen.len() >= max_terms {
             break
         }
@@ -3540,7 +3541,7 @@ priv fn append_slices(repo: str, f: IndexedFile, syms: Vec<SymbolOutline>, terms
         if start == 0 || start > lines.len() { continue }
         let limit = std.num.min(lines.len(), std.num.max(start, sym.line_end.to_u64()))
         let slice = PackSlice {
-            path: f.rel_path.clone(), symbol: sym.name.clone(),
+            path: f.rel_path.clone(), symbol: bsafe.redact.redact(sym.name),
             start_line: start, end_line: limit,
             reason: if hit.score > 0 { "task match" } else { "target definition" },
         }
@@ -3563,6 +3564,9 @@ priv fn append_slices(repo: str, f: IndexedFile, syms: Vec<SymbolOutline>, terms
 
 priv fn finish_capsule(move prelim_body: str, budget: u64, full_target_tokens: u64, targets: u64,
     tests: u64, commits: u64, cache_status: str, elapsed_ms: f64) -> str {
+    // Redact any residual secrets before budget measurement and truncation so no secret can ever
+    // be emitted or split across a truncation boundary.
+    prelim_body = bsafe.redact.redact(prelim_body)
     // Compute exact footer and verify final output NEVER exceeds budget tokens
     let max_bytes = budget * 4
     let est_with_footer = bcomp.filter.est_tokens(prelim_body.len() + 140)
@@ -3776,7 +3780,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
         if hits {
             matched_commits.push(PackedCommit {
                 hash: c.hash.clone(),
-                subject: c.subject.clone(),
+                subject: bsafe.redact.redact(c.subject),
             })
         }
     }
@@ -4018,7 +4022,7 @@ pub fn run_pack(opts: PackOptions) -> PackResult needs { std.sys.Fs, std.sys.Env
         ok: true,
         error: "",
         repo_name: move repo_name,
-        task: opts.task.clone(),
+        task: bsafe.redact.redact(opts.task),
         budget_tokens: budget,
         output_tokens: actual_out_tokens,
         full_target_tokens: full_target_tokens,

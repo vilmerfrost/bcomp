@@ -1,6 +1,6 @@
 namespace bcomp.torture
 
-// Adversarial 21-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
+// Adversarial 30-test torture suite (`bcomp torture-check --round1|--round2|--round3|--round4|--all`) verifying:
 // Round 1:
 //   1. Pipeline boundary safety (never mangle piped output to jq / git apply / Python)
 //   2. Exit-0 & mid-log silent failure traps + strict 0600 raw log permissions
@@ -2210,6 +2210,7 @@ pub fn run_round4_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.
     cases.push(run_torture_25_d11_cli_help_contract())
     analysis_checks(mut cases)
     cases.push(run_torture_29_vue_vitest_dom_assertion_first())
+    cases.push(run_torture_30_pack_secret_redaction_and_raw_stdio())
     build_torture_report(move cases)
 }
 
@@ -2242,6 +2243,7 @@ pub fn run_all_torture_checks() -> TortureReport needs { std.sys.Fs, std.sys.Clo
     cases.push(run_torture_25_d11_cli_help_contract())
     analysis_checks(mut cases)
     cases.push(run_torture_29_vue_vitest_dom_assertion_first())
+    cases.push(run_torture_30_pack_secret_redaction_and_raw_stdio())
     build_torture_report(move cases)
 }
 

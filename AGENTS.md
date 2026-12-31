@@ -25,7 +25,7 @@ Read `../bloodtools/skills/blood-engineering/SKILL.md` (or [bloodtools.bloodpkgs
 - `bloodtools doctor` to verify toolchain and installed suite health
 
 ## Repo-Specific Notes (`bcomp`)
-- Run `./bcomp torture-check --all --json` (`29/29` torture checks) after filter, auditor, pack, hook, or MCP edits.
+- Run `./bcomp torture-check --all --json` (`30/30` torture checks) after filter, auditor, pack, hook, or MCP edits.
 - Resolve relative paths with `read_cache.absolute_path` (real OS cwd via `std.sys.Fs.resolve(".")`), never `$PWD`: it goes stale when a parent spawns `bcomp` with another cwd.
 - The large-log scanner may reuse a negative diagnostic result only for equal-width rows differing in nonzero ASCII digits. If the classifier starts matching specific nonzero digits, update `same_counter_row` and its tests. Never drop error or failure lines during filtering, keep default non-TTY compression (`--raw`/`--verbatim` for raw; `--boundary tool-result` still supported), preserve `bcomp pack` multi-language support (`.c`/`.h`/`.cpp`/`.vue`/`.bicep`), usage error exit `2` (runtime failure stays `1`, `bcomp hook` always exits `0`), `BCOMP_OFF=1` exit-code passthrough, and `0600` redaction on saved raw logs.
 - Never touch `logo/` or `LICENSE`. Stay 100% public-repo safe: zero personal local paths, private IPs, client names, or secrets. Use documentation ranges for network fixtures.
@@ -49,3 +49,5 @@ Torture #22–#25 (`torture_v170.blood`, `raw_expand.blood`, `domains_v17.blood`
 Torture #26–#28 (`torture_v180.blood`) cover `compare`, `flake` and `profile`. Keep JUnit failures and errors after properties. Reject incomplete documents and duplicate outcomes. Only a passing test can fix a failure. For `compare --handle`, scrub home paths from all outcome and timing IDs after matching. Let `bsafe.handle` redact secrets and compute the envelope tag. Keep flake runs explicit, bound each concurrent batch and index the entire scrubbed failure as `F1@run`. Check both self and cumulative cost, including recursive stacks. The cold profile check must stay below 50 ms.
 
 Torture #29 (`torture_vitest_dom.blood`, `vitest_dom.blood`) covers assertion-first Vue/Vitest/Testing-Library DOM trimming: surface failing test names, error classes, Expected/Received diffs, and user-code stack frames before folded DOM dumps and library frames, collapse `>= 12`-line HTML DOM dumps into a single `--raw` / `expand: D<k>` marker while preserving `< 12`-line HTML snippets and diffs verbatim, handle multi-failure outputs and `D1`/`D2` expansion, and preserve `--raw`/`--verbatim` output and exit codes untouched.
+
+Torture #30 (`torture_pack_raw.blood`) covers `bcomp pack` secret redaction (`bsafe.redact.redact` across outlines, capsules, slices, JSON, MCP, and binary cache) and `bcomp run --raw` / `--verbatim` inherited stdin (`wc -c` == 6) plus byte-faithful invalid-UTF-8/NUL passthrough on stdin, stdout, and stderr.

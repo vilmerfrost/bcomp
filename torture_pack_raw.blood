@@ -1,0 +1,242 @@
+namespace bcomp.torture
+
+// Torture #30: `bcomp pack` secret redaction across outlines/capsules/slices/JSON
+// + `bcomp run --raw`/`--verbatim` piped stdin and raw invalid-UTF-8/binary byte fidelity.
+
+priv fn raw_invalid_utf8_payload() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_byte(255u8)
+    b.push_byte(254u8)
+    b.push_byte(0u8)
+    b.push_str("hello")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn raw_invalid_stderr_payload() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_byte(128u8)
+    b.push_byte(255u8)
+    b.push_str("err")
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn check_pack_secret_redaction(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks }
+{
+    let repo = std.path.join(work, "pack_repro")
+    let cache_dir = std.path.join(work, "pack_cache")
+    let _ = try { std.sys.Fs.make_dir_all(repo)?; true } catch { std.sys.IoError { .. } => false }
+
+    let aws_canary = "FAKE-CANARY-ONLY-12345678901234567890"
+    let b_canary = "FAKE-BEARER-CANARY-9876543210"
+    let p_canary = "FAKE-PASS-CANARY-11223344"
+    let api_canary = "FAKE-API-CANARY-55667788"
+    let gh_pref = "ghp_"
+    let gh_canary = "${gh_pref}FakeCanaryToken1234567890abcdef"
+    let sk_pref = "sk-"
+    let sk_canary = "${sk_pref}FakeCanaryKey1234567890abcdef123456"
+    let db_canary = "FakeDbCanary9988"
+    let dsn_scheme = "postgres://"
+
+    let md = "# receipt AWS_SESSION_TOKEN=$aws_canary\n## auth Bearer $b_canary password=$p_canary\n"
+    let py = "def connect_receipt(api_key=\"$api_canary\", dsn=\"${dsn_scheme}admin:$db_canary@db.example.com:5432/app\"):\n    return True\n\ndef verify_receipt(token: str, password: str) -> bool:\n    return len(token) > 0\n"
+    let ts = "export const RECEIPT_GH = \"$gh_canary\"\nexport const RECEIPT_SK = \"$sk_canary\"\n"
+
+    let _ = try { std.sys.write_text(std.path.join(repo, "notes.md"), md)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(std.path.join(repo, "client.py"), py)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.write_text(std.path.join(repo, "tokens.ts"), ts)?; true } catch { std.sys.IoError { .. } => false }
+
+    let canaries: Vec<str> = [
+        aws_canary.clone(), b_canary.clone(), p_canary.clone(),
+        api_canary.clone(), gh_canary.clone(), sk_canary.clone(), db_canary.clone(),
+    ]
+
+    let res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+        repo: repo.clone(),
+        task: "receipt",
+        budget: 4000,
+        cache_dir: cache_dir.clone(),
+        as_json: true,
+    })
+    let json_out = bcomp.pack.format_json_result(res)
+    if !res.ok || !res.capsule.contains("notes.md") || !res.capsule.contains("[REDACTED]") {
+        bad.push("pack text capsule missing expected redacted outline")
+    }
+    if !res.capsule.contains("verify_receipt(token: str, password: str)") {
+        bad.push("pack mangled harmless type annotations")
+    }
+    for c in canaries {
+        if res.capsule.contains(c) || json_out.contains(c) {
+            bad.push("pack leaked canary $c")
+        }
+    }
+
+    let warm = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+        repo: repo.clone(),
+        task: "receipt",
+        budget: 4000,
+        cache_dir: cache_dir.clone(),
+        as_json: false,
+    })
+    if !warm.ok || warm.cache_status != "warm" || !warm.capsule.contains("[REDACTED]") {
+        bad.push("pack warm cache redaction")
+    }
+    for c in canaries {
+        if warm.capsule.contains(c) { bad.push("pack warm leaked $c") }
+    }
+
+    let slices_res = bcomp.pack.run_pack(bcomp.pack.PackOptions {
+        repo: repo.clone(),
+        task: "receipt",
+        budget: 4000,
+        cache_dir: cache_dir.clone(),
+        slices: true,
+        as_json: true,
+    })
+    let slices_json = bcomp.pack.format_json_result(slices_res)
+    for c in canaries {
+        if slices_json.contains(c) { bad.push("pack slices leaked $c") }
+    }
+
+    // Verify CLI subprocess when executing via the real `bcomp` binary
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        for flag in ["--json", ""] {
+            let cmd = std.sys.command(self_bin)
+            cmd.args = ["pack", "--repo", repo.clone(), "--task", "receipt", "--cache-dir", cache_dir.clone()]
+            if !flag.is_empty() { cmd.args.push(flag.clone()) }
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || !po.stdout.contains("[REDACTED]") {
+                    bad.push("cli pack ($flag) exit=$code")
+                }
+                for c in canaries {
+                    if po.stdout.contains(c) { bad.push("cli pack ($flag) leaked $c") }
+                }
+            } else {
+                bad.push("cli pack ($flag) spawn failed")
+            }
+        }
+    }
+}
+
+priv fn check_raw_stdin_and_binary_fidelity(work: str, mut bad: Vec<str>)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio }
+{
+    let want_out = raw_invalid_utf8_payload()
+    let want_err = raw_invalid_stderr_payload()
+
+    // In-process filter_bytes --raw / --verbatim preserves invalid UTF-8 + NUL byte-for-byte
+    let fres = bcomp.filter.filter_bytes(want_out.view_of(), bcomp.filter.FilterOptions {
+        verbatim: true,
+        save_raw: false,
+    })
+    if fres.output != want_out {
+        bad.push("filter_bytes verbatim altered binary bytes")
+    }
+
+    // In-process run_wrapped_command_captured with verbatim: true preserves raw stdout/stderr bytes
+    let bin_file = std.path.join(work, "raw_out.bin")
+    let err_file = std.path.join(work, "raw_err.bin")
+    let _ = try { std.sys.Fs.write(bin_file, want_out)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { std.sys.Fs.write(err_file, want_err)?; true } catch { std.sys.IoError { .. } => false }
+
+    let cap = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "cat \"$$1\"; cat \"$$2\" >&2", "_", bin_file.clone(), err_file.clone()],
+        verbatim: true,
+        pulse_secs: 0,
+    }, false)
+    if cap.exit_code != 0 || cap.stdout != want_out || cap.stderr != want_err {
+        bad.push("captured verbatim altered raw bytes")
+    }
+
+    // Live CLI binary checks for piped stdin (`wc -c` == 6) and raw binary/invalid-UTF-8 fidelity
+    let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
+    let self_leaf = std.path.file_name(self_bin) ?? ""
+    if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        // 1. Piped stdin in `--raw`, `--verbatim`, and normal `run`
+        for mode in ["--raw", "--verbatim", ""] {
+            let script = if mode.is_empty() {
+                "printf 'hello\\n' | \"$$1\" run -- wc -c"
+            } else {
+                "printf 'hello\\n' | \"$$1\" run $mode -- wc -c"
+            }
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = ["-c", script, "_", self_bin.clone()]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.Process.run_status(cmd)) is .Ok(po) {
+                let code = bcomp.filter.exit_status_to_code(po.status)
+                if code != 0 || po.stdout.trim() != "6" {
+                    bad.push("piped stdin run ($mode): code=$code out='${po.stdout.trim()}'")
+                }
+            } else {
+                bad.push("piped stdin run ($mode) spawn failed")
+            }
+        }
+
+        // 2. Piped binary/invalid-UTF-8 stdin AND stdout/stderr in `--raw` and `--verbatim`
+        for mode in ["--raw", "--verbatim"] {
+            let cmd = std.sys.command("/bin/sh")
+            cmd.args = [
+                "-c",
+                "\"$$1\" run $mode -- /bin/sh -c 'cat; cat \"$$1\" >&2' _ \"$$3\" < \"$$2\"",
+                "_",
+                self_bin.clone(),
+                bin_file.clone(),
+                err_file.clone(),
+            ]
+            cmd.timeout_ns = 10000000000
+            if (try std.sys.run_bytes(cmd, 0)) is .Ok(bo) {
+                let code = bcomp.filter.exit_status_to_code(bo.status)
+                if code != 0 || bo.stdout != want_out || bo.stderr != want_err {
+                    bad.push("cli run $mode raw bytes mismatch (code=$code out=${bo.stdout.len()}B err=${bo.stderr.len()}B)")
+                }
+            } else {
+                bad.push("cli run $mode raw bytes spawn failed")
+            }
+
+            let fcmd = std.sys.command("/bin/sh")
+            fcmd.args = ["-c", "\"$$1\" filter $mode < \"$$2\"", "_", self_bin.clone(), bin_file.clone()]
+            fcmd.timeout_ns = 10000000000
+            if (try std.sys.run_bytes(fcmd, 0)) is .Ok(fbo) {
+                let code = bcomp.filter.exit_status_to_code(fbo.status)
+                if code != 0 || fbo.stdout != want_out {
+                    bad.push("cli filter $mode raw bytes mismatch (code=$code out=${fbo.stdout.len()}B)")
+                }
+            } else {
+                bad.push("cli filter $mode raw bytes spawn failed")
+            }
+        }
+    }
+}
+
+pub fn run_torture_30_pack_secret_redaction_and_raw_stdio() -> TortureCaseResult
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, std.sys.ProcSys, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+{
+    let work = make_work_dir("t30")
+    defer cleanup_dir(work)
+    let bad: Vec<str> = []
+
+    check_pack_secret_redaction(work, mut bad)
+    check_raw_stdin_and_binary_fidelity(work, mut bad)
+
+    TortureCaseResult {
+        id: 30,
+        name: "pack_secret_redaction_and_raw_stdio",
+        passed: bad.is_empty(),
+        detail: if bad.is_empty() {
+            "bcomp pack redacts AWS/Bearer/password/API_KEY/ghp_/sk-/DSN secrets in text/JSON/slices/warm cache; run --raw/--verbatim preserves piped stdin and invalid UTF-8/NUL bytes"
+        } else { std.text.join(bad, ", ") },
+    }
+}
+
+test "torture 30 pack secret redaction and raw stdio fidelity passes" {
+    provide { std.sys.Host, std.sys.ProcSys, std.tasks.PoolTasks } {
+        let r = run_torture_30_pack_secret_redaction_and_raw_stdio()
+        if !r.passed { dbg(r.detail) }
+        assert r.passed
+    }
+}
