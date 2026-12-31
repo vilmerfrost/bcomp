@@ -1967,7 +1967,63 @@ priv fn check_cold_stress_10_regressions(work: str, mut bad: Vec<str>)
         bad.push("cs10 short noisy jest save-raw-dir/raw/expand")
     }
 
-    // 2. Duplicate boolean flags MUST be rejected with exit 2 naming the repeated flag.
+    // 2. Tiny/empty successful commands with `--save-raw-dir` MUST persist redacted captures and advance `latest`,
+    //    while binary streams still pass exact bytes through with ZERO captures saved.
+    let tiny_dir = std.path.join(work, "cs10_tiny_captures")
+    let t_ok = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: tiny_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf 'ok\\n'"],
+        pulse_secs: 0,
+    }, false)
+    let t_ok_raw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", tiny_dir, true) ?? []).view_of())
+    if t_ok.exit_code != 0 || t_ok.raw_path.is_empty()
+        || std.text.from_utf8_lossy(t_ok.stdout.view_of()) != "ok\n" || t_ok_raw != "ok\n"
+    {
+        bad.push("cs10 tiny ok save-raw-dir")
+    }
+    let t_next = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: tiny_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf 'second_tiny\\n'"],
+        pulse_secs: 0,
+    }, false)
+    let t_next_raw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", tiny_dir, true) ?? []).view_of())
+    if t_next.exit_code != 0 || t_next.raw_path.is_empty() || t_next_raw != "second_tiny\n" {
+        bad.push("cs10 tiny subsequent overwrites latest")
+    }
+    let t_empty = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: tiny_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "true"],
+        pulse_secs: 0,
+    }, false)
+    let t_empty_raw = bcomp.filter.read_raw_capture("latest", tiny_dir, true)
+    if t_empty.exit_code != 0 || t_empty.raw_path.is_empty() || !(t_empty_raw is .Some(eb) && eb.is_empty()) {
+        bad.push("cs10 empty save-raw-dir overwrites latest")
+    }
+    let bin_dir = std.path.join(work, "cs10_binary_captures")
+    let t_bin = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: bin_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf 'A\\000B\\377'"],
+        pulse_secs: 0,
+    }, false)
+    let t_bin_fc = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        save_raw_dir: bin_dir.clone(),
+        program: "/bin/sh",
+        args: ["-c", "printf 'A\\000B\\377'"],
+        force_compress: true,
+        pulse_secs: 0,
+    }, false)
+    if t_bin.exit_code != 0 || !t_bin.bypassed || !t_bin.raw_path.is_empty() || t_bin.stdout != [65u8, 0u8, 66u8, 255u8]
+        || t_bin_fc.exit_code != 0 || !t_bin_fc.bypassed || !t_bin_fc.raw_path.is_empty() || t_bin_fc.stdout != [65u8, 0u8, 66u8, 255u8]
+        || bcomp.filter.read_raw_capture("latest", bin_dir, true).is_some()
+    {
+        bad.push("cs10 binary save-raw-dir passthrough")
+    }
+
+    // 3. Duplicate boolean flags MUST be rejected with exit 2 naming the repeated flag.
     let dup_arg_cases: Vec<(Vec<str>, str)> = [
         (["run", "--force-compress", "--force-compress", "--", "true"], "--force-compress given more than once"),
         (["run", "--raw", "--raw", "--", "true"], "--raw given more than once"),
@@ -1980,10 +2036,74 @@ priv fn check_cold_stress_10_regressions(work: str, mut bad: Vec<str>)
         }
     }
 
-    // 3. Live CLI verification (real `jest` when installed + real `bcomp` exit 2 on duplicate booleans)
+    // 4. Live CLI verification (tiny/stale-latest/binary `--save-raw-dir`, duplicate booleans, and real `jest`)
     let self_bin = match try std.sys.Process.self_path() { .Ok(p) => p, .Err(_) => "" }
     let self_leaf = std.path.file_name(self_bin) ?? ""
     if !self_bin.is_empty() && self_leaf.contains("bcomp") {
+        let cli_tiny_dir = std.path.join(work, "cs10_cli_tiny_caps")
+        let cli_bin_dir = std.path.join(work, "cs10_cli_bin_caps")
+
+        let c_ok = std.sys.command(self_bin)
+        c_ok.args = ["run", "--save-raw-dir", cli_tiny_dir.clone(), "--", "printf", "ok\n"]
+        c_ok.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(c_ok)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout != "ok\n" { bad.push("cs10 cli tiny run code=$code out='${po.stdout}'") }
+        } else {
+            bad.push("cs10 cli tiny run spawn failed")
+        }
+
+        let c_raw1 = std.sys.command(self_bin)
+        c_raw1.args = ["raw", "latest", "--raw-dir", cli_tiny_dir.clone()]
+        c_raw1.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(c_raw1)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout != "ok\n" { bad.push("cs10 cli raw latest tiny code=$code out='${po.stdout}'") }
+        } else {
+            bad.push("cs10 cli raw latest tiny spawn failed")
+        }
+
+        let c_next = std.sys.command(self_bin)
+        c_next.args = ["run", "--save-raw-dir", cli_tiny_dir.clone(), "--", "printf", "updated\n"]
+        c_next.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(c_next)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout != "updated\n" { bad.push("cs10 cli tiny next code=$code") }
+        } else {
+            bad.push("cs10 cli tiny next spawn failed")
+        }
+
+        let c_raw2 = std.sys.command(self_bin)
+        c_raw2.args = ["raw", "latest", "--raw-dir", cli_tiny_dir.clone()]
+        c_raw2.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(c_raw2)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 0 || po.stdout != "updated\n" { bad.push("cs10 cli raw latest updated code=$code out='${po.stdout}'") }
+        } else {
+            bad.push("cs10 cli raw latest updated spawn failed")
+        }
+
+        let c_bin = std.sys.command(self_bin)
+        c_bin.args = ["run", "--save-raw-dir", cli_bin_dir.clone(), "--", "/bin/sh", "-c", "printf 'A\\000B\\377'"]
+        c_bin.timeout_ns = 10000000000
+        if (try std.sys.run_bytes(c_bin, 0)) is .Ok(bo) {
+            let code = bcomp.filter.exit_status_to_code(bo.status)
+            if code != 0 || bo.stdout != [65u8, 0u8, 66u8, 255u8] {
+                bad.push("cs10 cli binary save-raw-dir bytes mismatch code=$code len=${bo.stdout.len()}")
+            }
+        } else {
+            bad.push("cs10 cli binary save-raw-dir spawn failed")
+        }
+
+        let c_bin_raw = std.sys.command(self_bin)
+        c_bin_raw.args = ["raw", "latest", "--raw-dir", cli_bin_dir.clone()]
+        c_bin_raw.timeout_ns = 10000000000
+        if (try std.sys.Process.run_status(c_bin_raw)) is .Ok(po) {
+            let code = bcomp.filter.exit_status_to_code(po.status)
+            if code != 2 { bad.push("cs10 cli binary wrote capture code=$code") }
+        } else {
+            bad.push("cs10 cli binary raw latest spawn failed")
+        }
         let dup_cases: Vec<(str, str, str)> = [
             ("run dup --force-compress", "\"$$1\" run --force-compress --force-compress -- true", "--force-compress"),
             ("run dup --raw", "\"$$1\" run --raw --raw -- true", "--raw"),

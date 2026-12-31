@@ -5837,6 +5837,37 @@ priv fn spawn_and_drain_bounded(
     }
 }
 
+priv fn infer_run_capture_kind(opts: RunOptions, fallback: FilterKind) -> FilterKind {
+    if !(opts.kind is .Auto) {
+        opts.kind
+    } else if classify_from_cmd(build_cmd_hint(opts.program, opts.args)) is .Some(ck) {
+        ck
+    } else {
+        fallback
+    }
+}
+
+priv fn save_explicit_run_capture(
+    raw_stdout: [u8],
+    raw_stderr: [u8],
+    opts: RunOptions,
+    fallback_kind: FilterKind,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process } {
+    if !opts.session.is_empty() {
+        clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
+    }
+    let kind = infer_run_capture_kind(opts, fallback_kind)
+    let failures = FailureScan {}
+    save_streams_raw_output_tagged(
+        raw_stdout,
+        raw_stderr,
+        opts.save_raw_dir,
+        kind,
+        opts.session,
+        mut failures,
+    )
+}
+
 pub fn run_wrapped_command_captured(
     opts: RunOptions,
     stdout_is_tty: bool,
@@ -5927,14 +5958,22 @@ pub fn run_wrapped_command_captured(
         && !opts.verbatim
         && should_compress_at_boundary(opts.boundary, stdout_is_tty, env_boundary)
 
-    let auto_bypass = !opts.force_compress
-        && opts.project.is_empty()
-        && (argv_requests_machine_output(opts.args)
-            || raw_stdout.contains(0u8)
-            || (!out_truncated && (is_valid_json_stdout(raw_stdout.view_of())
-                || is_ndjson_stdout(raw_stdout.view_of()))))
+    let has_binary = raw_stdout.contains(0u8) || raw_stderr.contains(0u8)
+    let explicit_save = !opts.save_raw_dir.is_empty()
+    let json_or_ndjson = !out_truncated && (is_valid_json_stdout(raw_stdout.view_of())
+        || is_ndjson_stdout(raw_stdout.view_of()))
+    let auto_bypass = has_binary
+        || (!opts.force_compress
+            && opts.project.is_empty()
+            && (argv_requests_machine_output(opts.args) || json_or_ndjson))
 
     if !compress_here || auto_bypass {
+        let bypass_raw_path = if compress_here && explicit_save && !has_binary {
+            let fallback_kind = if json_or_ndjson { FilterKind.Json } else { FilterKind.Generic }
+            save_explicit_run_capture(raw_stdout.view_of(), raw_stderr.view_of(), opts, fallback_kind)
+        } else {
+            ""
+        }
         return WrappedRunResult {
             exit_code: exit_code,
             stdout: move raw_stdout,
@@ -5944,7 +5983,7 @@ pub fn run_wrapped_command_captured(
             stdout_omitted_bytes: out_omitted,
             stderr_drained_bytes: err_drained,
             stderr_omitted_bytes: err_omitted,
-            raw_path: "",
+            raw_path: move bypass_raw_path,
             spawn_error: "",
             pulses_emitted,
         }
@@ -5958,6 +5997,11 @@ pub fn run_wrapped_command_captured(
     {
         let out_clean = if raw_stdout.is_empty() { Vec.new() } else { redact_secrets(raw_stdout.view_of()) }
         let err_clean = if raw_stderr.is_empty() { Vec.new() } else { redact_secrets(raw_stderr.view_of()) }
+        let tiny_raw_path = if explicit_save {
+            save_explicit_run_capture(raw_stdout.view_of(), raw_stderr.view_of(), opts, FilterKind.Generic)
+        } else {
+            ""
+        }
         return WrappedRunResult {
             exit_code: 0u8,
             stdout: move out_clean,
@@ -5967,7 +6011,7 @@ pub fn run_wrapped_command_captured(
             stdout_omitted_bytes: 0,
             stderr_drained_bytes: err_drained,
             stderr_omitted_bytes: 0,
-            raw_path: "",
+            raw_path: move tiny_raw_path,
             spawn_error: "",
             pulses_emitted,
         }
@@ -6002,7 +6046,6 @@ pub fn run_wrapped_command_captured(
     let out_final: Vec<u8> = Vec.new()
     let err_final: Vec<u8> = Vec.new()
     let saved_raw_path: str = ""
-    let explicit_save = !opts.save_raw_dir.is_empty()
     let force_fail_save = exit_code != 0u8 && opts.force_compress
     if !raw_stdout.is_empty() && !raw_stderr.is_empty() {
         let fopts_out = FilterOptions {
@@ -6041,7 +6084,7 @@ pub fn run_wrapped_command_captured(
         let out_project_json = !opts.project.is_empty() && out_res.kind is .Json
         let want_save_out = out_res.compressed && !out_project_json
         let want_save_err = err_res.compressed
-        let must_save_capture = !out_project_json && (explicit_save || force_fail_save || exit_code != 0u8)
+        let must_save_capture = explicit_save || (!out_project_json && (force_fail_save || exit_code != 0u8))
         if want_save_out || want_save_err || must_save_capture {
             let combined_kind = if !(opts.kind is .Auto) {
                 opts.kind
@@ -6122,7 +6165,7 @@ pub fn run_wrapped_command_captured(
         let out_kind = filtered_out.kind
         saved_raw_path = filtered_out.raw_path.clone()
         out_final = filtered_out.output
-        if saved_raw_path.is_empty() && !out_project_json && (explicit_save || force_fail_save || exit_code != 0u8) {
+        if saved_raw_path.is_empty() && (explicit_save || (!out_project_json && (force_fail_save || exit_code != 0u8))) {
             let out_failures = FailureScan {}
             saved_raw_path = save_raw_output_tagged(raw_stdout.view_of(), opts.save_raw_dir, out_kind, opts.session, mut out_failures)
         }
@@ -6150,8 +6193,13 @@ pub fn run_wrapped_command_captured(
             let err_failures = FailureScan {}
             saved_raw_path = save_raw_output_tagged(raw_stderr.view_of(), opts.save_raw_dir, err_kind, opts.session, mut err_failures)
         }
-    } else if !opts.session.is_empty() {
-        clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
+    } else {
+        if !opts.session.is_empty() {
+            clear_tag_captures(opts.save_raw_dir, stderr_session_tag(opts.session))
+        }
+        if explicit_save || force_fail_save {
+            saved_raw_path = save_explicit_run_capture(raw_stdout.view_of(), raw_stderr.view_of(), opts, FilterKind.Generic)
+        }
     }
 
     if interrupted {
@@ -6216,7 +6264,7 @@ pub fn run_wrapped_command(
 
     // BCOMP_OFF=1, --verbatim/--raw, piped downstream, or explicit --json/--porcelain/--format=json/--output=json:
     // inherit stdin, stdout, and stderr directly so piped input and raw/binary streams are 100% byte-faithful.
-    if !compress_here || argv_bypass {
+    if !compress_here || (argv_bypass && opts.save_raw_dir.is_empty()) {
         let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(1 + opts.args.len())
         let prog_b = std.bytes.Bytes.with_capacity(opts.program.len())
         prog_b.push_str(opts.program)

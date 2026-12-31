@@ -189,6 +189,14 @@ pub fn clear_tag_captures(raw_dir: str, tag: str) needs { std.sys.Fs, std.sys.En
     }
 }
 
+priv fn parse_capture_order(name: str) -> (u64, u64) {
+    let parts = name.split("-")
+    if parts.len() < 6 { return (0u64, 0u64) }
+    let wall = std.num.parse_u64(parts[2]) ?? 0u64
+    let mono = std.num.parse_u64(parts[4]) ?? 0u64
+    (wall, mono)
+}
+
 /// Resolve a run ID, session ID, `latest`, or safe `bcomp-*.log` path in `raw_dir`.
 pub fn resolve_capture_path(run_ref: str, raw_dir: str, require_idx: bool) -> Option<str>
     needs { std.sys.Fs, std.sys.Env }
@@ -207,6 +215,8 @@ pub fn resolve_capture_path(run_ref: str, raw_dir: str, require_idx: bool) -> Op
     } else { "" }
     let best = ""
     let best_ns = -1i64
+    let best_wall = 0u64
+    let best_mono = 0u64
     for entry in entries {
         if !(entry.kind is .File) || !entry.name.starts_with("bcomp-") || !entry.name.ends_with(".log") {
             continue
@@ -223,8 +233,17 @@ pub fn resolve_capture_path(run_ref: str, raw_dir: str, require_idx: bool) -> Op
         let st_opt: Option<std.sys.Stat> = try std.sys.Fs.lstat(full)
         let .Some(st) = st_opt else { continue }
         if !(st.kind is .File) { continue }
-        if st.modified.ns > best_ns || (st.modified.ns == best_ns && full > best) {
+        let (wall, mono) = parse_capture_order(entry.name)
+        let newer = st.modified.ns > best_ns
+            || (st.modified.ns == best_ns
+                && (wall > best_wall
+                    || (wall == best_wall
+                        && (mono > best_mono
+                            || (mono == best_mono && full > best)))))
+        if newer {
             best_ns = st.modified.ns
+            best_wall = wall
+            best_mono = mono
             best = full
         }
     }

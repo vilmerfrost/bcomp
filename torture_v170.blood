@@ -21,11 +21,11 @@ pub fn run_torture_22_f61_exit_raw_expand_tiny() -> TortureCaseResult
     }
 
     // 2. P11 tiny pass-through: <= 8 lines and <= 512 bytes, clean exit 0 -> zero [bcomp:] framing,
-    //    no raw file created, AND secrets are STILL redacted!
+    //    no raw file created when --save-raw-dir is omitted, AND secrets are STILL redacted!
+    //    When --save-raw-dir IS explicitly set, stdout still has zero framing AND the redacted capture is saved.
     let tiny = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
         program: "/bin/sh",
         args: ["-c", "echo 'PASS: test_1'; echo 'PASS: test_2'; echo 'PASS: test_3'; echo 'API_KEY=tiny_secret_999'"],
-        save_raw_dir: work.clone(),
         pulse_secs: 0,
     }, false)
     let tiny_out = std.text.from_utf8_lossy(tiny.stdout.view_of())
@@ -33,6 +33,20 @@ pub fn run_torture_22_f61_exit_raw_expand_tiny() -> TortureCaseResult
         || tiny_out.contains("[test:") || tiny_out.contains("tiny_secret_999")
         || !tiny_out.contains("API_KEY=[REDACTED]") {
         bad.push("tiny passthrough")
+    }
+    let tiny_dir = std.path.join(work, "tiny_explicit_save")
+    let tiny_saved = bcomp.filter.run_wrapped_command_captured(bcomp.filter.RunOptions {
+        program: "/bin/sh",
+        args: ["-c", "echo 'PASS: test_1'; echo 'API_KEY=tiny_secret_999'"],
+        save_raw_dir: tiny_dir.clone(),
+        pulse_secs: 0,
+    }, false)
+    let tiny_saved_out = std.text.from_utf8_lossy(tiny_saved.stdout.view_of())
+    let tiny_saved_raw = std.text.from_utf8_lossy((bcomp.filter.read_raw_capture("latest", tiny_dir, true) ?? []).view_of())
+    if tiny_saved.exit_code != 0 || tiny_saved.raw_path.is_empty() || tiny_saved_out.contains("[bcomp:")
+        || tiny_saved_out.contains("tiny_secret_999") || !tiny_saved_out.contains("API_KEY=[REDACTED]")
+        || tiny_saved_raw.contains("tiny_secret_999") || !tiny_saved_raw.contains("API_KEY=[REDACTED]") {
+        bad.push("tiny explicit save-raw-dir")
     }
 
     // 3. Raw retrieval (`read_raw_capture`) + session-qualified `expand F1@<run>` + ANSI stripping

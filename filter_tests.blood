@@ -2908,3 +2908,120 @@ test "run saves and indexes captures on explicit save-raw-dir or failing force-c
         assert read_raw_capture("latest", verb_dir, true).is_none()
     }
 }
+
+test "run --save-raw-dir saves tiny, empty, and json runs as latest while skipping binary" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-tiny-save-raw-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Tiny successful command persists redacted capture and resolves via `raw latest`
+        let cap_dir = tmp.join("captures")?
+        let r1 = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'ok\\n'"],
+            pulse_secs: 0,
+        }, false)
+        assert r1.exit_code == 0 && !r1.raw_path.is_empty()
+        assert std.text.from_utf8_lossy(r1.stdout.view_of()) == "ok\n"
+        assert std.text.from_utf8_lossy((read_raw_capture("latest", cap_dir, true) ?? []).view_of()) == "ok\n"
+
+        // 2. Subsequent tiny command with secret overwrites `latest` (no stale previous output, secret redacted)
+        let r2 = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'fresh API_KEY=tiny_canary_secret_99\\n'"],
+            pulse_secs: 0,
+        }, false)
+        assert r2.exit_code == 0 && !r2.raw_path.is_empty()
+        let out2 = std.text.from_utf8_lossy(r2.stdout.view_of())
+        let latest2 = std.text.from_utf8_lossy((read_raw_capture("latest", cap_dir, true) ?? []).view_of())
+        assert out2 == "fresh API_KEY=[REDACTED]\n"
+        assert latest2 == "fresh API_KEY=[REDACTED]\n"
+        assert !latest2.contains("tiny_canary_secret_99")
+
+        // 3. Vitest capture followed immediately by generic tiny command: `latest` MUST resolve to the newer tiny run
+        let r_vit = run_wrapped_command_captured(RunOptions {
+            kind: .Vitest,
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'FAIL a.test.js\\nTests: 1 failed\\n' >&2; exit 1"],
+            pulse_secs: 0,
+        }, false)
+        assert r_vit.exit_code == 1 && !r_vit.raw_path.is_empty()
+        let r_after = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'newer_tiny\\n'"],
+            pulse_secs: 0,
+        }, false)
+        assert r_after.exit_code == 0 && !r_after.raw_path.is_empty()
+        assert std.text.from_utf8_lossy((read_raw_capture("latest", cap_dir, true) ?? []).view_of()) == "newer_tiny\n"
+
+        // 4. Empty successful command (normal and --force-compress) saves empty 0-byte capture as `latest`
+        let r_empty = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "true"],
+            pulse_secs: 0,
+        }, false)
+        assert r_empty.exit_code == 0 && !r_empty.raw_path.is_empty()
+        let empty_latest = read_raw_capture("latest", cap_dir, true)
+        assert empty_latest is .Some(eb) && eb.is_empty()
+
+        let r_empty_fc = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "true"],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        assert r_empty_fc.exit_code == 0 && !r_empty_fc.raw_path.is_empty()
+        let empty_fc_latest = read_raw_capture("latest", cap_dir, true)
+        assert empty_fc_latest is .Some(efc) && efc.is_empty()
+
+        // 5. Non-binary JSON auto-bypass still emits exact JSON and saves capture as `latest`
+        let r_json = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: cap_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf '{\"ok\":true}\\n'"],
+            pulse_secs: 0,
+        }, false)
+        assert r_json.exit_code == 0 && r_json.bypassed && !r_json.raw_path.is_empty()
+        assert std.text.from_utf8_lossy(r_json.stdout.view_of()) == "{\"ok\":true}\n"
+        assert std.text.from_utf8_lossy((read_raw_capture("latest", cap_dir, true) ?? []).view_of()) == "{\"ok\":true}\n"
+
+        // 6. Binary passthrough (stdout or stderr, normal or --force-compress) keeps exact bytes and writes ZERO captures
+        let bin_dir = tmp.join("binary_caps")?
+        let r_bin = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: bin_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'A\\000B\\377'"],
+            pulse_secs: 0,
+        }, false)
+        assert r_bin.exit_code == 0 && r_bin.bypassed && r_bin.raw_path.is_empty()
+        assert r_bin.stdout == [65u8, 0u8, 66u8, 255u8]
+        assert read_raw_capture("latest", bin_dir, true).is_none()
+
+        let r_bin_fc = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: bin_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'A\\000B\\377'"],
+            force_compress: true,
+            pulse_secs: 0,
+        }, false)
+        assert r_bin_fc.exit_code == 0 && r_bin_fc.bypassed && r_bin_fc.raw_path.is_empty()
+        assert r_bin_fc.stdout == [65u8, 0u8, 66u8, 255u8]
+        assert read_raw_capture("latest", bin_dir, true).is_none()
+
+        let r_bin_err = run_wrapped_command_captured(RunOptions {
+            save_raw_dir: bin_dir.clone(),
+            program: "/bin/sh",
+            args: ["-c", "printf 'X\\000Y\\377' >&2"],
+            pulse_secs: 0,
+        }, false)
+        assert r_bin_err.exit_code == 0 && r_bin_err.bypassed && r_bin_err.raw_path.is_empty()
+        assert r_bin_err.stderr == [88u8, 0u8, 89u8, 255u8]
+        assert read_raw_capture("latest", bin_dir, true).is_none()
+    }
+}
