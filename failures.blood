@@ -37,7 +37,9 @@ struct FailureScan {
     progress_only: Vec<bool> = [],
     row_runner: Vec<RunnerKind> = [],
     pytest_section_key: Vec<str> = [],
+    pytest_section_error: Vec<bool> = [],
     pytest_needs_section: Vec<str> = [],
+    pytest_needs_error: Vec<bool> = [],
     offset: u64 = 0,
     current: Option<u64> = .None,
     capture: bool = false,
@@ -47,6 +49,7 @@ struct FailureScan {
     job: str = "",
     job_js_runner: RunnerKind = .Unknown,
     job_row_start: u64 = 0,
+    suite_row_start: u64 = 0,
 }
 
 fn before(s: str, separator: str) -> str {
@@ -106,9 +109,23 @@ fn pytest_nodeid_qual(nodeid: str) -> str {
     }
 }
 
+priv fn is_pytest_error_heading(heading: str) -> bool {
+    let trimmed = heading.trim()
+    strip_pytest_error_prefix(trimmed) != trimmed
+}
+
+priv fn is_pytest_error_line(t: str) -> bool {
+    t.starts_with("ERROR ") || t.ends_with(" ERROR") || t.contains(" ERROR [")
+}
+
 fn is_js_test_file(file: str) -> bool {
     file.contains(".test.") || file.contains(".spec.") || file.ends_with(".ts") || file.ends_with(".js")
         || file.ends_with(".tsx") || file.ends_with(".jsx") || file.ends_with(".vue")
+}
+
+priv fn is_js_failure_name(name: str) -> bool {
+    let file = before(name, " > ")
+    !file.contains(".py") && !file.contains("::") && is_js_test_file(file)
 }
 
 fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
@@ -117,7 +134,9 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
         let target = strip_pytest_error_prefix(name)
         return "btest pytest -k ${shell_arg(target)}"
     }
-    if name.contains(".py") || name.contains("::") { return "btest pytest ${shell_arg(name)}" }
+    if !(runner is .Jest) && !(runner is .Vitest) && (name.contains(".py") || name.contains("::")) {
+        return "btest pytest ${shell_arg(name)}"
+    }
     if name.starts_with("-") {
         return if runner is .Jest { "jest -t ${shell_arg(name)}" } else { "vitest run -t ${shell_arg(name)}" }
     }
@@ -138,6 +157,10 @@ fn rerun_for(name: str, script: str, runner: RunnerKind) -> str {
     if runner is .Jest {
         let clean = name.replace(" > ", " ").replace(" › ", " ")
         return "jest -t ${shell_arg(clean)}"
+    }
+    if runner is .Vitest {
+        let clean = name.replace(" > ", " ").replace(" › ", " ")
+        return "vitest run -t ${shell_arg(clean)}"
     }
     if !script.is_empty() && !script.starts_with("-") { return "bash ${shell_arg(script)}" }
     if file.ends_with(".sh") { return "bash ${shell_arg(file)}" }
@@ -258,7 +281,7 @@ fn diff_row(t: str) -> bool {
         || t.starts_with("E +") || t.starts_with("E -")
 }
 
-fn push_failure_row(
+priv fn push_failure_row(
     mut scan: FailureScan,
     name: str,
     start: u64,
@@ -266,7 +289,9 @@ fn push_failure_row(
     runner: RunnerKind,
     progress_only: bool,
     section_key: str,
+    section_error: bool,
     needs_section: str,
+    needs_error: bool,
 ) -> u64 {
     let i = scan.rows.len()
     scan.rows.push(IndexedFailure { id: "F${i + 1}", name: name.clone(), rerun: rerun_for(name, scan.script, runner) })
@@ -274,8 +299,99 @@ fn push_failure_row(
     scan.progress_only.push(progress_only)
     scan.row_runner.push(runner)
     scan.pytest_section_key.push(section_key.clone())
+    scan.pytest_section_error.push(section_error)
     scan.pytest_needs_section.push(needs_section.clone())
+    scan.pytest_needs_error.push(needs_error)
     i
+}
+
+priv fn drop_failure_row(mut scan: FailureScan, drop_idx: u64) {
+    let n = scan.rows.len()
+    if drop_idx >= n { return }
+    let new_rows: Vec<IndexedFailure> = Vec.with_capacity(n - 1)
+    let new_ranges: Vec<(u64, u64)> = Vec.with_capacity(n - 1)
+    let new_prog: Vec<bool> = Vec.with_capacity(n - 1)
+    let new_runner: Vec<RunnerKind> = Vec.with_capacity(n - 1)
+    let new_skey: Vec<str> = Vec.with_capacity(n - 1)
+    let new_serr: Vec<bool> = Vec.with_capacity(n - 1)
+    let new_nkey: Vec<str> = Vec.with_capacity(n - 1)
+    let new_nerr: Vec<bool> = Vec.with_capacity(n - 1)
+    for k in 0u64..n {
+        if k == drop_idx { continue }
+        let new_i = new_rows.len()
+        let diff_copy: Vec<str> = Vec.with_capacity(scan.rows[k].diff.len())
+        for d in scan.rows[k].diff { diff_copy.push(d.clone()) }
+        new_rows.push(IndexedFailure {
+            id: "F${new_i + 1}",
+            name: scan.rows[k].name.clone(),
+            assertion: scan.rows[k].assertion.clone(),
+            frame: scan.rows[k].frame.clone(),
+            diff: move diff_copy,
+            rerun: scan.rows[k].rerun.clone(),
+        })
+        new_ranges.push(scan.ranges[k])
+        new_prog.push(scan.progress_only[k])
+        new_runner.push(scan.row_runner[k])
+        new_skey.push(scan.pytest_section_key[k].clone())
+        new_serr.push(scan.pytest_section_error[k])
+        new_nkey.push(scan.pytest_needs_section[k].clone())
+        new_nerr.push(scan.pytest_needs_error[k])
+    }
+    scan.rows = move new_rows
+    scan.ranges = move new_ranges
+    scan.progress_only = move new_prog
+    scan.row_runner = move new_runner
+    scan.pytest_section_key = move new_skey
+    scan.pytest_section_error = move new_serr
+    scan.pytest_needs_section = move new_nkey
+    scan.pytest_needs_error = move new_nerr
+
+    let new_names: Map<str, u64> = Map.new()
+    for k in scan.names.keys_view() {
+        if (try scan.names.get(k)) is .Ok(idx) && idx != drop_idx {
+            new_names.insert(k.clone(), if idx > drop_idx { idx - 1 } else { idx })
+        }
+    }
+    scan.names = move new_names
+
+    let new_prog_raw: Map<str, u64> = Map.new()
+    for k in scan.progress_raw.keys_view() {
+        if (try scan.progress_raw.get(k)) is .Ok(idx) && idx != drop_idx {
+            new_prog_raw.insert(k.clone(), if idx > drop_idx { idx - 1 } else { idx })
+        }
+    }
+    scan.progress_raw = move new_prog_raw
+
+    if scan.current is .Some(c) {
+        if c == drop_idx {
+            scan.current = .None
+        } else if c > drop_idx {
+            scan.current = .Some(c - 1)
+        }
+    }
+    if scan.job_row_start > drop_idx { scan.job_row_start -= 1 }
+    if scan.suite_row_start > drop_idx { scan.suite_row_start -= 1 }
+}
+
+priv fn fold_and_drop_pytest_dup(mut scan: FailureScan, keep_idx: u64, drop_idx: u64) -> u64 {
+    if drop_idx == keep_idx || drop_idx >= scan.rows.len() || keep_idx >= scan.rows.len() {
+        return keep_idx
+    }
+    if scan.rows[keep_idx].assertion.is_empty() && !scan.rows[drop_idx].assertion.is_empty() {
+        scan.rows[keep_idx].assertion = scan.rows[drop_idx].assertion.clone()
+    }
+    if scan.rows[keep_idx].frame.is_empty() && !scan.rows[drop_idx].frame.is_empty() {
+        scan.rows[keep_idx].frame = scan.rows[drop_idx].frame.clone()
+    }
+    if scan.rows[keep_idx].diff.is_empty() && !scan.rows[drop_idx].diff.is_empty() {
+        let diff_copy: Vec<str> = Vec.with_capacity(scan.rows[drop_idx].diff.len())
+        for line in scan.rows[drop_idx].diff {
+            diff_copy.push(line.clone())
+        }
+        scan.rows[keep_idx].diff = move diff_copy
+    }
+    drop_failure_row(mut scan, drop_idx)
+    if keep_idx > drop_idx { keep_idx - 1 } else { keep_idx }
 }
 
 fn mark_job_jest(mut scan: FailureScan) {
@@ -283,12 +399,33 @@ fn mark_job_jest(mut scan: FailureScan) {
     for i in scan.job_row_start..scan.rows.len() {
         if scan.row_runner[i] is .Unknown {
             let name = scan.rows[i].name
-            if !name.contains(".py") && !name.contains("::") && is_js_test_file(before(name, " > ")) {
+            if is_js_failure_name(name) {
                 scan.row_runner[i] = .Jest
                 scan.rows[i].rerun = rerun_for(name, scan.script, .Jest)
             }
         }
     }
+}
+
+priv fn mark_suite_vitest(mut scan: FailureScan) {
+    let start = if scan.job_row_start < scan.suite_row_start { scan.job_row_start } else { scan.suite_row_start }
+    for i in start..scan.rows.len() {
+        if scan.row_runner[i] is .Pytest { continue }
+        let name = scan.rows[i].name
+        if !is_js_failure_name(name) { continue }
+        if (scan.row_runner[i] is .Unknown) || (i >= scan.suite_row_start && scan.row_runner[i] is .Jest) {
+            scan.row_runner[i] = .Vitest
+            scan.rows[i].rerun = rerun_for(name, scan.script, .Vitest)
+        }
+    }
+}
+
+priv fn reset_js_suite_state(mut scan: FailureScan) {
+    scan.job_js_runner = .Unknown
+    scan.job_row_start = scan.rows.len()
+    scan.suite_row_start = scan.rows.len()
+    scan.suite = ""
+    scan.current = .None
 }
 
 fn start_failure(mut scan: FailureScan, name: str, start: u64, end: u64, runner: RunnerKind) {
@@ -303,12 +440,14 @@ fn start_failure(mut scan: FailureScan, name: str, start: u64, end: u64, runner:
     }
     let eff_runner = if !(runner is .Unknown) {
         runner
-    } else if scan.job_js_runner is .Jest && !name.contains(".py") && !name.contains("::") && is_js_test_file(before(name, " > ")) {
+    } else if scan.job_js_runner is .Jest && is_js_failure_name(name) {
         RunnerKind.Jest
+    } else if scan.job_js_runner is .Vitest && is_js_failure_name(name) {
+        RunnerKind.Vitest
     } else {
         RunnerKind.Unknown
     }
-    let i = push_failure_row(mut scan, name, start, end, eff_runner, false, "", "")
+    let i = push_failure_row(mut scan, name, start, end, eff_runner, false, "", false, "", false)
     scan.names.insert(name.clone(), i)
     scan.current = .Some(i)
     scan.capture = true
@@ -363,10 +502,12 @@ fn find_unique_vitest_suffix_row(scan: FailureScan, suffix: str) -> Option<u64> 
 fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64, runner: RunnerKind) {
     if t.starts_with("___") {
         let key = normalize_pytest_heading(name)
+        let sec_is_error = is_pytest_error_heading(name)
         if !key.is_empty() {
             for i in 0u64..scan.rows.len() {
-                if scan.pytest_needs_section[i] == key {
+                if scan.pytest_needs_section[i] == key && scan.pytest_needs_error[i] == sec_is_error {
                     scan.pytest_needs_section[i] = ""
+                    scan.pytest_needs_error[i] = false
                     scan.row_runner[i] = .Pytest
                     scan.current = .Some(i)
                     scan.capture = true
@@ -375,27 +516,42 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64, ru
                 }
             }
         }
-        let i = push_failure_row(mut scan, name, start, end, .Pytest, false, key, "")
+        let i = push_failure_row(mut scan, name, start, end, .Pytest, false, key, sec_is_error, "", false)
         scan.current = .Some(i)
         scan.capture = true
         return
     }
-    if name.contains("::") {
+    if name.contains("::") && !(runner is .Jest) && !(runner is .Vitest) {
         let is_summary = t.starts_with("FAILED ") || t.starts_with("ERROR ")
+        let is_error = is_pytest_error_line(t)
         let qual = pytest_nodeid_qual(name)
         if (try scan.names.get(name)) is .Ok(i) {
-            scan.row_runner[i] = .Pytest
-            scan.current = .Some(i)
+            let target = i
+            if is_summary && !qual.is_empty() {
+                let dup_idx: Option<u64> = .None
+                for j in 0u64..scan.rows.len() {
+                    if j != target && scan.pytest_section_key[j] == qual && scan.pytest_section_error[j] == is_error {
+                        dup_idx = .Some(j)
+                        break
+                    }
+                }
+                if dup_idx is .Some(j) {
+                    target = fold_and_drop_pytest_dup(mut scan, target, j)
+                }
+            }
+            scan.row_runner[target] = .Pytest
+            scan.current = .Some(target)
             scan.capture = false
-            if is_summary && (try t.find(" - ")) is .Ok(at) && scan.rows[i].assertion.is_empty() {
-                scan.rows[i].assertion = t[at + 3..t.len()].clone()
+            if is_summary && (try t.find(" - ")) is .Ok(at) && scan.rows[target].assertion.is_empty() {
+                scan.rows[target].assertion = t[at + 3..t.len()].clone()
             }
             return
         }
         if !qual.is_empty() {
             for i in 0u64..scan.rows.len() {
-                if scan.pytest_section_key[i] == qual {
+                if scan.pytest_section_key[i] == qual && scan.pytest_section_error[i] == is_error {
                     scan.pytest_section_key[i] = ""
+                    scan.pytest_section_error[i] = false
                     scan.rows[i].name = name.clone()
                     scan.row_runner[i] = .Pytest
                     scan.rows[i].rerun = rerun_for(name, scan.script, .Pytest)
@@ -410,7 +566,8 @@ fn start_test(mut scan: FailureScan, name: str, t: str, start: u64, end: u64, ru
             }
         }
         let needs = if !is_summary { qual } else { "" }
-        let i = push_failure_row(mut scan, name, start, end, .Pytest, false, "", needs)
+        let needs_err = if !is_summary { is_error } else { false }
+        let i = push_failure_row(mut scan, name, start, end, .Pytest, false, "", false, needs, needs_err)
         scan.names.insert(name.clone(), i)
         scan.current = .Some(i)
         scan.capture = true
@@ -557,6 +714,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         scan.job = job
         scan.job_js_runner = .Unknown
         scan.job_row_start = scan.rows.len()
+        scan.suite_row_start = scan.rows.len()
     }
     let t = payload.trim()
     if t.starts_with("##[error]") { t = t[9..t.len()].trim() }
@@ -566,12 +724,13 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         || t.starts_with("Ran all test suites") {
         finish_suite(mut scan)
         mark_job_jest(mut scan)
-        scan.current = .None
+        reset_js_suite_state(mut scan)
         return
     }
     if (t.starts_with("Test Files ") || t.starts_with("Test Files:")) && is_labeled_tests_summary(t) {
-        if scan.job_js_runner is .Unknown { scan.job_js_runner = .Vitest }
-        scan.current = .None
+        finish_suite(mut scan)
+        mark_suite_vitest(mut scan)
+        reset_js_suite_state(mut scan)
         return
     }
     if passed_row(t) || skipped_row(t) || pytest_status(t, " PASSED") || pytest_status(t, " SKIPPED")
@@ -608,6 +767,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
             finish_suite(mut scan)
             scan.suite = name.clone()
             scan.pending_suite = .Some((start, end))
+            scan.suite_row_start = scan.rows.len()
             scan.current = .None
             return
         }
@@ -635,7 +795,7 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
                 }
                 return
             }
-            let i = push_failure_row(mut scan, name, start, end, .Jest, false, "", "")
+            let i = push_failure_row(mut scan, name, start, end, .Jest, false, "", false, "", false)
             scan.names.insert(name.clone(), i)
             scan.current = .Some(i)
             scan.capture = true
@@ -651,7 +811,10 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
             // Keep the first ID, promote to the exact canonical FAIL title, and capture the detail section.
             if match_vitest_fail_target(scan, name) is .Some(i) {
                 let prev = scan.rows[i].name.clone()
-                if !(row_runner is .Unknown) { scan.row_runner[i] = row_runner }
+                if !(row_runner is .Unknown) {
+                    scan.row_runner[i] = row_runner
+                    scan.rows[i].rerun = rerun_for(scan.rows[i].name, scan.script, row_runner)
+                }
                 if prev != name {
                     if (try scan.names.get(prev)) is .Ok(prev_i) && prev_i == i {
                         let _ = scan.names.remove(prev)
@@ -711,8 +874,20 @@ fn scan_row(mut scan: FailureScan, line: str, start: u64, end: u64) {
         start_failure(mut scan, title, start, end, .Unknown)
     }
     let .Some(i) = scan.current else { return }
-    if t.starts_with("❯ ") && scan.row_runner[i] is .Unknown {
-        scan.row_runner[i] = .Vitest
+    if t.starts_with("❯ ") && !(scan.row_runner[i] is .Pytest) {
+        let name = scan.rows[i].name
+        if is_js_failure_name(name) || scan.row_runner[i] is .Unknown {
+            if !(scan.row_runner[i] is .Vitest) {
+                scan.row_runner[i] = .Vitest
+                scan.rows[i].rerun = rerun_for(name, scan.script, .Vitest)
+            }
+            if scan.job_js_runner is .Unknown || scan.job_js_runner is .Jest {
+                scan.job_js_runner = .Vitest
+            }
+            if i >= scan.suite_row_start {
+                mark_suite_vitest(mut scan)
+            }
+        }
     }
     let frame = project_frame(t)
     let diff = diff_row(t)

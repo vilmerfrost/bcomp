@@ -1369,7 +1369,48 @@ priv fn check_cold_stress_6_regressions(work: str, mut bad: Vec<str>)
         bad.push("cs6 vitest control rerun")
     }
 
-    // 4. `hook --help` footer consistency + live CLI checks
+    // 4. QA regressions: pytest ERROR/FAILED phase separation, repeated pytest dedup,
+    //    Jest->Vitest suite reset/override, and `.py` inside Jest/Vitest test titles.
+    let phase_dir = std.path.join(work, "cs6_qa_phase")
+    let phase_log = "a.py::test_x FAILED [ 50%]\nb.py::test_x ERROR [100%]\n___ ERROR at setup of test_x ___\nE   fixture b\n___ test_x ___\nE   failure a\nFAILED a.py::test_x - failure a\nERROR b.py::test_x - fixture b\n"
+    let ci_phase = bcomp.filter.ci_report(std.bytes.of_str(phase_log).view_of(), true, phase_dir) ?? ""
+    let pe1 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F1", "", phase_dir, true) ?? []).view_of())
+    let pe2 = std.text.from_utf8_lossy((bcomp.filter.expand_failure_opts("F2", "", phase_dir, true) ?? []).view_of())
+    if !ci_phase.contains("\"id\":\"F1\",\"name\":\"a.py::test_x\",\"assertion\":\"E   failure a\"")
+        || !ci_phase.contains("\"id\":\"F2\",\"name\":\"b.py::test_x\",\"assertion\":\"E   fixture b\"")
+        || pe1 != "___ test_x ___\nE   failure a\n"
+        || pe2 != "___ ERROR at setup of test_x ___\nE   fixture b\n"
+    {
+        bad.push("cs6 qa pytest phase alignment")
+    }
+
+    let rep_dir = std.path.join(work, "cs6_qa_repeat")
+    let rep_log = "___ test_x ___\nE   foo\nFAILED a.py::test_x\n___ test_x ___\nE   foo\nFAILED a.py::test_x\n"
+    let ci_rep = bcomp.filter.ci_report(std.bytes.of_str(rep_log).view_of(), true, rep_dir) ?? ""
+    if !ci_rep.contains("\"id\":\"F1\",\"name\":\"a.py::test_x\",\"assertion\":\"E   foo\"")
+        || ci_rep.contains("\"F2\"")
+        || bcomp.filter.expand_failure_opts("F2", "", rep_dir, true).is_some()
+    {
+        bad.push("cs6 qa repeated pytest dedup")
+    }
+
+    let jv_dir = std.path.join(work, "cs6_qa_jest_vitest")
+    let jv_log = " FAIL  a.test.js\n  ● saves\nTest Suites: 1 failed, 1 total\n FAIL  b.test.ts\nError: crashed\n ❯ src/b.ts:1:2\n Test Files  1 failed (1)\n"
+    let ci_jv = bcomp.filter.ci_report(std.bytes.of_str(jv_log).view_of(), true, jv_dir) ?? ""
+    if !ci_jv.contains("\"name\":\"a.test.js > saves\",\"assertion\":\"\",\"frame\":\"\",\"diff\":[],\"rerun\":\"jest a.test.js -t saves\"")
+        || !ci_jv.contains("\"name\":\"b.test.ts\",\"assertion\":\"Error: crashed\",\"frame\":\"❯ src/b.ts:1:2\",\"diff\":[],\"rerun\":\"vitest run b.test.ts\"")
+    {
+        bad.push("cs6 qa jest->vitest isolation")
+    }
+
+    let py_t_dir = std.path.join(work, "cs6_qa_py_title")
+    let py_t_log = " FAIL  a.test.js\n  ● loads foo.py\n    Error: bad parse\nTest Suites: 1 failed, 1 total\n"
+    let ci_py_t = bcomp.filter.ci_report(std.bytes.of_str(py_t_log).view_of(), true, py_t_dir) ?? ""
+    if !ci_py_t.contains("\"rerun\":\"jest a.test.js -t 'loads foo.py'\"") || ci_py_t.contains("pytest") {
+        bad.push("cs6 qa py-in-jest-title")
+    }
+
+    // 5. `hook --help` footer consistency + live CLI checks
     let hook_h = bcomp.command_help("hook")
     if !hook_h.contains("Exit codes: 0 always") || hook_h.contains("2 bad flag") || hook_h.contains("1 cannot write output") {
         bad.push("cs6 hook help footer")

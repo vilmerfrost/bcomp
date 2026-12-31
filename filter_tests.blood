@@ -2224,3 +2224,109 @@ test "jest failures emit jest reruns while vitest controls preserve vitest rerun
         assert rep3.failures[0].rerun == "vitest run a.test.ts -t saves"
     }
 }
+
+test "pytest ERROR vs FAILED phase matching keeps same-name test sections aligned" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa-pytest-phase-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Verbose progress (`a.py::test_x FAILED`, `b.py::test_x ERROR`) + ERRORS before FAILURES
+        let verbose_phase = "a.py::test_x FAILED [ 50%]\nb.py::test_x ERROR [100%]\n___ ERROR at setup of test_x ___\nE   fixture b\n___ test_x ___\nE   failure a\nFAILED a.py::test_x - failure a\nERROR b.py::test_x - fixture b\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(verbose_phase).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 2
+        assert rep1.failures[0].id == "F1"
+        assert rep1.failures[0].name == "a.py::test_x"
+        assert rep1.failures[0].assertion == "E   failure a"
+        assert rep1.failures[0].rerun == "btest pytest a.py::test_x"
+        assert rep1.failures[1].id == "F2"
+        assert rep1.failures[1].name == "b.py::test_x"
+        assert rep1.failures[1].assertion == "E   fixture b"
+        assert rep1.failures[1].rerun == "btest pytest b.py::test_x"
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d1, true) ?? []).view_of())
+        let e2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d1, true) ?? []).view_of())
+        assert e1 == "___ test_x ___\nE   failure a\n"
+        assert e2 == "___ ERROR at setup of test_x ___\nE   fixture b\n"
+
+        // 2. Non-verbose (sections before summary, ERROR section before FAILED section)
+        let non_verbose = "___ ERROR at setup of test_x ___\nE   fixture b\n___ test_x ___\nE   failure a\nFAILED a.py::test_x - failure a\nERROR b.py::test_x - fixture b\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(non_verbose).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].name == "b.py::test_x"
+        assert rep2.failures[0].assertion == "E   fixture b"
+        assert rep2.failures[1].name == "a.py::test_x"
+        assert rep2.failures[1].assertion == "E   failure a"
+        let n1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d2, true) ?? []).view_of())
+        let n2 = std.text.from_utf8_lossy((expand_failure_opts("F2", "", d2, true) ?? []).view_of())
+        assert n1 == "___ ERROR at setup of test_x ___\nE   fixture b\n"
+        assert n2 == "___ test_x ___\nE   failure a\n"
+    }
+}
+
+test "repeated identical pytest failures deduplicate without leaving phantom entries" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa-pytest-repeat-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Exact repeated pytest failure emits single F1 (no phantom F2 `test_x`)
+        let rep_log = "___ test_x ___\nE   foo\nFAILED a.py::test_x\n___ test_x ___\nE   foo\nFAILED a.py::test_x\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(rep_log).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 1
+        assert rep1.failures[0].id == "F1"
+        assert rep1.failures[0].name == "a.py::test_x"
+        assert rep1.failures[0].assertion == "E   foo"
+        assert rep1.failures[0].rerun == "btest pytest a.py::test_x"
+        let e1 = std.text.from_utf8_lossy((expand_failure_opts("F1", "", d1, true) ?? []).view_of())
+        assert e1 == "___ test_x ___\nE   foo\n"
+        assert expand_failure_opts("F2", "", d1, true).is_none()
+
+        // 2. Repeated multi-test run still keeps distinct files separate and drops phantoms
+        let multi_rep = "___ test_x ___\nE   a1\n___ test_x ___\nE   b1\nFAILED a.py::test_x\nFAILED b.py::test_x\n___ test_x ___\nE   a1\n___ test_x ___\nE   b1\nFAILED a.py::test_x\nFAILED b.py::test_x\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(multi_rep).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].id == "F1"
+        assert rep2.failures[0].name == "a.py::test_x"
+        assert rep2.failures[0].assertion == "E   a1"
+        assert rep2.failures[1].id == "F2"
+        assert rep2.failures[1].name == "b.py::test_x"
+        assert rep2.failures[1].assertion == "E   b1"
+    }
+}
+
+test "jest suite state resets before subsequent vitest suite and .py in jest or vitest title keeps js rerun" {
+    provide { std.sys.Host, std.sys.ProcSys } {
+        let tmp = std.r#test.TempDir.with_prefix("bcomp-qa-jest-vitest-")?
+        defer std.r#test.TempDir.close(move tmp)?
+
+        // 1. Jest suite followed by Vitest suite with summary boundary
+        let seq = " FAIL  a.test.js\n  ● saves\nTest Suites: 1 failed, 1 total\n FAIL  b.test.ts\nError: crashed\n ❯ src/b.ts:1:2\n Test Files  1 failed (1)\n"
+        let d1 = tmp.join("d1")?
+        let rep1 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(seq).view_of(), true, d1) ?? "")?
+        assert rep1.failures.len() == 2
+        assert rep1.failures[0].name == "a.test.js > saves"
+        assert rep1.failures[0].rerun == "jest a.test.js -t saves"
+        assert rep1.failures[1].name == "b.test.ts"
+        assert rep1.failures[1].rerun == "vitest run b.test.ts"
+
+        // 2. Vitest markers override leaked Jest runner even without a Test Suites boundary
+        let no_boundary = " FAIL  a.test.js\n  ● saves\n FAIL  b.test.ts\nError: crashed\n ❯ src/b.ts:1:2\n Test Files  1 failed (1)\n"
+        let d2 = tmp.join("d2")?
+        let rep2 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(no_boundary).view_of(), true, d2) ?? "")?
+        assert rep2.failures.len() == 2
+        assert rep2.failures[0].rerun == "jest a.test.js -t saves"
+        assert rep2.failures[1].rerun == "vitest run b.test.ts"
+
+        // 3. `.py` inside Jest or Vitest test titles never switches rerun to `btest pytest`
+        let py_titles = " FAIL  a.test.js\n  ● loads foo.py\n    Error: bad parse\nTest Suites: 1 failed, 1 total\n FAIL  b.test.ts > loads bar.py\nError: bad parse\n ❯ src/b.ts:4:2\n Test Files  1 failed (1)\n"
+        let d3 = tmp.join("d3")?
+        let rep3 = std.json.decode<CiReport>(ci_report(std.bytes.of_str(py_titles).view_of(), true, d3) ?? "")?
+        assert rep3.failures.len() == 2
+        assert rep3.failures[0].rerun == "jest a.test.js -t 'loads foo.py'"
+        assert !rep3.failures[0].rerun.contains("pytest")
+        assert rep3.failures[1].rerun == "vitest run b.test.ts -t 'loads bar.py'"
+        assert !rep3.failures[1].rerun.contains("pytest")
+    }
+}
