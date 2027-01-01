@@ -7,7 +7,7 @@ pub const PACK_MAGIC_0: u8 = 66u8 // 'B'
 pub const PACK_MAGIC_1: u8 = 67u8 // 'C'
 pub const PACK_MAGIC_2: u8 = 80u8 // 'P'
 pub const PACK_MAGIC_3: u8 = 75u8 // 'K'
-pub const PACK_CACHE_VERSION: u32 = 10u32
+pub const PACK_CACHE_VERSION: u32 = 11u32
 
 pub const DEFAULT_BUDGET_TOKENS: u64 = 4000
 pub const MAX_INDEXABLE_FILE_BYTES: u64 = 1048576 // 1 MiB

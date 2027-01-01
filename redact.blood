@@ -1780,38 +1780,6 @@ priv fn match_invalid_generic_secret_kv(
     .Some((end_pos, "${head}[REDACTED]"))
 }
 
-// Work around bsafe 0.4.0 `hide_value` bounds trap when a line has an escaped quote (`\"` / `\'`)
-// after `=`/`:` and a bare closing quote at end-of-line (`close + quote_len(q) > s.len()`).
-priv fn safe_bsafe_redact(s: str) -> str {
-    if !s.contains("\\\"") && !s.contains("\\'") {
-        return bsafe.redact.redact(s)
-    }
-    let out = std.bytes.Bytes.with_capacity(s.len())
-    let pos: u64 = 0
-    let n = s.len()
-    while pos < n {
-        let start = pos
-        while pos < n && s.byte(pos) != 10u8 {
-            pos = pos + 1
-        }
-        let line_end = pos
-        if pos < n && s.byte(pos) == 10u8 {
-            pos = pos + 1
-        }
-        let line = s[start..line_end]
-        if line.contains("\\\"") || line.contains("\\'") {
-            let red = redact_secrets(std.bytes.of_str(line).view_of())
-            out.push_bytes(red.view_of())
-        } else {
-            out.push_str(bsafe.redact.redact(line))
-        }
-        if line_end < pos {
-            out.push_byte(10u8)
-        }
-    }
-    out.to_str() ?? s.clone()
-}
-
 priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
     let prefix = "__BCOMP_TP_"
     while s.contains(prefix) {
@@ -1909,9 +1877,9 @@ priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
         i = i + 1
     }
     if slots.is_empty() {
-        return safe_bsafe_redact(s)
+        return bsafe.redact.redact(s)
     }
-    let redacted = safe_bsafe_redact(shielded.to_str() ?? s)
+    let redacted = bsafe.redact.redact(shielded.to_str() ?? s)
     restore_safe_placeholders(redacted, prefix, slots)
 }
 
@@ -1919,9 +1887,36 @@ priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
 /// Preserves benign type annotations (`token: str`) and harmless defaults (`token: str = ""`)
 /// while redacting hardcoded secret defaults (`token: str = "SECRET"` -> `token: str = "[REDACTED]"`)
 /// as well as multiline YAML block scalars and multiline JSON/YAML secret values.
+///
+/// A mark can change how the text behind it reads: in `token:a:\n b` the value `a:` looks like a nested mapping, and only
+/// `token:[REDACTED]\n b` shows that `b` belongs to the secret. So a text that changed is redacted again until it stays.
 pub fn redact_safe_text(s: str) -> str {
+    let out = redact_safe_once(s)
+    if out == s { return out }
+    for _ in 1..MAX_REDACT_PASSES {
+        let next = redact_safe_once(out)
+        if next == out { break }
+        out = move next
+    }
+    out
+}
+
+/// Two or three passes settle every text that the laws in `prop_laws_tests.blood` have tried.
+priv const MAX_REDACT_PASSES: u64 = 8
+
+priv fn redact_safe_once(s: str) -> str {
+    // Colors split a key from its value, so look at the text without them first. The colors stay when nothing is hidden.
+    if s.contains("\u{1B}") {
+        let plain = std.text.from_utf8_lossy(strip_ansi_only(s).view_of())
+        let safe = redact_plain_once(plain)
+        if safe != plain { return safe }
+    }
+    redact_plain_once(s)
+}
+
+priv fn redact_plain_once(s: str) -> str {
     if !s.contains(":") && !s.contains("=") {
-        return safe_bsafe_redact(s)
+        return bsafe.redact.redact(s)
     }
     redact_safe_bytes(s, s)
 }

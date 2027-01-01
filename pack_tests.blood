@@ -1072,7 +1072,7 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
             }
         }
 
-        // Verify binary pack cache (.idx + .det) uses version 10 and holds ZERO plaintext secret markers
+        // Verify binary pack cache (.idx + .det) uses version 11 and holds ZERO plaintext secret markers
         let repos_cache_dir = std.path.join(cache_dir, "repos")
         let cache_entries = std.sys.Fs.list(repos_cache_dir)?
         assert(cache_entries.len() >= 2)
@@ -1090,15 +1090,15 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
         }
         assert(!idx_path.is_empty() && !det_path.is_empty())
 
-        // Simulate a legacy v9 binary cache containing a leaked plaintext secret: upgrade to v10 MUST invalidate it!
+        // Simulate a legacy v10 binary cache containing a leaked plaintext secret: upgrade to v11 MUST invalidate it!
         let old_idx = std.sys.Fs.read(idx_path)?
-        assert(old_idx.len() >= 8 && old_idx[4] == 10u8 && old_idx[5] == 0u8)
-        old_idx[4] = 9u8 // downgrade header version from 10 to 9
+        assert(old_idx.len() >= 8 && old_idx[4] == 11u8 && old_idx[5] == 0u8)
+        old_idx[4] = 10u8 // downgrade header version from 11 to 10
         std.sys.Fs.write_atomic(idx_path, old_idx.view_of())?
         let old_det = std.sys.Fs.read(det_path)?
         let polluted = std.bytes.Bytes.with_capacity(old_det.len() + 32)
         polluted.push_bytes(old_det.view_of())
-        polluted.push_str("OLD_V9_PLAINTEXT_SECRET")
+        polluted.push_str("OLD_V10_PLAINTEXT_SECRET")
         std.sys.Fs.write_atomic(det_path, polluted.view_of())?
 
         let upgraded = bcomp.pack.run_pack(bcomp.pack.PackOptions {
@@ -1109,11 +1109,11 @@ test "pack_cold_stress_4_bicep_markdown_headings_and_binary_cache_schema_bump" {
             as_json: true,
         })
         assert(upgraded.ok && upgraded.cache_status == "cold")
-        assert(!upgraded.capsule.contains("OLD_V9_PLAINTEXT_SECRET"))
+        assert(!upgraded.capsule.contains("OLD_V10_PLAINTEXT_SECRET"))
         let fresh_idx = std.sys.Fs.read(idx_path)?
         let fresh_det = std.sys.Fs.read(det_path)?
-        assert(fresh_idx[4] == 10u8)
-        assert(!std.text.from_utf8_lossy(fresh_det.view_of()).contains("OLD_V9_PLAINTEXT_SECRET"))
+        assert(fresh_idx[4] == 11u8)
+        assert(!std.text.from_utf8_lossy(fresh_det.view_of()).contains("OLD_V10_PLAINTEXT_SECRET"))
 
         let warm_after = bcomp.pack.run_pack(bcomp.pack.PackOptions {
             repo: repo,

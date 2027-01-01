@@ -1017,8 +1017,8 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
         }
         if !idx_f.is_empty() {
             if (try std.sys.Fs.read(idx_f)) is .Ok(ib) {
-                if ib.len() >= 8 && ib[4] == 10u8 {
-                    ib[4] = 9u8
+                if ib.len() >= 8 && ib[4] == 11u8 {
+                    ib[4] = 10u8
                     let _ = try { std.sys.Fs.write_atomic(idx_f, ib.view_of())?; true } catch { std.sys.IoError { .. } => false }
                     let up = bcomp.pack.run_pack(bcomp.pack.PackOptions {
                         repo: p_repo.clone(),
@@ -1028,10 +1028,10 @@ priv fn check_cold_stress_4_regressions(work: str, mut bad: Vec<str>)
                         as_json: true,
                     })
                     if !up.ok || up.cache_status != "cold" {
-                        bad.push("cs4 v9 cache invalidation")
+                        bad.push("cs4 v10 cache invalidation")
                     }
                 } else {
-                    bad.push("cs4 pack cache version != 10")
+                    bad.push("cs4 pack cache version != 11")
                 }
             }
         }

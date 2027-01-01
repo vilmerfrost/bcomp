@@ -4310,6 +4310,10 @@ priv fn find_subslice_ascii(raw: [u8], from: u64, limit: u64, needle: str) -> Op
     .None
 }
 
+/// Whether `raw` has an OSC sequence (`ESC ]`): a terminal title or a link. Without escapes its text is gone, so a secret
+/// in it (`ESC ]8;;https://user:SECRET@host/`) shows only in the raw bytes.
+priv fn has_osc(raw: [u8]) -> bool { find_subslice_ascii(raw, 0, raw.len(), "\u{1B}]").is_some() }
+
 pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
     if std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len() {
         let stripped = strip_ansi_only(raw)
@@ -4318,7 +4322,7 @@ pub fn redact_secrets(raw: [u8]) -> Vec<u8> {
                 return safe
             }
         }
-        return clone_slice_to_vec(raw)
+        if !has_osc(raw) { return clone_slice_to_vec(raw) }
     }
     let out = std.bytes.Bytes.with_capacity(raw.len())
     let _ = redact_range_inner(raw, 0, raw.len(), mut out, false)
@@ -4343,7 +4347,8 @@ priv fn redact_if_needed_raw(raw: [u8]) -> Option<Vec<u8>> {
 priv fn redact_if_needed(raw: [u8]) -> Option<Vec<u8>> {
     if std.bytes.find_byte(raw, 0, raw.len(), 27u8) < raw.len() {
         let stripped = strip_ansi_only(raw)
-        return redact_if_needed_raw(stripped.view_of())
+        let safe = redact_if_needed_raw(stripped.view_of())
+        if safe.is_some() || !has_osc(raw) { return safe }
     }
     redact_if_needed_raw(raw)
 }
@@ -4415,7 +4420,11 @@ priv fn redact_stream_chunk(raw: [u8], pos: u64, stop: u64, mut out: std.bytes.B
             return eff_stop
         }
     }
-    out.push_bytes(raw[pos..eff_stop])
+    if has_osc(raw[pos..eff_stop]) {
+        let _ = redact_range(raw[pos..eff_stop], 0, eff_stop - pos, mut out)
+    } else {
+        out.push_bytes(raw[pos..eff_stop])
+    }
     eff_stop
 }
 

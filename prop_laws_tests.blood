@@ -1,0 +1,207 @@
+namespace bcomp.filter
+
+// Laws of the redactors and of the bounded capture, held against random values from `bsafe.prop`. Everything follows from
+// the seed, so a failure comes back exactly and arrives as its smallest value. To look further, raise the seeds, and keep
+// what you find as an exact case below. Every secret in this file is made up.
+
+const CANARY: str = "FAKECANARY64321"
+
+const KEYS: [str; 10] = ["password", "token", "API_KEY", "client_secret", "authorization", "AWS_SECRET_ACCESS_KEY", "const secret", "param password", "\"api_key\"", "'secret'"]
+const SEPARATORS: [str; 12] = [":", ": ", "=", " = ", "?: ", ": |\n  ", ": >-\r\n    ", ":\n  ", "=\n", ": str = ", " string = ", ": Option<"]
+
+/// What a log or a source file puts around a secret: quotes, YAML, types, ANSI colors, all line ends and markup.
+const AROUND: [str; 36] = [
+    "\"", "'", "`", "\"\"\"", "'''", "\\\"", "\\", "\n", "\r\n", "\r", "\n  ", "\n\t", "\t", " ",
+    "str", "Optional[", ">", "]", "| None", "{", "}", "(", ")", ",", ";", "# ", "//", "+", "</b>", "<b>",
+    "[REDACTED]", "$${HOME}", "null", "\u{1B}[31m", "\u{1B}[0m", ":",
+]
+
+/// Keys with a value, in no order that a parser expects.
+priv fn any_secret_text(mut r: bsafe.prop.Rng) -> str {
+    let out: str = ""
+    for _ in 0..r.range_u64(1, 12) {
+        match r.range_u64(0, 8) {
+            0 => out.push(r.utf8_string(12)),
+            1 => out.push("hunter2"),
+            2 => out.push("\u{E5}\u{1F512}"),
+            3 | 4 => { out.push(KEYS[r.range_u64(0, KEYS.len())]); out.push(SEPARATORS[r.range_u64(0, SEPARATORS.len())]) },
+            _ => out.push(AROUND[r.range_u64(0, AROUND.len())]),
+        }
+    }
+    out
+}
+
+const PLANT_KINDS: u64 = 14
+
+/// The canary as a secret in the `kind`th form, over one line or more.
+priv fn plant(mut r: bsafe.prop.Rng, kind: u64) -> str {
+    let eol = if r.range_u64(0, 3) == 0 { "\r\n" } else { "\n" }
+    let key = ["API_KEY", "password", "token", "client_secret", "DB_PASSWORD"][r.range_u64(0, 5)]
+    let pad = "k".repeat(r.range_u64(0, 30))
+    match kind {
+        0 => "$key=$CANARY$eol",
+        1 => "$key=\"$CANARY\"$eol",
+        2 => "$key=\"first$eol$pad$eol$CANARY$eol last\"$eol",
+        3 => "$key='first$eol$CANARY$pad'$eol",
+        4 => "$key: |$eol  $pad$eol  $CANARY${eol}next: ok$eol",
+        5 => "$key:$eol  $pad$eol  $CANARY${eol}next: ok$eol",
+        6 => "-----BEGIN RSA PRIVATE KEY-----$eol$pad$eol$CANARY$eol-----END RSA PRIVATE KEY-----$eol",
+        7 => "{\"user\": \"a\", \"$key\": \"$CANARY\"}$eol",
+        8 => "\u{1B}[31m$key\u{1B}[0m=\u{1B}[32m$CANARY\u{1B}[0m$eol",
+        9 => "https://admin:$CANARY@db.example.test/app$eol",
+        10 => "$key=\"\"\"first$eol$CANARY$eol$pad\"\"\"$eol",
+        11 => "\u{1B}]0;$key=$CANARY\u{7}$eol",
+        12 => "\u{1B}]8;;https://a:$CANARY@h.test/\u{1B}\\link\u{1B}]8;;\u{1B}\\$eol",
+        _ => "Authorization: Bearer $CANARY$pad$eol",
+    }
+}
+
+/// Lines of an ordinary log, some of them longer than the small caps.
+priv fn noise(mut r: bsafe.prop.Rng) -> str {
+    let lines = ["ok test_a\n", "\n", "   at run (src/main.ts:10:4)\n", "compiling 3 files\r\n", "{\"level\":\"info\",\"msg\":\"up\"}\n", "- item: one\n",
+        "\u{1B}[32mPASS\u{1B}[0m suite\n", "error: it isn't here\n", "  indented: value\n", "\u{E5}\u{E4}\u{F6} \u{1F512}\n", "say \"hi\" and \\\"bye\\\"\n", "a = b\n"]
+    let out: str = ""
+    for _ in 0..r.range_u64(0, 8) {
+        if r.range_u64(0, 6) == 0 { out.push("0".repeat(r.range_u64(0, 90))); out.push("\n") } else { out.push(lines[r.range_u64(0, lines.len())]) }
+    }
+    out
+}
+
+priv fn planted_log(mut r: bsafe.prop.Rng) -> str {
+    let head = noise(mut r)
+    let kind = r.range_u64(0, PLANT_KINDS)
+    "$head${plant(mut r, kind)}${noise(mut r)}"
+}
+
+priv fn text_of(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+/// `data` pushed through a capture of `cap` bytes in the chunks that `cuts` gives.
+priv fn capture(data: [u8], cuts: [u64], cap: u64) -> Vec<u8> {
+    let b = bounded_capture_new(cap)
+    let at: u64 = 0
+    for c in cuts {
+        // A smaller place may stand behind a larger one after shrinking.
+        let to = std.num.max(at, std.num.min(c, data.len()))
+        bounded_capture_push(mut b, data[at..to])
+        at = to
+    }
+    bounded_capture_push(mut b, data[at..data.len()])
+    bounded_capture_assemble(move b)
+}
+
+priv fn stays(s: str) -> bsafe.prop.PropOutcome {
+    let once = redact_safe_text(s)
+    bsafe.prop.equal(redact_safe_text(once), once)
+}
+
+test "law: redact_safe_text twice changes nothing" {
+    for seed in 0u64..4 {
+        bsafe.prop.assert_prop(bsafe.prop.prop_check("keys and quotes", seed, 250, { mut r => any_secret_text(mut r) }, bsafe.prop.shrink_str, { s => stays(s) }))
+        bsafe.prop.assert_prop(bsafe.prop.prop_check_str("hostile text", seed, 100, 120, { s => stays(s) }))
+    }
+}
+
+test "law: a capture cut anywhere gives what one push gives" {
+    for seed in 0u64..4 {
+        bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("cuts", seed, 150, { mut r => r.bytes(300) }, { mut r => r.cuts(300) },
+            bsafe.prop.shrink_bytes, { xs, k => bsafe.prop.shrink_vec(xs, k, bsafe.prop.shrink_u64) },
+            { b, cuts =>
+                // Nothing is cut off at 300 bytes, so the capture is the input itself.
+                if capture(b, cuts, 300) != b { return bsafe.prop.holds(false, "a capture with room changed the bytes") }
+                bsafe.prop.equal(capture(b, cuts, 100), capture(b, [], 100))
+            }))
+    }
+}
+
+test "law: a cut-off capture never shows a secret" {
+    for cap in [64u64, 128, 256] {
+        for seed in 0u64..3 {
+            bsafe.prop.assert_prop(bsafe.prop.prop_check_pair("canary at cap $cap", seed, 120, { mut r => planted_log(mut r) }, { mut r => r.cuts(400) },
+                bsafe.prop.shrink_str, { xs, k => bsafe.prop.shrink_vec(xs, k, bsafe.prop.shrink_u64) },
+                { s, cuts =>
+                    // A shrunken text may hold the canary outside of any secret.
+                    if text_of(redact_secrets(s)).contains(CANARY) { return .Pass }
+                    let got = capture(s, cuts, cap)
+                    if text_of(redact_secrets(got)).contains(CANARY) { return bsafe.prop.holds(false, "the canary shows") }
+                    bsafe.prop.equal(text_of(got), text_of(capture(s, [], cap)))
+                }))
+        }
+    }
+}
+
+test "law: both redactors hide a secret in every form" {
+    for kind in 0..PLANT_KINDS {
+        // The law fails only with the canary in place, and a shrinker would take the key away from it.
+        bsafe.prop.assert_prop(bsafe.prop.prop_check("form $kind", kind, 15, { mut r => "${noise(mut r)}${plant(mut r, kind)}${noise(mut r)}" }, { s, k => bsafe.prop.shrink_none(s, k) }, { s =>
+            if text_of(redact_secrets(s)).contains(CANARY) { return bsafe.prop.holds(false, "redact_secrets shows it") }
+            bsafe.prop.holds(!redact_safe_text(s).contains(CANARY), "redact_safe_text shows it")
+        }))
+    }
+}
+
+/// Redacts and compresses `b` as every kind of output. A fault in one of them ends the test.
+priv fn ends(b: [u8]) -> bsafe.prop.PropOutcome {
+    let _ = redact_secrets(b)
+    let _ = strip_ansi_and_cr(b)
+    for k in [FilterKind.Auto, .Test, .Git, .Build, .Json, .Snapshot, .Search, .Mcp, .Vitest, .Tsc, .Ci, .Docker, .Blood, .Lint] {
+        let _ = filter_in_memory(b, FilterOptions { kind: k, threshold_bytes: 1, max_lines: 3 })
+    }
+    .Pass
+}
+
+test "law: no bytes stop the redactor or a compressor" {
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_bytes("any bytes", 1, 30, 300, { b => ends(b) }))
+    bsafe.prop.assert_prop(bsafe.prop.prop_check_str("hostile text", 2, 30, 600, { s =>
+        let _ = compact_long_generic_line(s)
+        ends(s)
+    }))
+}
+
+test "law: the random values reach the rules, so the laws above say something" {
+    let redacted: u64 = 0
+    let settled: u64 = 0
+    let cut: u64 = 0
+    for run in 0u64..200 {
+        let r = bsafe.prop.Rng.for_run(0, run)
+        let s = any_secret_text(mut r)
+        let once = redact_safe_once(s)
+        if once != s { redacted += 1 }
+        if redact_safe_once(once) != once { settled += 1 }
+        let p = bsafe.prop.Rng.for_run(0, run)
+        if planted_log(mut p).len() > 128 { cut += 1 }
+    }
+    let _ = dbg("$redacted texts redacted, $settled of them twice, and $cut logs cut off at 128 bytes, of 200 each")
+    assert redacted > 60 && settled > 0 && cut > 60
+}
+
+test "found by the laws: an escaped quote anywhere does not open a private key" {
+    // A workaround for an old `bsafe` redacted line by line behind `\"`, so only the first line of the key was hidden.
+    for s in ["\\\"\n-----BEGIN PRIVATE KEY-----\n$CANARY\n-----END PRIVATE KEY-----\n", "\\'\n-----BEGIN PRIVATE KEY-----\n$CANARY\n-----END PRIVATE KEY-----\n"] {
+        assert !redact_safe_text(s).contains(CANARY) && !text_of(redact_secrets(s)).contains(CANARY)
+    }
+    for s in ["\\\"-----BEGIN PRIVATE KEY-----", "\\'-----BEGIN PRIVATE KEY-----", "password=\\\"", "apikey\":\"\\\"", "apikey:\"\\\"\"a", "token:'\\\"'a"] {
+        assert stays(s) == .Pass
+    }
+}
+
+test "found by the laws: text behind a hidden value is hidden at once" {
+    for s in ["token:a:\n a", "\"apikey\":\"\n\" a", "{\"apikey\":\"\n\"a", "SECRET=\"\n\"a", "\"apikey\":\"\"a a=", "password:\n secret:a:", "authorization:Oa<>a", "token:,\n a"] {
+        assert stays(s) == .Pass
+    }
+    std.test.assert_eq("the rest of the value", redact_safe_text("token:a:\n hunter2"), "token:[REDACTED]\n [REDACTED]")
+}
+
+test "found by the laws: colors, titles and links do not show a secret" {
+    assert redact_safe_text("\u{1B}[31mtoken\u{1B}[0m=\u{1B}[32m$CANARY\u{1B}[0m\n") == "token=[REDACTED]\n"
+    // The colors of a text without a secret stay.
+    assert redact_safe_text("\u{1B}[32mPASS\u{1B}[0m a: b\n") == "\u{1B}[32mPASS\u{1B}[0m a: b\n"
+    for s in ["\u{1B}]0;API_KEY=$CANARY\u{7}x\n", "\u{1B}]8;;https://a:$CANARY@h.test/\u{1B}\\link\n"] {
+        assert !text_of(redact_secrets(s)).contains(CANARY) && !redact_safe_text(s).contains(CANARY)
+        let found = redact_if_needed(s)
+        assert found is .Some(safe) && !text_of(safe).contains(CANARY)
+        let out = std.bytes.Bytes.new()
+        assert redact_stream_chunk(s, 0, s.len(), mut out) == s.len() && !text_of(out.view_of()).contains(CANARY)
+    }
+    let link = "\u{1B}]8;;https://h.test/\u{1B}\\link\n"
+    assert redact_secrets(link) == std.bytes.of_str(link) && redact_if_needed(link) is .None
+}
