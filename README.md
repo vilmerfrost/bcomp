@@ -138,7 +138,7 @@ Median of 5 rounds on Apple Silicon macOS with a 587 KB release binary (Blood 0.
 ## Build
 
 ```sh
-blood check && blood lint && blood test  # needs Blood 0.0.28
+blood check && blood lint && blood test  # needs Blood 0.0.30
 blood build --release -o bcomp
 ```
 
