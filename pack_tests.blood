@@ -746,9 +746,14 @@ test "pack_preserves_typed_param_defaults_and_redacts_secret_defaults" {
     // Non-type secret values after colon must STILL be redacted
     assert(!bcomp.pack.redact_pack_text("token: $canary").contains(canary))
     assert(!bcomp.pack.redact_pack_text("token: Option<$canary>").contains(canary))
+    assert(!bcomp.pack.redact_pack_text("token: Optional[$canary]").contains(canary))
+    assert(!bcomp.pack.redact_pack_text("password: Option<hunter2>").contains("hunter2"))
     assert(!bcomp.pack.redact_pack_text("token: str | $canary").contains(canary))
     assert(!bcomp.pack.redact_pack_text("AWS_SESSION_TOKEN=$canary").contains(canary))
     assert(!bcomp.pack.redact_pack_text("Bearer $canary").contains(canary))
+    // Genuine user-defined generic type annotations stay intact
+    assert(bcomp.pack.redact_pack_text("token: Option<AuthToken>") == "token: Option<AuthToken>")
+    assert(bcomp.pack.redact_pack_text("export const authSessionKey: InjectionKey<AuthSession> = Symbol('auth');") == "export const authSessionKey: InjectionKey<AuthSession> = Symbol('auth');")
 
     // End-to-end `bcomp pack` in text and JSON modes
     provide { std.sys.Host, std.tasks.PoolTasks } {

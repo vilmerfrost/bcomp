@@ -1592,6 +1592,194 @@ priv fn match_multiline_kv_for_pack(
     }
 }
 
+priv fn is_pascal_type_bytes(raw: [u8], start: u64, end: u64) -> bool {
+    if end <= start + 1 { return false }
+    let c0 = raw[start]
+    if !(c0 >= 65u8 && c0 <= 90u8) { return false }
+    let has_lower = false
+    for k in (start + 1)..end {
+        let b = raw[k]
+        if b >= 97u8 && b <= 122u8 {
+            has_lower = true
+        } else if !((b >= 65u8 && b <= 90u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) {
+            return false
+        }
+    }
+    has_lower
+}
+
+priv fn is_bsafe_generic_outer(raw: [u8], start: u64, end: u64, open_ch: u8) -> bool {
+    if open_ch == 60u8 && is_pascal_type_bytes(raw, start, end) {
+        return true
+    }
+    if open_ch != 60u8 && open_ch != 91u8 {
+        return false
+    }
+    for g in ["option", "optional", "result", "vec", "list", "dict", "set", "map", "record", "promise",
+        "array", "box", "arc", "rc", "ref", "computedref", "readonly", "partial", "nullable", "sequence",
+        "mapping", "union"]
+    {
+        if end - start == g.len() && slice_starts_with_ci(raw, start, end, g) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn scan_balanced_same_line(raw: [u8], open_pos: u64, open_ch: u8, close_ch: u8) -> Option<u64> {
+    let n = raw.len()
+    if open_pos >= n || raw[open_pos] != open_ch { return .None }
+    let lim = std.num.min(n, open_pos + 4096)
+    let depth: u64 = 0
+    let i = open_pos
+    while i < lim {
+        let b = raw[i]
+        if b == 10u8 || b == 13u8 { return .None }
+        if b == open_ch {
+            depth = depth + 1
+        } else if b == close_ch {
+            if depth == 0 { return .None }
+            depth = depth - 1
+            if depth == 0 { return .Some(i + 1) }
+        }
+        i = i + 1
+    }
+    .None
+}
+
+priv fn is_generic_type_modifier(w: str) -> bool {
+    w == "mut" || w == "const" || w == "readonly" || w == "view" || w == "dyn" || w == "impl"
+        || w == "fn" || w == "Fn" || w == "keyof" || w == "typeof" || w == "in" || w == "out"
+        || w == "extends" || w == "infer"
+}
+
+/// Whether `raw[start..end]` inside `<...>` or `[...]` is a plausible generic type argument list
+/// (stdlib/known type words, PascalCase type names, single-letter type params, or dotted paths),
+/// rather than a non-type secret value like `FAKE-CANARY-SECRET-12345` or `hunter2`.
+priv fn is_plausible_generic_type_args(raw: [u8], start: u64, end: u64) -> bool {
+    let i = start
+    while i < end && tp_is_hws_byte(raw[i]) { i = i + 1 }
+    if i >= end { return false }
+    let after_semi = false
+    while i < end {
+        let b = raw[i]
+        if tp_is_hws_byte(b) {
+            i = i + 1
+            continue
+        }
+        if b == 59u8 {
+            after_semi = true
+            i = i + 1
+            continue
+        }
+        if b == 44u8 || b == 46u8 || b == 58u8 || b == 124u8 || b == 38u8 || b == 63u8
+            || b == 60u8 || b == 62u8 || b == 91u8 || b == 93u8 || b == 40u8 || b == 41u8 || b == 42u8
+        {
+            after_semi = false
+            i = i + 1
+            continue
+        }
+        if b == 45u8 && i + 1 < end && raw[i + 1] == 62u8 {
+            after_semi = false
+            i = i + 2
+            continue
+        }
+        if after_semi && b >= 48u8 && b <= 57u8 {
+            while i < end && raw[i] >= 48u8 && raw[i] <= 57u8 { i = i + 1 }
+            after_semi = false
+            continue
+        }
+        if tp_is_ident_start_byte(b) {
+            let ws = i
+            while i < end && is_ident_byte(raw[i]) { i = i + 1 }
+            after_semi = false
+            let wlen = i - ws
+            if wlen == 1 && raw[ws] >= 65u8 && raw[ws] <= 90u8 {
+                continue
+            }
+            if is_pascal_type_bytes(raw, ws, i) {
+                continue
+            }
+            let word = match try std.text.from_utf8_slice(raw[ws..i]) {
+                .Ok(w) => w,
+                .Err(_) => return false,
+            }
+            if is_known_type_word(word) || is_known_type_ns(word) || is_generic_type_modifier(word) {
+                continue
+            }
+            // Allow lowercase namespace segment immediately before `.Type` (e.g. `bcomp.pack.PackOptions`).
+            if i + 1 < end && raw[i] == 46u8 && tp_is_ident_start_byte(raw[i + 1]) {
+                let all_lower_ns = raw[ws] >= 97u8 && raw[ws] <= 122u8
+                if all_lower_ns {
+                    for k in (ws + 1)..i {
+                        let c = raw[k]
+                        if !((c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8) {
+                            all_lower_ns = false
+                            break
+                        }
+                    }
+                }
+                if all_lower_ns { continue }
+            }
+            return false
+        }
+        return false
+    }
+    true
+}
+
+/// Guard against `bsafe 0.4.1`'s permissive generic `type_end` heuristic preserving non-type secret
+/// values wrapped in `Option<...>` / `Optional[...]` (e.g. `token: Option<FAKE-CANARY-SECRET-12345>`).
+priv fn match_invalid_generic_secret_kv(
+    raw: [u8],
+    span_start: u64,
+    after_key_token: u64,
+) -> Option<(u64, str)> {
+    let n = raw.len()
+    if span_start > 0 && (raw[span_start - 1] == 47u8 || raw[span_start - 1] == 92u8) {
+        return .None
+    }
+    let p = after_key_token
+    if p < n && raw[p] == 63u8 { p = p + 1 }
+    let sep_pos = tp_skip_hws(raw, p)
+    if sep_pos >= n || raw[sep_pos] != 58u8 { return .None }
+    if sep_pos + 1 < n && (raw[sep_pos + 1] == 58u8 || raw[sep_pos + 1] == 61u8) { return .None }
+    if sep_pos + 2 < n && raw[sep_pos + 1] == 47u8 && raw[sep_pos + 2] == 47u8 { return .None }
+
+    let val_pos = tp_skip_hws(raw, sep_pos + 1)
+    if val_pos >= n || !tp_is_ident_start_byte(raw[val_pos]) { return .None }
+    let w_end = val_pos
+    while w_end < n && is_ident_byte(raw[w_end]) { w_end = w_end + 1 }
+    if w_end >= n || (raw[w_end] != 60u8 && raw[w_end] != 91u8) { return .None }
+    let open_ch = raw[w_end]
+    if !is_bsafe_generic_outer(raw, val_pos, w_end, open_ch) { return .None }
+    let close_ch: u8 = if open_ch == 60u8 { 62u8 } else { 93u8 }
+    let .Some(close_end) = scan_balanced_same_line(raw, w_end, open_ch, close_ch) else { return .None }
+    if is_plausible_generic_type_args(raw, w_end + 1, close_end - 1) {
+        return .None
+    }
+    let end_pos = close_end
+    if end_pos < n && raw[end_pos] == 63u8 { end_pos = end_pos + 1 }
+    let after_hws = tp_skip_hws(raw, end_pos)
+    if after_hws < n && raw[after_hws] == 61u8
+        && !(after_hws + 1 < n && (raw[after_hws + 1] == 61u8 || raw[after_hws + 1] == 62u8))
+    {
+        let rhs = tp_skip_hws(raw, after_hws + 1)
+        if scan_default_expr_end_bytes(raw, rhs) is .Some(def_end) {
+            end_pos = def_end
+        } else {
+            let line_end = rhs
+            while line_end < n && raw[line_end] != 10u8 && raw[line_end] != 13u8 { line_end = line_end + 1 }
+            end_pos = line_end
+        }
+    }
+    let head = match try std.text.from_utf8_slice(raw[span_start..val_pos]) {
+        .Ok(s) => s,
+        .Err(_) => return .None,
+    }
+    .Some((end_pos, "${head}[REDACTED]"))
+}
+
 // Work around bsafe 0.4.0 `hide_value` bounds trap when a line has an escaped quote (`\"` / `\'`)
 // after `=`/`:` and a bare closing quote at end-of-line (`close + quote_len(q) > s.len()`).
 priv fn safe_bsafe_redact(s: str) -> str {
@@ -1698,6 +1886,15 @@ priv fn redact_safe_bytes(s: str, raw: [u8]) -> str {
             let klen = match_kv_secret_key_len(raw, i, n)
             if klen > 0 {
                 if match_multiline_kv_for_pack(raw, i, i, i + klen) is .Some((end_pos, replacement)) {
+                    let slot_idx = slots.len()
+                    slots.push(move replacement)
+                    shielded.push_str(prefix)
+                    shielded.push_str(std.text.show(slot_idx))
+                    shielded.push_str("__")
+                    i = end_pos
+                    continue
+                }
+                if match_invalid_generic_secret_kv(raw, i, i + klen) is .Some((end_pos, replacement)) {
                     let slot_idx = slots.len()
                     slots.push(move replacement)
                     shielded.push_str(prefix)

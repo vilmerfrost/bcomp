@@ -1583,7 +1583,7 @@ test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeho
         ("password: \"first\n  subkey: $secret\"\nuser: alice\n", "password: \"[REDACTED]\"\nuser: alice\n"),
         ("password: \"first\n  $secret\nuser: alice\n", "password: \"[REDACTED]\nuser: alice\n"),
         ("db_password: first\n  $secret\n", "db_password: [REDACTED]\n  [REDACTED]\n"),
-        ("AssertionError: invalid password: first\n  at auth.ts:42\n", "AssertionError: invalid password: [REDACTED]\n  at auth.ts:42\n"),
+        ("AssertionError: rejected password: first\n  at auth.ts:42\n", "AssertionError: rejected password: [REDACTED]\n  at auth.ts:42\n"),
         ("password: $$ENV_VAR\n", "password: $$ENV_VAR\n"),
         ("password: $${ENV_VAR}\n", "password: $${ENV_VAR}\n"),
         ("password: $$ENV_VAR\nuser: alice\n", "password: $$ENV_VAR\nuser: alice\n"),
@@ -1614,6 +1614,15 @@ test "inline yaml multiline unbounded 64k quoted scalar and bare env var placeho
         assert std.text.from_utf8_lossy(redact_secrets(s_stream).view_of()) == want
         assert redact_safe_text(s_pack) == want
     }
+    // bsafe 0.4.1 preserves diagnostic adjective prose (`invalid password: ...`) in pack text
+    // while keeping stack frames intact and still redacting real secret tokens and streaming logs.
+    let diag_case = "AssertionError: invalid password: first\n  at auth.ts:42\n"
+    assert std.text.from_utf8_lossy(redact_secrets(diag_case).view_of()) == "AssertionError: invalid password: [REDACTED]\n  at auth.ts:42\n"
+    assert redact_safe_text(diag_case) == diag_case
+    let diag_tok = "ghp_aB3dE5gH7jK9mN1pQ3sT"
+    let diag_with_tok = "AssertionError: invalid password: $diag_tok\n  at auth.ts:42\n"
+    assert !redact_safe_text(diag_with_tok).contains(diag_tok)
+    assert redact_safe_text(diag_with_tok).contains("  at auth.ts:42\n")
 
     // 2. Unbounded > 16 KiB (64 KiB) multiline quoted scalar (both next-line and inline start)
     let big_pad = std.bytes.Bytes.with_capacity(65600)
