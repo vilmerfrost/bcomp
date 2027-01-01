@@ -2303,7 +2303,9 @@ priv fn check_cold_stress_11_regressions(work: str, mut bad: Vec<str>, include_3
 
     // 3. P1: `--force-compress` help explicitly aligns binary passthrough contract
     let run_h = bcomp.command_help("run")
-    if !run_h.contains("binary NUL-byte streams always pass through unaltered with zero captures written") {
+    if !run_h.contains("streams detected as binary within --max-capture-bytes pass through byte-for-byte unmodified with zero captures written")
+        || !run_h.contains("use --raw or --boundary pipeline for guaranteed unbounded raw passthrough")
+    {
         bad.push("cs11 force-compress binary help text")
     }
 

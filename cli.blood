@@ -39,8 +39,8 @@ fn flag_table(sub: str) -> str {
 --pulse-secs N | stderr liveness pulse interval in seconds when quiet (default 15, 0 disables)
 --session ID | show what changed since the last run with this ID ignoring timing changes (kept 24 hours)
 ${FLAGS_SHAPE.trim()}
---force-compress | also compress tiny (<=8 lines, <=512B), JSON, NDJSON and --porcelain output (binary NUL-byte streams always pass through unaltered with zero captures written)
---max-capture-bytes N | memory cap per stream (default 33554432; NUL bytes seen within the cap switch to direct unbuffered passthrough, and late NUL bytes after truncation still suppress framing and raw captures)
+--force-compress | also compress tiny (<=8 lines, <=512B), JSON, NDJSON and --porcelain output (streams detected as binary within --max-capture-bytes pass through byte-for-byte unmodified with zero captures written)
+--max-capture-bytes N | memory cap per stream (default 33554432; NUL bytes seen within the cap switch to direct unbuffered byte-for-byte passthrough; if pure UTF-8 text exceeds the cap before a late NUL byte, framing and raw captures are still suppressed—use --raw or --boundary pipeline for guaranteed unbounded raw passthrough)
 """
         "ci" => "--json | return a JSON object with a failures array\n",
         "expand" => """
@@ -602,5 +602,6 @@ test "hook help exit-code footer matches its always-exit-0 contract" {
     // Non-hook subcommands keep the standard exit-code footer.
     let run_help = command_help("run")
     assert run_help.contains("2 bad flag")
-    assert run_help.contains("binary NUL-byte streams always pass through unaltered with zero captures written")
+    assert run_help.contains("streams detected as binary within --max-capture-bytes pass through byte-for-byte unmodified with zero captures written")
+    assert run_help.contains("use --raw or --boundary pipeline for guaranteed unbounded raw passthrough")
 }
